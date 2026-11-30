@@ -307,6 +307,22 @@ describe("direct vision and summary recovery contracts", () => {
   );
 });
 
+describe("agent-long user image URL renewal contract", () => {
+  test("both auxiliary-vision recoveries see the provider's renewed user images", () => {
+    // Auxiliary vision fetches the same signed URLs; a stale one returns 403.
+    const calls = Array.from(
+      taskSrc.matchAll(
+        /await describeImageAttachmentsWithAuxiliaryVision\(\{\s*messages: await withRenewedUserImageUrls\(\s*omitImageViewToolResultsForProviderRetry\(/g,
+      ),
+    );
+    expect(calls).toHaveLength(2);
+    // Provenance comes only from this run's owner-checked attachment lookup.
+    expect(taskSrc).toMatch(
+      /renewFileViewPreviewUrls: true,\s*ownerCheckedUserImageUrls,/,
+    );
+  });
+});
+
 describe("agent tool schemas — Head Start bundle boundary", () => {
   test("schema-only tool catalog keeps its assessment helper free of runtime dependencies", () => {
     const importSources = Array.from(
@@ -1802,10 +1818,10 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /const uncertainToolOutcome\s*=\s*hasUncertainProviderToolOutcome\(\s*lastAssistantMessageParts/,
     );
     expect(taskSrc).toMatch(
-      /const providerDisconnectContinuation\s*=\s*!uncertainToolOutcome &&/,
+      /const providerDisconnectContinuation\s*=\s*grokContextContinuation\s*\?\?\s*\(!uncertainToolOutcome &&/,
     );
     expect(taskSrc).toMatch(
-      /hasCandidate:\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*!confirmedFailureLoop &&\s*!uncertainToolOutcome &&/,
+      /hasCandidate:[\s\S]{0,550}Boolean\(grokContextPlan\)\) &&\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*!confirmedFailureLoop &&\s*!uncertainToolOutcome &&/,
     );
     expect(taskSrc).toMatch(
       /const retryAssistantParts\s*=\s*normalizedRetryMessages\.findLast\(/,
@@ -1829,7 +1845,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /decideProviderRecovery\(\{[\s\S]{0,400}alreadyRetried: isRetryWithFallback/,
     );
     expect(taskSrc).toMatch(
-      /state\.finalMessages\s*=\s*\[\s*\.\.\.state\.finalMessages,\s*\.\.\.providerDisconnectContinuation\.messages/,
+      /state\.finalMessages\s*=\s*grokContextPlan\?\.messages\s*\?\?\s*withProviderDisconnectContinuationPrompt\(\s*providerDisconnectContinuation\.messages/,
     );
     expect(taskSrc).toContain("PROVIDER_DISCONNECT_CONTINUATION_PROMPT");
     expect(taskSrc).toMatch(
@@ -1970,7 +1986,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       retryDecisionIdx,
     );
     const retryModelIdx = taskSrc.indexOf(
-      "const retryModel = shouldRecoverAbliterationStreamError",
+      "const retryModel = grokContextContinuation",
       terminalProviderErrorIdx,
     );
     const fallbackIdx = taskSrc.indexOf(
@@ -2701,6 +2717,18 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(subagentSrc).toMatch(
       /chargeSandboxRuntime: false,[\s\S]{0,200}environment: ctx\.environment\.type/,
     );
+  });
+
+  test("Ask, Agent and subagent tools meter Reader usage on their own tracker", () => {
+    // Each run settles and reports its own UsageTracker; a missing hook drops
+    // that entry point's Reader calls from usage_reader_* reporting.
+    for (const src of [chatHandlerSrc, taskSrc, subagentSrc]) {
+      const toolsIdx = src.indexOf("} = createTools(");
+      expect(toolsIdx).toBeGreaterThan(-1);
+      expect(src.slice(toolsIdx, toolsIdx + 6_000)).toContain(
+        "onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage)",
+      );
+    }
   });
 
   test("agent-long validates European Trigger placement before processing payload data", () => {

@@ -11,10 +11,7 @@ import {
 } from "@/lib/suspensions";
 import { getChatById } from "@/lib/db/actions";
 import { ChatSDKError, ERROR_SURFACES, ERROR_TYPES } from "@/lib/errors";
-import {
-  getPostHogBooleanFlagDecisionForUser,
-  phLogger,
-} from "@/lib/posthog/server";
+import { phLogger } from "@/lib/posthog/server";
 import { getExecutionRegionForVercelRequest } from "@/lib/api/trigger-region";
 import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { getAttachmentDownloadFailureContext } from "@/lib/ai/tools/utils/attachment-download-diagnostics";
@@ -26,7 +23,6 @@ import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostic
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
   WORKSPACE_ACCESS_STEPS,
-  WORKSPACE_FILES_FLAG,
   workspaceRequest,
   WorkspaceFileError,
   type WorkspaceAccessProgress,
@@ -45,7 +41,6 @@ type Stage =
   | "auth"
   | "history_access"
   | "chat"
-  | "feature_flag"
   | "cost_gate"
   | "rate_limit"
   | "environment"
@@ -90,15 +85,6 @@ async function authorize(
           ? "chat_not_owned"
           : "chat_deleting",
     );
-  progress.stage = "feature_flag";
-  const enabled = await getPostHogBooleanFlagDecisionForUser(
-    WORKSPACE_FILES_FLAG,
-    session.userId,
-    undefined,
-    { sendFeatureFlagEvents: false },
-  );
-  if (enabled !== true)
-    throw new AuthorizationRejection("unavailable", 404, "flag_unavailable");
   return { ...session, chat };
 }
 
@@ -123,6 +109,7 @@ const WORKSPACE_ERROR_CODES = new Set([
   "select_environment",
   "workspace_changed",
   "local_reader_unavailable",
+  "desktop_stop_unconfirmed",
   "not_found",
   "invalid_request",
   "unreadable_path",
@@ -306,6 +293,27 @@ function describeFailure(
   };
 }
 
+function relayDisconnectedResponse(error: unknown) {
+  try {
+    if (!isLocalCommandRelayUnsubscribedError(error)) return undefined;
+    const sandboxId = workspaceRequest.shape.sandboxId.safeParse(
+      error.connectionId,
+    );
+    return json(
+      {
+        error: "environment_disconnected",
+        ...(sandboxId.success && sandboxId.data
+          ? { sandboxId: sandboxId.data }
+          : {}),
+      },
+      503,
+    );
+  } catch {
+    // An uninspectable rejection keeps the generic unavailable response.
+    return undefined;
+  }
+}
+
 function failure(error: unknown) {
   if (error instanceof ChatSDKError)
     return json({ error: error.type }, error.statusCode);
@@ -443,7 +451,13 @@ export async function POST(req: NextRequest) {
         outcome: "error",
         duration_ms: Date.now() - started,
       });
-    const response = failure(error);
+    // Only a local reader reached after authorization can return a connection
+    // for the client to recheck. The relay rejected it before publication.
+    const disconnected =
+      access?.reader === "local" && access.step === "run_reader"
+        ? relayDisconnectedResponse(error)
+        : undefined;
+    const response = disconnected ?? failure(error);
     logRejection(response.status, action, () =>
       describeFailure(
         error,

@@ -8,6 +8,17 @@ import {
   recordOpenRouterStreamErrorContext,
   type OpenRouterStreamErrorContext,
 } from "@/lib/utils/openrouter-stream-error-context";
+import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  describeOpenRouterRequestJsonEscape,
+  isOpenRouterJsonEscapeRejection,
+} from "./openrouter-request-json-escape";
+import {
+  describeBedrockStreamRejection,
+  ownRequestBodyValues,
+  ownStreamRequestBody,
+  reportBedrockToolPairingRejection,
+} from "./openrouter-tool-pairing-diagnostic";
 
 type StreamResult = Awaited<
   ReturnType<
@@ -62,17 +73,36 @@ function headerContext(headers: unknown): OpenRouterStreamErrorContext {
 /** Observe same-call SDK error parts without replacing errors or stream values. */
 export function withOpenRouterStreamErrorContext(
   model: LanguageModel,
+  options: {
+    /** Opt in only for a route that OpenRouter pins to Amazon Bedrock. */
+    bedrockToolPairingDiagnostic?: boolean;
+    bedrockStreamRejectionDiagnostic?: boolean;
+  } = {},
 ): LanguageModel {
   if (typeof model === "string" || model.specificationVersion !== "v3")
     return model;
+  const inspectJsonEscape = model.modelId === DEEPSEEK_1017_SLUG;
   return wrapLanguageModel({
     model,
     middleware: {
       specificationVersion: "v3",
       /** Keep response ownership local to this invocation, including overlapping streams. */
       wrapStream: async ({ doStream }) => {
-        const result = await doStream();
+        const inspectToolPairing =
+          options.bedrockToolPairingDiagnostic === true;
+        let result: StreamResult;
+        try {
+          result = await doStream();
+        } catch (error) {
+          if (inspectToolPairing)
+            reportBedrockToolPairingRejection(error, "sdk_http_rejection", () =>
+              ownRequestBodyValues(error),
+            );
+          throw error;
+        }
         const call = {};
+        let jsonEscapeReported = false;
+        let toolPairingReported = false;
         let context: OpenRouterStreamErrorContext;
         try {
           context = headerContext(result.response?.headers);
@@ -90,12 +120,46 @@ export function withOpenRouterStreamErrorContext(
             new TransformStream<StreamPart, StreamPart>({
               transform(part, controller) {
                 try {
-                  if (part.type === "error")
+                  if (part.type === "error") {
+                    const bedrockRejection =
+                      options.bedrockStreamRejectionDiagnostic
+                        ? describeBedrockStreamRejection(part.error)
+                        : undefined;
                     recordOpenRouterStreamErrorContext(
                       part.error,
                       call,
-                      context,
+                      bedrockRejection
+                        ? { ...context, bedrockRejection }
+                        : context,
                     );
+                    if (
+                      inspectJsonEscape &&
+                      !jsonEscapeReported &&
+                      isOpenRouterJsonEscapeRejection(part.error)
+                    ) {
+                      jsonEscapeReported = true;
+                      console.warn(
+                        JSON.stringify({
+                          event: "openrouter_request_json_escape_diagnostic",
+                          diagnostic_version: 1,
+                          source: "sdk_request_body",
+                          ...describeOpenRouterRequestJsonEscape(
+                            result.request?.body,
+                          ),
+                        }),
+                      );
+                    }
+                    if (
+                      inspectToolPairing &&
+                      !toolPairingReported &&
+                      reportBedrockToolPairingRejection(
+                        part.error,
+                        "sdk_error_part",
+                        () => ownStreamRequestBody(result),
+                      )
+                    )
+                      toolPairingReported = true;
+                  }
                 } catch {
                   // Diagnostics must not interfere with forwarding the original part.
                 }

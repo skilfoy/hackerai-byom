@@ -100,6 +100,7 @@ async function seedChat(ctx: any, overrides: Record<string, unknown> = {}) {
     user_id: USER,
     role: "assistant",
     trigger_run_id: RUN,
+    terminal_evidence_state: "complete",
     generation_started_at: BURST.burstStart - 5 * MINUTE_MS,
     generation_time_ms: 10 * MINUTE_MS,
     parts: [
@@ -233,6 +234,125 @@ describe("matchRun", () => {
     ).resolves.toEqual({ status: "unknown" });
   });
 
+  it("fills only the run timing its stored rows leave unrecorded from Trigger", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    delete ctx.tables.messages.find(({ id }: any) => id === "m-assistant")
+      .generation_time_ms;
+    const parent = { ...runArgs, runKind: "parent" };
+    await expect(invoke("matchRun", ctx, parent)).resolves.toEqual({
+      status: "unknown",
+    });
+    // Trigger's execution window supplies the missing end.
+    const started = BURST.burstStart - 5 * MINUTE_MS;
+    await expect(
+      invoke("matchRun", ctx, {
+        ...parent,
+        triggerRun: { startedAt: started, completedAt: BURST.burstEnd },
+      }),
+    ).resolves.toEqual({ status: "overlaps" });
+    await expect(
+      invoke("matchRun", ctx, {
+        ...parent,
+        triggerRun: { startedAt: started, completedAt: started + MINUTE_MS },
+      }),
+    ).resolves.toEqual({ status: "disjoint" });
+    // Conflicting persisted and authoritative Trigger timing cannot prove
+    // that the run was outside an earlier burst.
+    const earlier = {
+      burstStart: BURST.burstStart - 60 * MINUTE_MS,
+      burstEnd: BURST.burstEnd - 60 * MINUTE_MS,
+    };
+    await expect(
+      invoke("matchRun", ctx, {
+        ...parent,
+        ...earlier,
+        triggerRun: { startedAt: earlier.burstStart, completedAt: null },
+      }),
+    ).resolves.toEqual({ status: "unknown" });
+  });
+
+  it("does not exclude a run when persisted timing conflicts with Trigger lifecycle timing", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    const row = ctx.tables.messages.find(({ id }: any) => id === "m-assistant");
+    row.generation_started_at = BURST.burstEnd + 60 * MINUTE_MS;
+    row.generation_time_ms = MINUTE_MS;
+
+    const triggerRun = {
+      startedAt: BURST.burstStart - MINUTE_MS,
+      completedAt: BURST.burstEnd,
+    };
+    await expect(
+      invoke("matchRun", ctx, {
+        ...runArgs,
+        runKind: "parent",
+        triggerRun,
+      }),
+    ).resolves.toEqual({ status: "unknown" });
+
+    row.generation_started_at = triggerRun.startedAt;
+    row.generation_time_ms = triggerRun.completedAt - triggerRun.startedAt;
+    await expect(
+      invoke("matchRun", ctx, {
+        ...runArgs,
+        runKind: "parent",
+        triggerRun,
+      }),
+    ).resolves.toEqual({ status: "overlaps" });
+  });
+
+  it("reads a run Trigger shows still running as active after its chat marker clears", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    delete ctx.tables.messages.find(({ id }: any) => id === "m-assistant")
+      .generation_time_ms;
+    const triggerRun = {
+      startedAt: BURST.burstStart - 6 * MINUTE_MS,
+      completedAt: null,
+    };
+    await expect(
+      invoke("readRunEvidence", ctx, { ...runArgs, triggerRun }),
+    ).resolves.toMatchObject({
+      status: "ok",
+      runEnd: null,
+      coverage: { runActive: true },
+    });
+    // Rows that recorded an end do not finish a run Trigger shows running.
+    ctx.tables.messages.find(
+      ({ id }: any) => id === "m-assistant",
+    ).generation_time_ms = MINUTE_MS;
+    await expect(
+      invoke("readRunEvidence", ctx, { ...runArgs, triggerRun }),
+    ).resolves.toMatchObject({ coverage: { runActive: true } });
+  });
+
+  it("rejects malformed Trigger timing and timing for a subagent", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    await expect(
+      invoke("matchRun", ctx, {
+        ...runArgs,
+        runKind: "parent",
+        triggerRun: { startedAt: BURST.burstEnd, completedAt: 1 },
+      }),
+    ).rejects.toThrow("Invalid Trigger run timing");
+    await expect(
+      invoke("readRunEvidence", ctx, {
+        ...runArgs,
+        triggerRun: { startedAt: 0.5, completedAt: null },
+      }),
+    ).rejects.toThrow("Invalid Trigger run timing");
+    await expect(
+      invoke("matchRun", ctx, {
+        ...runArgs,
+        runId: "run_child",
+        runKind: "subagent",
+        triggerRun: { startedAt: BURST.burstStart, completedAt: null },
+      }),
+    ).rejects.toThrow("root runs only");
+  });
+
   it("places subagent links by their own run record", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);
@@ -307,6 +427,24 @@ describe("readRunEvidence", () => {
       expect(serialized).not.toContain(excluded);
   });
 
+  it.each([
+    ["saved before terminal evidence provenance", undefined, 1, 4],
+    ["saved from a browser snapshot", "unverified", 0, 1],
+    ["saved by a worker whose compaction lost evidence", "incomplete", 1, 4],
+  ])(
+    "counts a run row %s as incomplete",
+    async (_label, provenance, commands, incomplete) => {
+      const ctx = reviewDatabase();
+      await seedChat(ctx);
+      ctx.tables.messages.find(
+        ({ id }: any) => id === "m-assistant",
+      ).terminal_evidence_state = provenance;
+      const result = await invoke("readRunEvidence", ctx, runArgs);
+      expect(result.commands).toHaveLength(commands);
+      expect(result.coverage.incompleteToolCalls).toBe(incomplete);
+    },
+  );
+
   it("abstains when a subagent of the run may have shared the workspace", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);
@@ -325,7 +463,7 @@ describe("readRunEvidence", () => {
     });
   });
 
-  it("abstains when another root run of the account is active", async () => {
+  it("reads the run while another root chat of the account is active, unlike enforcement", async () => {
     const ctx = reviewDatabase();
     await seedChat(ctx);
     await ctx.db.insert("chats", {
@@ -333,10 +471,40 @@ describe("readRunEvidence", () => {
       user_id: USER,
       active_trigger_run_id: "run_concurrent",
     });
-    await expect(invoke("readRunEvidence", ctx, runArgs)).resolves.toEqual({
+    const result = await invoke("readRunEvidence", ctx, runArgs);
+    expect(result.status).toBe("ok");
+    expect(JSON.stringify(result)).not.toContain("run_concurrent");
+    await expect(functions.collectRunEvidence(ctx, runArgs)).resolves.toEqual({
       status: "unavailable",
       reason: "concurrent_run",
     });
+  });
+
+  it("uses Trigger's end for a run whose rows never recorded one, unlike enforcement", async () => {
+    const ctx = reviewDatabase();
+    await seedChat(ctx);
+    delete ctx.tables.messages.find(({ id }: any) => id === "m-assistant")
+      .generation_time_ms;
+    await expect(invoke("readRunEvidence", ctx, runArgs)).resolves.toEqual({
+      status: "unavailable",
+      reason: "run_mismatch",
+    });
+    const triggerRun = {
+      startedAt: BURST.burstStart - 6 * MINUTE_MS,
+      completedAt: BURST.burstEnd + MINUTE_MS,
+    };
+    await expect(
+      invoke("readRunEvidence", ctx, { ...runArgs, triggerRun }),
+    ).resolves.toMatchObject({
+      status: "ok",
+      // The recorded start is kept; only the missing end comes from Trigger.
+      runStart: BURST.burstStart - 5 * MINUTE_MS,
+      runEnd: triggerRun.completedAt,
+      commands: [expect.objectContaining({ toolCallId: "call-1" })],
+    });
+    await expect(
+      functions.collectRunEvidence(ctx, { ...runArgs, triggerRun } as any),
+    ).resolves.toEqual({ status: "unavailable", reason: "run_mismatch" });
   });
 
   it("reports a truncated scan rather than implying the chat was complete", async () => {
@@ -435,6 +603,26 @@ describe("readAccountActivity", () => {
       ],
     });
   }
+
+  it.each([
+    ["a compacted start receipt on a row saved before provenance", undefined],
+    ["a browser snapshot", "unverified"],
+  ])("reads no command from %s", async (_label, provenance) => {
+    const ctx = reviewDatabase();
+    await seedActivity(ctx, "chat_main", burstStart - 10 * MINUTE_MS);
+    const row = ctx.tables.messages.find(
+      ({ id }: any) => id === "chat_main-assistant",
+    );
+    row.terminal_evidence_state = provenance;
+    row.parts[1] = {
+      ...row.parts[1],
+      output: "[Terminal: ran 'COMMAND chat_main', exit code 0]",
+      terminalStartReceipt: true,
+    };
+    const result = await read(ctx);
+    expect(result.chats).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain("COMMAND chat_main");
+  });
 
   it("returns only owned chats whose runs started commands in the window, without other content", async () => {
     const ctx = reviewDatabase();

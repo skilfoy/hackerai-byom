@@ -1,5 +1,9 @@
 import { userInputQuestionsValidator } from "./lib/userInputQuestions";
 import { queuedMessageSettingsValidator } from "./lib/queuedMessageSettings";
+import {
+  localAutoContinueReasonValidator,
+  localAutoContinueStateValidator,
+} from "./lib/localAutoContinueValidators";
 import { nextActionsStateValidator } from "./lib/nextActionsState";
 import { usageModelSelectionValidator } from "./lib/usageModelSelection";
 import {
@@ -582,6 +586,18 @@ export default defineSchema({
     generation_time_ms: v.optional(v.number()),
     finish_reason: v.optional(v.string()),
     trigger_run_id: v.optional(v.string()),
+    // Private provenance of an assistant row's current parts for the egress
+    // review: the Agent worker attested them (`complete`, or `incomplete`
+    // when storage compaction lost terminal evidence), or a browser snapshot
+    // or crash recovery wrote them (`unverified`). Absent on older rows and
+    // other writers; never copied to another chat.
+    terminal_evidence_state: v.optional(
+      v.union(
+        v.literal("complete"),
+        v.literal("incomplete"),
+        v.literal("unverified"),
+      ),
+    ),
     usage: v.optional(v.any()),
     is_hidden: v.optional(v.boolean()),
     // Private takeover context is retained in model history, never client history.
@@ -1256,6 +1272,7 @@ export default defineSchema({
     extra_usage_enabled: v.optional(v.boolean()),
     // A saved product preference, not consent or eligibility for a data export.
     predictions_enabled: v.optional(v.boolean()),
+    require_manual_desktop_resume: v.optional(v.boolean()),
     model_improvement_enabled: v.optional(v.boolean()),
     model_improvement_updated_at: v.optional(v.number()),
     // Legacy MAX Mode flag retained on historical rows. The feature was
@@ -1762,6 +1779,10 @@ export default defineSchema({
         v.literal("command_unresponsive"),
       ),
     ),
+    // Desktop only: the registering bridge's native launch and page document.
+    // A reconnect with both unchanged is the same Desktop session.
+    native_launch_id: v.optional(v.string()),
+    native_page_generation: v.optional(v.number()),
   })
     .index("by_user_id", ["user_id"])
     .index("by_connection_id", ["connection_id"])
@@ -1899,7 +1920,8 @@ export default defineSchema({
     .index("by_entity_occurred", ["entity_type", "entity_id", "occurred_at"])
     .index("by_user_occurred", ["user_id", "occurred_at"])
     .index("by_org_occurred", ["organization_id", "occurred_at"])
-    .index("by_source_event", ["source", "source_event_id"]),
+    .index("by_source_event", ["source", "source_event_id"])
+    .index("by_source_and_occurred_at", ["source", "occurred_at"]),
 
   // Append-only paid-start ledger for funnel health. One row is recorded per
   // new paid account/subscription; user and seat counts are separate fields so
@@ -2019,6 +2041,18 @@ export default defineSchema({
     .index("by_type_day", ["entity_type", "day"])
     .index("by_user_day", ["user_id", "day"])
     .index("by_org_day", ["organization_id", "day"]),
+
+  // Day-grain Team Extra Usage revenue for PostHog warehouse sync. Team
+  // top-ups are recorded only at organization grain, so user-grain
+  // unit_economics_daily excludes them. Each row is recomputed from every
+  // canonical revenue_events receipt for its UTC day; a missing day is unknown,
+  // not zero. No account or payment identifiers are stored here.
+  team_extra_usage_revenue_daily: defineTable({
+    day: v.string(),
+    net_revenue_dollars: v.number(),
+    revenue_event_count: v.number(),
+    updated_at: v.number(),
+  }).index("by_day", ["day"]),
 
   // Shared infrastructure charges and provider usage. This remains separate
   // from user economics so platform overhead is never allocated or counted
@@ -2398,6 +2432,67 @@ export default defineSchema({
     .index("by_chat_id", ["chat_id"])
     .index("by_chat_and_settled", ["chat_id", "settled_at"])
     .index("by_run_and_settled", ["run_id", "settled_at"]),
+
+  /**
+   * One row per Desktop Agent run that stopped because its computer left
+   * (HAC-275). It records whether that stop may continue automatically once,
+   * when the same Desktop session comes back, and what happened. The stopped
+   * run's ID is the idempotency key: only one caller can move a row out of
+   * `awaiting_return`, so a stop starts at most one continuation.
+   */
+  agent_local_auto_continues: defineTable({
+    stopped_run_id: v.string(),
+    chat_id: v.string(),
+    user_id: v.string(),
+    state: localAutoContinueStateValidator,
+    reason: v.optional(localAutoContinueReasonValidator),
+    stop_reason: v.optional(v.string()),
+    stopped_at: v.number(),
+    /** The chat's last_run_finished_at for the stopped run; a later one means a newer run. */
+    chat_finished_at: v.optional(v.number()),
+    connection_id: v.optional(v.string()),
+    environment_id: v.optional(v.string()),
+    native_launch_id: v.optional(v.string()),
+    native_page_generation: v.optional(v.number()),
+    /** The stopped run's settings, reused by the continuation. */
+    sandbox_preference: v.optional(v.string()),
+    agent_permission_mode: v.optional(v.string()),
+    selected_model: v.optional(v.string()),
+    variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
+    returned_at: v.optional(v.number()),
+    claimed_at: v.optional(v.number()),
+    continued_run_id: v.optional(v.string()),
+    settled_at: v.optional(v.number()),
+  })
+    .index("by_stopped_run_id", ["stopped_run_id"])
+    .index("by_chat_and_stopped_at", ["chat_id", "stopped_at"])
+    // The continuation behind a chat's active run, however old its stop.
+    .index("by_continued_run_id", ["continued_run_id"])
+    // A returning computer reads only its own recent waiting stops.
+    .index("by_user_environment_state_stopped_at", [
+      "user_id",
+      "environment_id",
+      "state",
+      "stopped_at",
+    ]),
+
+  /**
+   * The latest Stop or environment switch in a chat that may hold a stopped
+   * Desktop run (HAC-275). Both live only on the client, so this row is their
+   * durable record: no run created before `blocked_at` continues
+   * automatically, whether its stop was recorded before or after the action.
+   */
+  agent_local_auto_continue_blocks: defineTable({
+    chat_id: v.string(),
+    user_id: v.string(),
+    reason: v.union(v.literal("user_stop"), v.literal("environment_switched")),
+    blocked_at: v.number(),
+    /** The client's ID for that action; its retries keep `blocked_at`. */
+    action_id: v.optional(v.string()),
+  })
+    .index("by_chat_id", ["chat_id"])
+    // Account deletion removes a user's rows.
+    .index("by_user_id", ["user_id"]),
 
   /**
    * Follow-ups waiting for an Agent run to finish, for accounts with mid-run

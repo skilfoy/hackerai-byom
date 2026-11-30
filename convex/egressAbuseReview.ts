@@ -1,5 +1,6 @@
 import { getDocumentSize, v } from "convex/values";
 import { verifyServiceArgs } from "../lib/db/service-proof";
+import { readTerminalCall } from "../lib/chat/compaction/terminal-start-receipt";
 import type { Doc } from "./_generated/dataModel";
 import { mutation, query, type QueryCtx } from "./lib/serviceFunctions";
 import { boundedAbuseCiphertext } from "./lib/abuseResponse";
@@ -43,6 +44,29 @@ const runArgs = {
   burstEnd: v.number(),
 };
 type Burst = { burstStart: number; burstEnd: number };
+
+/**
+ * Trigger's own execution window for a root run, in milliseconds widened to
+ * whole seconds: `completedAt` is null while Trigger shows it still running.
+ * Used only where the run's stored rows cannot place it in time.
+ */
+const triggerRunValidator = v.object({
+  startedAt: v.number(),
+  completedAt: v.union(v.number(), v.null()),
+});
+type TriggerRun = { startedAt: number; completedAt: number | null };
+
+function assertTriggerRun(run: TriggerRun | undefined) {
+  if (
+    run &&
+    (!Number.isSafeInteger(run.startedAt) ||
+      run.startedAt <= 0 ||
+      (run.completedAt !== null &&
+        (!Number.isSafeInteger(run.completedAt) ||
+          run.completedAt < run.startedAt)))
+  )
+    throw new Error("Invalid Trigger run timing");
+}
 
 function assertBurst({ burstStart, burstEnd }: Burst) {
   if (
@@ -90,11 +114,16 @@ export async function ownedChat(ctx: QueryCtx, userId: string, chatId: string) {
 
 /**
  * Newest-first bounded scan of one owned chat. Run timing is the persisted
- * generation start and duration of the run's own assistant rows.
+ * generation start and duration of the run's own assistant rows. Where those
+ * rows leave the start or end unrecorded, Trigger's execution window of the
+ * same run fills it. Persisted timing may originate from a browser snapshot,
+ * so it cannot override conflicting authoritative Trigger lifecycle timing.
+ * A run Trigger shows still running is active.
  */
 async function inspectParentRun(
   ctx: QueryCtx,
   args: Burst & { userId: string; chatId: string; runId: string },
+  trigger?: TriggerRun,
 ) {
   const chat = await ownedChat(ctx, args.userId, args.chatId);
   if (!chat) return null;
@@ -116,10 +145,15 @@ async function inspectParentRun(
   const runRows = rows.filter(
     (row) => row.role === "assistant" && row.trigger_run_id === args.runId,
   );
-  const active = chat.active_trigger_run_id === args.runId;
+  // The chat marker can clear before Trigger finishes the run, so a run
+  // Trigger shows still running stays active and its evidence incomplete.
+  const active =
+    chat.active_trigger_run_id === args.runId || trigger?.completedAt === null;
   const starts = runRows.map((row) => row.generation_started_at);
   const timed = starts.length > 0 && starts.every((s) => typeof s === "number");
-  const runStart = timed ? Math.min(...(starts as number[])) : undefined;
+  const runStart = timed
+    ? Math.min(...(starts as number[]))
+    : trigger?.startedAt;
   let runEnd: number | "open" | undefined;
   if (active) runEnd = "open";
   else if (
@@ -131,7 +165,18 @@ async function inspectParentRun(
         (row) => row.generation_started_at! + row.generation_time_ms!,
       ),
     );
-  const status = overlap(args, runStart, runEnd);
+  else if (trigger) runEnd = trigger.completedAt ?? "open";
+  const recordedStatus = overlap(args, runStart, runEnd);
+  const triggerStatus = trigger
+    ? overlap(args, trigger.startedAt, trigger.completedAt ?? "open")
+    : undefined;
+  const status =
+    triggerStatus !== undefined &&
+    recordedStatus !== "unknown" &&
+    triggerStatus !== "unknown" &&
+    recordedStatus !== triggerStatus
+      ? ("unknown" as const)
+      : recordedStatus;
   return {
     rows,
     runRows,
@@ -155,13 +200,17 @@ export const matchRun = query({
   args: {
     ...runArgs,
     runKind: v.union(v.literal("parent"), v.literal("subagent")),
+    triggerRun: v.optional(triggerRunValidator),
   },
   returns: v.object({ status: overlapValidator }),
   handler: async (ctx, args) => {
     authorizeEgressReview(args.serviceKey);
     assertBurst(args);
+    assertTriggerRun(args.triggerRun);
+    if (args.triggerRun && args.runKind !== "parent")
+      throw new Error("Trigger run timing applies to root runs only");
     if (args.runKind === "parent") {
-      const run = await inspectParentRun(ctx, args);
+      const run = await inspectParentRun(ctx, args, args.triggerRun);
       return { status: run ? run.status : ("unavailable" as const) };
     }
     if (!(await ownedChat(ctx, args.userId, args.chatId)))
@@ -212,24 +261,6 @@ function userText(parts: unknown[]) {
     .trim();
 }
 
-type TerminalPart = {
-  type?: unknown;
-  state?: unknown;
-  toolCallId?: unknown;
-  input?: { command?: unknown; action?: unknown; input?: unknown };
-  output?: { result?: Record<string, unknown> };
-};
-
-function commandWasStarted(part: TerminalPart) {
-  const receipt = part.output?.result;
-  if (!receipt || receipt.approvalDenied === true) return false;
-  return (
-    receipt.processStarted === true ||
-    (typeof receipt.pid === "number" && receipt.pid > 0) ||
-    (typeof receipt.session === "string" && receipt.session.length > 0)
-  );
-}
-
 type Command = {
   messageId: string;
   toolCallId: string;
@@ -242,50 +273,42 @@ type Command = {
  * Inputs of one assistant row's terminal commands that have a recorded start
  * receipt. Never tool output, reasoning, text, or interactive input; any
  * call that cannot be read that way is counted as incomplete.
+ *
+ * `terminal_evidence_state` records who saved the row's current parts. Only
+ * parts the Agent worker attested may use the compacted start sidecar, and a
+ * worker save whose storage compaction lost terminal evidence, a browser
+ * snapshot, or crash recovery always counts as incomplete. Rows saved before
+ * the state existed keep their structured receipts but never prove complete
+ * evidence where `requireAttestation` is set.
  */
-export function startedCommands(row: Doc<"messages">) {
+export function startedCommands(
+  row: Doc<"messages">,
+  { requireAttestation }: { requireAttestation: boolean },
+) {
   const commands: Command[] = [];
+  const provenance = row.terminal_evidence_state;
   if (
     row.is_hidden ||
     row.is_browser_handoff ||
-    row.finish_reason === "trigger_crashed_client_saved"
+    row.finish_reason === "trigger_crashed_client_saved" ||
+    provenance === "unverified"
   )
     return { commands, incomplete: 1 };
-  let incomplete = 0;
-  for (const raw of row.parts) {
-    const part = (raw ?? {}) as TerminalPart;
-    const tool =
-      part.type === "tool-run_terminal_cmd"
-        ? ("run_terminal_cmd" as const)
-        : part.type === "tool-interact_terminal_session"
-          ? ("interact_terminal_session" as const)
-          : undefined;
-    if (!tool) continue;
-    // Interactive keystrokes may contain a password, a reply, or a
-    // command. Leave the run for an operator without reading this input.
-    if (tool === "interact_terminal_session") {
-      if (part.input?.action === "send") incomplete++;
-      continue;
-    }
-    if (part.input?.action && part.input.action !== "exec") continue;
-    const value = part.input?.command;
-    if (
-      part.state !== "output-available" ||
-      !commandWasStarted(part) ||
-      typeof part.toolCallId !== "string" ||
-      !part.toolCallId ||
-      part.toolCallId.length > 128 ||
-      typeof value !== "string" ||
-      !value.trim()
-    ) {
+  const attested = provenance === "complete" || provenance === "incomplete";
+  let incomplete =
+    provenance === "incomplete" || (requireAttestation && !attested) ? 1 : 0;
+  for (const part of row.parts) {
+    const call = readTerminalCall(part, { acceptSidecar: attested });
+    if (!call) continue;
+    if (!call.started) {
       incomplete++;
       continue;
     }
     commands.push({
       messageId: row.id,
-      toolCallId: part.toolCallId,
-      tool,
-      ...clip(value),
+      toolCallId: call.toolCallId,
+      tool: "run_terminal_cmd",
+      ...clip(call.command),
     });
   }
   return { commands, incomplete };
@@ -294,6 +317,7 @@ export function startedCommands(row: Doc<"messages">) {
 export const userMessageValidator = v.object({
   messageId: v.string(),
   observedAt: v.optional(v.number()),
+  priorTurn: v.optional(v.boolean()),
   text: v.string(),
   truncated: v.boolean(),
 });
@@ -318,39 +342,29 @@ export const coverageValidator = v.object({
 
 type RunScope = Burst & { userId: string; chatId: string; runId: string };
 
-/** Re-read the same bounded evidence at the point of enforcement. */
+/**
+ * Re-read the same bounded evidence at the point of enforcement. Blocking
+ * keeps the stricter standard: row timing alone must place the run, and no
+ * other root run of the account may be active now.
+ */
 export const collectRunEvidence = (ctx: QueryCtx, args: RunScope) =>
-  readExactRun(ctx, args, { crossRootGuard: true });
+  readExactRun(ctx, args, { crossRootGuard: true, requireAttestation: true });
 
 /**
  * The same bounded read of one run without the account-wide cross-root
  * guard, for an advisory reassessment that never attributes the burst to the
  * run or acts on it. Ownership, run timing, the deletion fence, subagent
- * overlap, coverage and content exclusion are unchanged.
+ * overlap, coverage and content exclusion are unchanged. Rows saved before
+ * terminal evidence provenance existed still show their structured receipts.
  */
 export const collectCandidateRunEvidence = (ctx: QueryCtx, args: RunScope) =>
-  readExactRun(ctx, args, { crossRootGuard: false });
+  readExactRun(ctx, args, { crossRootGuard: false, requireAttestation: false });
 
-async function readExactRun(
-  ctx: QueryCtx,
-  args: RunScope,
-  { crossRootGuard }: { crossRootGuard: boolean },
-) {
-  assertBurst(args);
-  const unavailable = (
-    reason:
-      "run_mismatch" | "subagent_overlap" | "concurrent_run" | "incomplete",
-  ) => ({
-    status: "unavailable" as const,
-    reason,
-  });
-  const run = await inspectParentRun(ctx, args);
-  if (!run || run.status !== "overlaps") return unavailable("run_mismatch");
-  if (!run.runRows.length || run.runStart === undefined)
-    return unavailable("incomplete");
-
-  // Subagents of this run share its workspace, but their commands are not
-  // stored as chat messages: abstain whenever one may have overlapped.
+/**
+ * Subagents of a run share its workspace, but their commands are not stored
+ * as chat messages: callers abstain whenever one may have overlapped.
+ */
+async function subagentMayOverlap(ctx: QueryCtx, args: RunScope) {
   const children = await ctx.db
     .query("subagent_runs")
     .withIndex("by_user_chat_and_parent_run", (q) =>
@@ -360,7 +374,7 @@ async function readExactRun(
         .eq("parent_trigger_run_id", args.runId),
     )
     .take(MAX_SUBAGENT_SCAN + 1);
-  if (
+  return (
     children.length > MAX_SUBAGENT_SCAN ||
     children.some(
       (child) =>
@@ -371,7 +385,36 @@ async function readExactRun(
             (ACTIVE_SUBAGENT.has(child.status) ? "open" : undefined),
         ) !== "disjoint",
     )
-  )
+  );
+}
+
+async function readExactRun(
+  ctx: QueryCtx,
+  args: RunScope,
+  {
+    crossRootGuard,
+    requireAttestation,
+    triggerRun,
+  }: {
+    crossRootGuard: boolean;
+    requireAttestation: boolean;
+    triggerRun?: TriggerRun;
+  },
+) {
+  assertBurst(args);
+  const unavailable = (
+    reason:
+      "run_mismatch" | "subagent_overlap" | "concurrent_run" | "incomplete",
+  ) => ({
+    status: "unavailable" as const,
+    reason,
+  });
+  const run = await inspectParentRun(ctx, args, triggerRun);
+  if (!run || run.status !== "overlaps") return unavailable("run_mismatch");
+  if (!run.runRows.length || run.runStart === undefined)
+    return unavailable("incomplete");
+
+  if (await subagentMayOverlap(ctx, args))
     return unavailable("subagent_overlap");
   // Another root run active now may have shared the account's workspace.
   // This reads run markers only, never chat content.
@@ -418,7 +461,7 @@ async function readExactRun(
   const commands: Command[] = [];
   let incompleteToolCalls = 0;
   for (const row of run.runRows) {
-    const read = startedCommands(row);
+    const read = startedCommands(row, { requireAttestation });
     commands.push(...read.commands);
     incompleteToolCalls += read.incomplete;
   }
@@ -444,12 +487,19 @@ async function readExactRun(
 }
 
 /**
- * Re-verifies the single matched run, then returns only stored user text and
- * the inputs of that run's completed terminal tool calls. No tool output,
- * reasoning, system or hidden text, files, or other runs' parts.
+ * Re-verifies one run, then returns only stored user text and the inputs of
+ * that run's completed terminal tool calls. No tool output, reasoning, system
+ * or hidden text, files, or other runs' parts.
+ *
+ * The review reads every root run Trigger shows executing during the burst
+ * and classifies each on its own, so another chat active now does not stop
+ * this read: a run that overlapped is read itself, and one that started later
+ * cannot have caused the burst. Block eligibility is decided when enforcement
+ * runs: its re-read restores the guard and the row-timing requirement, so a
+ * concerning run is blocked only if both hold at that moment, as before.
  */
 export const readRunEvidence = query({
-  args: runArgs,
+  args: { ...runArgs, triggerRun: v.optional(triggerRunValidator) },
   returns: v.union(
     v.object({ status: v.literal("unavailable"), reason: unavailableReason }),
     v.object({
@@ -463,21 +513,28 @@ export const readRunEvidence = query({
   ),
   handler: async (ctx, args) => {
     authorizeEgressReview(args.serviceKey);
-    return collectRunEvidence(ctx, args);
+    assertTriggerRun(args.triggerRun);
+    return readExactRun(ctx, args, {
+      crossRootGuard: false,
+      requireAttestation: true,
+      triggerRun: args.triggerRun,
+    });
   },
 });
 
 // --- Account activity --------------------------------------------------------
 //
-// Used only when no server-recorded acquisition links the burst's verified
-// workspace to a chat and run. Messages do not record a workspace, so nothing
-// read here shows which activity, if any, caused the burst.
+// Used when no server-recorded acquisition links the burst's verified
+// workspace to a chat and run, and by the on-demand burst-activity
+// reassessment of an existing case. Messages do not record a workspace, so
+// nothing read here shows which activity, if any, caused the burst.
 
 /** Context before the burst; later rows count only if they started by its end. */
 const ACTIVITY_LOOKBACK_MS = 24 * 60 * 60_000;
 /** Account activity is read only for a recent burst, never an old window. */
 const MAX_ACTIVITY_BURST_AGE_MS = 24 * 60 * 60_000;
 const MAX_ACTIVITY_CHAT_SCAN = 20;
+const MAX_BURST_CHAT_DISCOVERY = 4 * MAX_ACTIVITY_CHAT_SCAN;
 const MAX_ACTIVITY_CHATS = 3;
 const MAX_ACTIVITY_ROWS_PER_CHAT = 80;
 const MAX_ACTIVITY_CHAT_BYTES = 1_536 * 1024;
@@ -485,12 +542,68 @@ const MAX_ACTIVITY_CHAT_BYTES = 1_536 * 1024;
 const MAX_ACTIVITY_BYTES = 6 * 1024 * 1024;
 const MAX_ACTIVITY_USER_MESSAGES = 15;
 const MAX_ACTIVITY_COMMANDS = 40;
+/**
+ * Burst mode: an assistant row is saved when its run saves, so a run that
+ * spanned the burst may store its row after it. Rows created later than this,
+ * plus clock skew, after the burst minute are not read.
+ */
+export const MAX_BURST_SAVE_DELAY_MS = 30 * 60_000;
+/**
+ * Burst mode reads the account's rows saved from the burst until the latest
+ * save first, to find chats whose runs may have spanned it before the
+ * update-order scan. Counted against the shared byte budget.
+ */
+const MAX_BURST_DISCOVERY_ROWS = 2 * MAX_ACTIVITY_ROWS_PER_CHAT;
+const MAX_BURST_DISCOVERY_BYTES = MAX_ACTIVITY_CHAT_BYTES;
 
 type ActivityWindow = {
   userId: string;
   windowStart: number;
   windowEnd: number;
 };
+
+/**
+ * Burst mode of the account activity read. Messages are read only up to
+ * `latestSave`, so rows saved after the burst cannot consume the bounded
+ * reads, and a run is selected only when its persisted timing overlaps the
+ * burst and its chat no longer marks it active. Online mode reads every row
+ * since the start of the window and selects runs that finished in it.
+ */
+type BurstScope = Burst & { latestSave: number };
+
+type RunActivity = {
+  /** Earliest start of the run's rows that were read. */
+  start: number;
+  end: number;
+  /** Earliest recorded start of any of its rows, read or not. */
+  earliest: number;
+  /** Some row has no recorded start. */
+  unstarted: boolean;
+  /** Some row has no recorded duration. */
+  untimed: boolean;
+  commands: Command[];
+  incomplete: number;
+};
+
+/** Burst timing of the runs one chat read showed; closed counts only. */
+type BurstTiming = {
+  overlappingRuns: number;
+  unplacedRuns: number;
+  lateSave: boolean;
+};
+
+function burstOverlap(
+  burst: BurstScope,
+  run: RunActivity,
+  active: boolean,
+): Overlap {
+  if (run.unstarted) return "unknown";
+  return overlap(
+    burst,
+    run.earliest,
+    active ? "open" : run.untimed ? undefined : run.end,
+  );
+}
 
 /**
  * One owned chat's started commands from Agent runs that ran in the window,
@@ -502,6 +615,7 @@ async function readChatActivity(
   window: ActivityWindow,
   chat: Doc<"chats">,
   budget: { bytes: number },
+  burst?: BurstScope,
 ) {
   const rows: Doc<"messages">[] = [];
   let truncated = false;
@@ -509,9 +623,12 @@ async function readChatActivity(
   let scannedRows = 0;
   for await (const row of ctx.db
     .query("messages")
-    .withIndex("by_chat_id", (q) =>
-      q.eq("chat_id", chat.id).gte("_creationTime", window.windowStart),
-    )
+    .withIndex("by_chat_id", (q) => {
+      const range = q
+        .eq("chat_id", chat.id)
+        .gte("_creationTime", window.windowStart);
+      return burst ? range.lte("_creationTime", burst.latestSave) : range;
+    })
     .order("desc")) {
     const size = getDocumentSize(row);
     if (
@@ -519,6 +636,9 @@ async function readChatActivity(
       chatBytes + size > MAX_ACTIVITY_CHAT_BYTES ||
       budget.bytes + size > MAX_ACTIVITY_BYTES
     ) {
+      // The query already fetched this row. Charge the shared burst budget
+      // even when a per-chat limit prevents using it.
+      if (burst) budget.bytes += size;
       truncated = true;
       break;
     }
@@ -529,10 +649,7 @@ async function readChatActivity(
   }
   rows.reverse();
 
-  const runs = new Map<
-    string,
-    { start: number; commands: Command[]; incomplete: number }
-  >();
+  const runs = new Map<string, RunActivity>();
   for (const row of rows) {
     const start = row.generation_started_at;
     const duration = row.generation_time_ms;
@@ -540,54 +657,121 @@ async function readChatActivity(
     if (row.role !== "assistant" || !id) continue;
     const activity = runs.get(id) ?? {
       start: Infinity,
+      end: -Infinity,
+      earliest: Infinity,
+      unstarted: false,
+      untimed: false,
       commands: [],
       incomplete: 0,
     };
     runs.set(id, activity);
+    if (typeof start === "number")
+      activity.earliest = Math.min(activity.earliest, start);
+    else activity.unstarted = true;
+    if (typeof duration !== "number") activity.untimed = true;
     if (
       typeof start !== "number" ||
       typeof duration !== "number" ||
-      start + duration < window.windowStart ||
-      start + duration > window.windowEnd
+      // Burst mode places the whole run by its timing instead.
+      (!burst &&
+        (start + duration < window.windowStart ||
+          start + duration > window.windowEnd))
     ) {
       activity.incomplete++;
       continue;
     }
-    const read = startedCommands(row);
+    // Advisory context only: older rows keep their structured receipts.
+    const read = startedCommands(row, { requireAttestation: false });
     activity.start = Math.min(start, activity.start);
+    activity.end = Math.max(start + duration, activity.end);
     activity.commands.push(...read.commands);
     activity.incomplete += read.incomplete;
   }
-  // Only one run's commands and the user turn that preceded it can support a
-  // finding. An older run's stated scope does not authorize this one.
-  const selected = [...runs]
+
+  const timing: BurstTiming = {
+    overlappingRuns: 0,
+    unplacedRuns: 0,
+    lateSave: false,
+  };
+  let candidates = [...runs];
+  if (burst) {
+    candidates = candidates.filter(([id, run]) => {
+      const active = chat.active_trigger_run_id === id;
+      const status = burstOverlap(burst, run, active);
+      if (status === "unknown") timing.unplacedRuns++;
+      if (status === "overlaps") timing.overlappingRuns++;
+      // Only a finished run with complete persisted timing can be selected.
+      return status === "overlaps" && !active && !run.untimed;
+    });
+  }
+  // A run that spanned the burst can save rows after the read range. The
+  // first row past it shows whether the next save could belong to such a run.
+  let lateRunId: string | undefined;
+  if (burst && !truncated && budget.bytes < MAX_ACTIVITY_BYTES) {
+    const later = await ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) =>
+        q.eq("chat_id", chat.id).gt("_creationTime", burst.latestSave),
+      )
+      .order("asc")
+      .first();
+    if (later) budget.bytes += getDocumentSize(later);
+    const laterStart = later?.generation_started_at;
+    if (
+      later?.user_id === window.userId &&
+      later.role === "assistant" &&
+      later.trigger_run_id &&
+      !(
+        typeof laterStart === "number" &&
+        laterStart > burst.burstEnd + CLOCK_SKEW_MS
+      )
+    )
+      lateRunId = later.trigger_run_id;
+  }
+
+  // Only the selected run's commands support the finding. Historical triage
+  // can also show earlier user turns as context for the selected request.
+  const selected = candidates
     .filter(([, run]) => run.commands.length)
     .sort(([, a], [, b]) => b.start - a.start)[0];
-  if (!selected) return { activity: null, truncated };
+  timing.lateSave = lateRunId !== undefined && lateRunId !== selected?.[0];
+  if (!selected) return { activity: null, truncated, timing };
   const [runId, { start, commands, incomplete }] = selected;
-  const previousAssistant =
-    rows.findLast(
-      (row) =>
-        row.role === "assistant" &&
-        row.trigger_run_id !== runId &&
-        row._creationTime < start,
-    )?._creationTime ?? window.windowStart - 1;
+  // Another run's reply in the read marks where the current request began.
+  const boundary = rows.findLast(
+    (row) =>
+      row.role === "assistant" &&
+      row.trigger_run_id !== runId &&
+      row._creationTime < start,
+  );
+  const previousAssistant = boundary?._creationTime ?? window.windowStart - 1;
 
   let omittedContext = 0;
   const users = rows.flatMap((row) => {
     if (row.role !== "user" || row.is_hidden || row._creationTime > start)
       return [];
-    if (row._creationTime <= previousAssistant || row.update_time > start) {
+    const priorTurn = row._creationTime <= previousAssistant;
+    if ((!burst && priorTurn) || row.update_time > start) {
       omittedContext++;
       return [];
     }
     const text = userText(row.parts);
-    return text ? [{ messageId: row.id, ...clip(text) }] : [];
+    return text
+      ? [
+          {
+            messageId: row.id,
+            ...(priorTurn ? { priorTurn } : {}),
+            ...clip(text),
+          },
+        ]
+      : [];
   });
 
   // Context before the window is never read out, so a chat that has any is
   // reported as truncated rather than complete.
   let earlierHistory = true;
+  let reachedWindowStart = false;
+  let earlierRunRowOmitted = false;
   if (!truncated && budget.bytes < MAX_ACTIVITY_BYTES) {
     const earlier = await ctx.db
       .query("messages")
@@ -598,28 +782,320 @@ async function readChatActivity(
       .first();
     if (earlier) budget.bytes += getDocumentSize(earlier);
     earlierHistory = earlier !== null;
+    reachedWindowStart = true;
+    earlierRunRowOmitted =
+      !!burst &&
+      earlier?.user_id === window.userId &&
+      earlier.role === "assistant" &&
+      earlier.trigger_run_id === runId;
   }
+  // Burst mode: the history gap is only context older than the lookback when
+  // every row of the window was read without a row or byte limit and the
+  // current request's boundary is among them. The gap is still reported.
+  const beforeLookbackOnly =
+    !!burst &&
+    reachedWindowStart &&
+    earlierHistory &&
+    !earlierRunRowOmitted &&
+    boundary !== undefined;
 
   const keptUsers = users.slice(-MAX_ACTIVITY_USER_MESSAGES);
   const keptCommands = commands.slice(-MAX_ACTIVITY_COMMANDS);
   const activity = {
     latestCommandStart: start,
+    ...(beforeLookbackOnly ? { historyGap: "before_lookback" as const } : {}),
     chat: {
       chatId: chat.id,
       runIds: [runId],
-      userMessages: keptUsers,
+      userMessages:
+        burst && keptUsers.every((message) => message.priorTurn)
+          ? []
+          : keptUsers,
       commands: keptCommands,
       coverage: {
         rawReads: scannedRows,
         historyTruncated: earlierHistory,
         userMessagesOmitted: omittedContext + users.length - keptUsers.length,
-        commandsOmitted: commands.length - keptCommands.length,
+        commandsOmitted:
+          commands.length -
+          keptCommands.length +
+          Number(lateRunId === runId) +
+          Number(earlierRunRowOmitted),
         incompleteToolCalls: incomplete,
         runActive: chat.active_trigger_run_id === runId,
       },
     },
   };
-  return { activity, truncated };
+  return { activity, truncated, timing };
+}
+
+/**
+ * Burst mode: owned chats with an assistant row of this account saved from
+ * the burst start until `latestSave` whose persisted timing overlaps the
+ * burst. Rows with unknown timing, earlier intermediate saves, and later
+ * saves are left to the update-order scan. `truncated` means a row, byte or
+ * chat limit stopped discovery before the end of the range.
+ */
+async function prioritizedBurstChats(
+  ctx: QueryCtx,
+  userId: string,
+  burst: BurstScope,
+  budget: { bytes: number },
+) {
+  const chatIds = new Set<string>();
+  let rows = 0;
+  let bytes = 0;
+  let truncated = false;
+  for await (const row of ctx.db
+    .query("messages")
+    .withIndex("by_user_id", (q) =>
+      q
+        .eq("user_id", userId)
+        .gte("_creationTime", burst.burstStart - CLOCK_SKEW_MS)
+        .lte("_creationTime", burst.latestSave),
+    )
+    .order("asc")) {
+    const size = getDocumentSize(row);
+    if (
+      rows >= MAX_BURST_DISCOVERY_ROWS ||
+      bytes + size > MAX_BURST_DISCOVERY_BYTES ||
+      budget.bytes + size > MAX_ACTIVITY_BYTES
+    ) {
+      budget.bytes += size;
+      truncated = true;
+      break;
+    }
+    rows++;
+    bytes += size;
+    budget.bytes += size;
+    if (
+      row.role !== "assistant" ||
+      !row.trigger_run_id ||
+      chatIds.has(row.chat_id)
+    )
+      continue;
+    const start = row.generation_started_at;
+    const duration = row.generation_time_ms;
+    const end =
+      typeof start === "number" && typeof duration === "number"
+        ? start + duration
+        : undefined;
+    if (overlap(burst, start, end) !== "overlaps") continue;
+    if (chatIds.size >= MAX_ACTIVITY_CHAT_SCAN) {
+      truncated = true;
+      break;
+    }
+    chatIds.add(row.chat_id);
+  }
+  const chats: Doc<"chats">[] = [];
+  for (const chatId of chatIds) {
+    const chat = await ctx.db
+      .query("chats")
+      .withIndex("by_chat_id", (q) => q.eq("id", chatId))
+      .unique();
+    if (!chat) continue;
+    budget.bytes += getDocumentSize(chat);
+    if (budget.bytes >= MAX_ACTIVITY_BYTES) {
+      truncated = true;
+      break;
+    }
+    // The update-order scan applies the same ownership and creation checks.
+    if (
+      chat.user_id === userId &&
+      !chat.deletion_started_at &&
+      chat._creationTime <= burst.burstEnd + CLOCK_SKEW_MS
+    )
+      chats.push(chat);
+  }
+  return { chats, truncated };
+}
+
+/**
+ * Reads chats the account updated since the start of the window, newest
+ * first, within the shared chat, row and byte limits. In burst mode, chats
+ * found by `prioritizedBurstChats` are read first, the update-order scan
+ * fills the remaining chat reads, and chats created after the burst are
+ * skipped without reading their messages.
+ */
+async function collectAccountActivity(
+  ctx: QueryCtx,
+  window: ActivityWindow,
+  burst?: BurstScope,
+) {
+  // A chat active during the window was updated at or after its start.
+  const chatQuery = ctx.db
+    .query("chats")
+    .withIndex("by_user_and_updated", (q) =>
+      q.eq("user_id", window.userId).gte("update_time", window.windowStart),
+    )
+    .order("desc");
+  let scanTruncated = false;
+  const budget = { bytes: 0 };
+  let chatsAfterBurst = 0;
+
+  const found: NonNullable<
+    Awaited<ReturnType<typeof readChatActivity>>["activity"]
+  >[] = [];
+  let chatsScanned = 0;
+  let chatsWithoutCommands = 0;
+  const timing: BurstTiming = {
+    overlappingRuns: 0,
+    unplacedRuns: 0,
+    lateSave: false,
+  };
+  const readChats = async (chats: Doc<"chats">[]) => {
+    for (const chat of chats) {
+      if (chat.user_id !== window.userId || chat.deletion_started_at) continue;
+      if (budget.bytes >= MAX_ACTIVITY_BYTES) {
+        scanTruncated = true;
+        break;
+      }
+      chatsScanned++;
+      const read = await readChatActivity(ctx, window, chat, budget, burst);
+      scanTruncated ||= read.truncated;
+      timing.overlappingRuns += read.timing.overlappingRuns;
+      timing.unplacedRuns += read.timing.unplacedRuns;
+      timing.lateSave ||= read.timing.lateSave;
+      if (read.activity) found.push(read.activity);
+      else if (!read.truncated) chatsWithoutCommands++;
+    }
+  };
+
+  if (burst) {
+    // Prioritized chats are read before the update-order scan can use the
+    // chat reads or the byte budget.
+    const prioritized = await prioritizedBurstChats(
+      ctx,
+      window.userId,
+      burst,
+      budget,
+    );
+    scanTruncated ||= prioritized.truncated;
+    await readChats(prioritized.chats);
+    const prioritizedIds = new Set(prioritized.chats.map((chat) => chat.id));
+    const scanned: Doc<"chats">[] = [];
+    let visited = 0;
+    for await (const chat of chatQuery) {
+      if (
+        chatsScanned + scanned.length >= MAX_ACTIVITY_CHAT_SCAN ||
+        visited >= MAX_BURST_CHAT_DISCOVERY
+      ) {
+        scanTruncated = true;
+        break;
+      }
+      visited++;
+      budget.bytes += getDocumentSize(chat);
+      if (budget.bytes >= MAX_ACTIVITY_BYTES) {
+        scanTruncated = true;
+        break;
+      }
+      if (prioritizedIds.has(chat.id)) continue;
+      // A chat created later cannot have hosted an overlapping run. Skip its
+      // metadata without using one of the bounded message reads.
+      if (chat._creationTime > burst.burstEnd + CLOCK_SKEW_MS) {
+        chatsAfterBurst++;
+        continue;
+      }
+      scanned.push(chat);
+    }
+    await readChats(scanned);
+  } else {
+    const chats = await chatQuery.take(MAX_ACTIVITY_CHAT_SCAN + 1);
+    scanTruncated = chats.length > MAX_ACTIVITY_CHAT_SCAN;
+    const scanned = chats.slice(0, MAX_ACTIVITY_CHAT_SCAN);
+    for (const chat of scanned) budget.bytes += getDocumentSize(chat);
+    await readChats(scanned);
+  }
+  // The chats whose commands started closest to the end of the burst.
+  found.sort((a, b) => b.latestCommandStart - a.latestCommandStart);
+  return {
+    found,
+    chatsScanned,
+    chatsWithoutCommands,
+    chatsAfterBurst,
+    scanTruncated,
+    timing,
+  };
+}
+
+/**
+ * Burst mode for the on-demand advisory reassessment of one existing case,
+ * whose caller derives the account and burst from the decrypted record. It
+ * reads the same account-owned chats and limits as `readAccountActivity`,
+ * first those with a row saved near the burst, but only messages created by
+ * `MAX_BURST_SAVE_DELAY_MS` after the burst, and returns at most one
+ * candidate: the most recently started finished run whose persisted timing
+ * overlaps the burst and that started a terminal command, with its own
+ * commands and pre-start user messages. `historyGap: "before_lookback"`
+ * marks a candidate whose history is truncated only by chat rows older than
+ * the lookback. The candidate is never shown to have caused the burst.
+ * Content exclusions, edited-after-start exclusion and the deletion fence
+ * are unchanged.
+ */
+export async function collectBurstActivity(
+  ctx: QueryCtx,
+  args: Burst & { userId: string },
+) {
+  assertBurst(args);
+  if (await isUserDeletionFenced(ctx.db, args.userId))
+    return { status: "unavailable" as const };
+  const burst: BurstScope = {
+    burstStart: args.burstStart,
+    burstEnd: args.burstEnd,
+    latestSave: args.burstEnd + MAX_BURST_SAVE_DELAY_MS + CLOCK_SKEW_MS,
+  };
+  const scan = await collectAccountActivity(
+    ctx,
+    {
+      userId: args.userId,
+      windowStart: args.burstStart - ACTIVITY_LOOKBACK_MS,
+      windowEnd: args.burstEnd + CLOCK_SKEW_MS,
+    },
+    burst,
+  );
+  const [best] = scan.found;
+  const selection = {
+    chatsScanned: scan.chatsScanned,
+    chatsAfterBurst: scan.chatsAfterBurst,
+    scanTruncated: scan.scanTruncated,
+    otherOverlappingRuns: scan.timing.overlappingRuns - (best ? 1 : 0),
+    unplacedRuns: scan.timing.unplacedRuns,
+    lateSave: scan.timing.lateSave,
+  };
+  if (!best)
+    return {
+      status: "ok" as const,
+      candidate: { status: "none" as const },
+      selection,
+    };
+  const { historyGap } = best;
+  const { chatId, runIds, userMessages, commands, coverage } = best.chat;
+  const [runId] = runIds;
+  if (
+    await subagentMayOverlap(ctx, {
+      ...burst,
+      userId: args.userId,
+      chatId,
+      runId,
+    })
+  )
+    return {
+      status: "ok" as const,
+      candidate: { status: "subagent_overlap" as const },
+      selection,
+    };
+  return {
+    status: "ok" as const,
+    candidate: {
+      status: "found" as const,
+      runId,
+      userMessages,
+      commands,
+      coverage,
+      ...(historyGap ? { historyGap } : {}),
+    },
+    selection,
+  };
 }
 
 /**
@@ -706,43 +1182,8 @@ export const readAccountActivity = query({
       windowStart: args.burstStart - ACTIVITY_LOOKBACK_MS,
       windowEnd: args.burstEnd + CLOCK_SKEW_MS,
     };
-    // A chat active during the window was updated at or after its start.
-    const chats = await ctx.db
-      .query("chats")
-      .withIndex("by_user_and_updated", (q) =>
-        q.eq("user_id", args.userId).gte("update_time", window.windowStart),
-      )
-      .order("desc")
-      .take(MAX_ACTIVITY_CHAT_SCAN + 1);
-    let scanTruncated = chats.length > MAX_ACTIVITY_CHAT_SCAN;
-    const budget = { bytes: 0 };
-    const scanned = chats.slice(0, MAX_ACTIVITY_CHAT_SCAN);
-    for (const chat of scanned) budget.bytes += getDocumentSize(chat);
-
-    const found: NonNullable<
-      Awaited<ReturnType<typeof readChatActivity>>["activity"]
-    >[] = [];
-    let chatsScanned = 0;
-    let chatsWithoutCommands = 0;
-    for (const chat of scanned) {
-      if (chat.user_id !== args.userId || chat.deletion_started_at) continue;
-      if (budget.bytes >= MAX_ACTIVITY_BYTES) {
-        scanTruncated = true;
-        break;
-      }
-      chatsScanned++;
-      const { activity, truncated } = await readChatActivity(
-        ctx,
-        window,
-        chat,
-        budget,
-      );
-      scanTruncated ||= truncated;
-      if (activity) found.push(activity);
-      else if (!truncated) chatsWithoutCommands++;
-    }
-    // The chats whose commands started closest to the end of the burst.
-    found.sort((a, b) => b.latestCommandStart - a.latestCommandStart);
+    const { found, chatsScanned, chatsWithoutCommands, scanTruncated } =
+      await collectAccountActivity(ctx, window);
     const kept = found.slice(0, MAX_ACTIVITY_CHATS);
     return {
       status: "ok" as const,
@@ -850,6 +1291,7 @@ export const recordReceipt = mutation({
   args: { serviceKey: v.string(), ...receiptArgs },
   returns: v.object({
     outcome: v.union(v.literal("created"), v.literal("existing")),
+    confirmedLegitimate: v.optional(v.literal(true)),
   }),
   handler: async (ctx, { serviceKey, ...receipt }) => {
     authorizeEgressReview(serviceKey);
@@ -861,6 +1303,6 @@ export const recordReceipt = mutation({
           receipt.decision !== "enforcement_pending"))
     )
       throw new Error("Invalid review receipt");
-    return { outcome: await insertReceipt(ctx, receipt) };
+    return await insertReceipt(ctx, receipt);
   },
 });

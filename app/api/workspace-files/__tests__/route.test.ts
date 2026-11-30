@@ -5,10 +5,7 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import { GET, POST } from "../route";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { getChatById, getProjectById } from "@/lib/db/actions";
-import {
-  getPostHogBooleanFlagDecisionForUser,
-  phLogger,
-} from "@/lib/posthog/server";
+import { phLogger } from "@/lib/posthog/server";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
   assertUserCanAccessChatHistory,
@@ -39,7 +36,6 @@ jest.mock("@/lib/db/actions", () => ({
 }));
 jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
 jest.mock("@/lib/posthog/server", () => ({
-  getPostHogBooleanFlagDecisionForUser: jest.fn(),
   phLogger: { event: jest.fn() },
 }));
 jest.mock("@/lib/sandbox/cloud-workspace-files", () => ({
@@ -100,7 +96,6 @@ beforeEach(() => {
   jest
     .mocked(getChatById)
     .mockResolvedValue({ user_id: "owner", sandbox_type: "e2b" } as any);
-  jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(true);
   jest
     .mocked(accessCloudWorkspaceFiles)
     .mockResolvedValue({ state: "missing" });
@@ -129,13 +124,11 @@ it("preserves history-access denials without exposing internal details", async (
   expect(getChatById).not.toHaveBeenCalled();
   expect(accessCloudWorkspaceFiles).not.toHaveBeenCalled();
 });
-it("rejects another user's chat and disabled flags before sandbox access", async () => {
+it("rejects another user's chat before sandbox access", async () => {
   jest.mocked(getChatById).mockResolvedValue({ user_id: "other" } as any);
   expect((await POST(request())).status).toBe(404);
-  jest.mocked(getChatById).mockResolvedValue({ user_id: "owner" } as any);
-  jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(null);
-  expect((await POST(request())).status).toBe(404);
   expect(accessCloudWorkspaceFiles).not.toHaveBeenCalled();
+  expect(accessLocalWorkspaceFiles).not.toHaveBeenCalled();
 });
 it("preserves subscription and suspension gates", async () => {
   jest.mocked(getUserIDAndPro).mockResolvedValue({
@@ -256,10 +249,11 @@ describe("POST rejection diagnostics", () => {
     status: number,
     error: string,
     fields: Record<string, unknown>,
+    body: Record<string, unknown> = { error },
   ) => {
     const resolved = await response;
     expect(resolved.status).toBe(status);
-    expect(await resolved.json()).toEqual({ error });
+    expect(await resolved.json()).toEqual(body);
     expect(warn).toHaveBeenCalledTimes(1);
     const line = String(warn.mock.calls[0][0]);
     expect(line).not.toContain(MARKER);
@@ -328,14 +322,6 @@ describe("POST rejection diagnostics", () => {
     await expectRejection(POST(sensitive()), 404, "not_found", {
       reason: "chat_not_owned",
       stage: "chat",
-      action: "list",
-    });
-    jest
-      .mocked(getPostHogBooleanFlagDecisionForUser)
-      .mockResolvedValueOnce(false);
-    await expectRejection(POST(sensitive()), 404, "unavailable", {
-      reason: "flag_unavailable",
-      stage: "feature_flag",
       action: "list",
     });
     jest
@@ -497,6 +483,11 @@ describe("POST rejection diagnostics", () => {
       stage: "workspace",
       error_name: "other",
     };
+    // Files shows its disconnected state and rechecks this same connection.
+    const relayDisconnected = {
+      error: "environment_disconnected",
+      sandboxId: `conn-${MARKER}`,
+    };
     const failLocalAt = (step: string, error: unknown) =>
       jest
         .mocked(accessLocalWorkspaceFiles)
@@ -559,25 +550,63 @@ describe("POST rejection diagnostics", () => {
           reader_receiver_reason: "unsubscribed",
           reader_publish_completed: false,
         },
+        relayDisconnected,
       ],
       [
         "an unsubscribed relay without receiver evidence",
         () => new LocalCommandRelayUnsubscribedError(`conn-${MARKER}`),
         { reader_failure: "relay_unsubscribed" },
+        relayDisconnected,
       ],
-    ])("logs only the known facts of %s", async (_case, makeError, fields) => {
-      failLocalAt("run_reader", makeError());
+    ])(
+      "logs only the known facts of %s",
+      async (_case, makeError, fields, body = undefined) => {
+        failLocalAt("run_reader", makeError());
+        await expectRejection(
+          POST(sensitive({ environment, path: `${MARKER}/reports` })),
+          503,
+          body ? "environment_disconnected" : "workspace_unavailable",
+          {
+            ...unexpected,
+            action: "list",
+            reader: "local",
+            failed_step: "run_reader",
+            ...fields,
+          },
+          body,
+        );
+      },
+    );
+
+    it("keeps Desktop stop-unconfirmed as its own closed reader code", async () => {
+      failLocalAt(
+        "run_reader",
+        new WorkspaceFileError("desktop_stop_unconfirmed", 503),
+      );
       await expectRejection(
         POST(sensitive({ environment, path: `${MARKER}/reports` })),
         503,
-        "workspace_unavailable",
+        "desktop_stop_unconfirmed",
         {
-          ...unexpected,
+          reason: "workspace_file_error",
+          stage: "workspace",
           action: "list",
-          reader: "local",
-          failed_step: "run_reader",
-          ...fields,
+          error_code: "desktop_stop_unconfirmed",
         },
+      );
+    });
+
+    it("reports a pre-dispatch relay rejection of a file read as disconnected", async () => {
+      failLocalAt(
+        "run_reader",
+        new LocalCommandRelayUnsubscribedError(`conn-${MARKER}`),
+      );
+      await expectRejection(
+        POST(sensitive({ environment, action: "download", sandboxId: "sbx" })),
+        503,
+        "environment_disconnected",
+        { ...unexpected, action: "download" },
+        relayDisconnected,
       );
     });
 
@@ -697,7 +726,6 @@ describe("history guard transport failures", () => {
     );
   const expectNoDownstreamAccess = () => {
     expect(getChatById).not.toHaveBeenCalled();
-    expect(getPostHogBooleanFlagDecisionForUser).not.toHaveBeenCalled();
     expect(accessCloudWorkspaceFiles).not.toHaveBeenCalled();
     expect(accessLocalWorkspaceFiles).not.toHaveBeenCalled();
   };
@@ -727,10 +755,6 @@ describe("history guard transport failures", () => {
     const retryOrder = query.mock.invocationCallOrder[1];
     expect(
       jest.mocked(getChatById).mock.invocationCallOrder[0],
-    ).toBeGreaterThan(retryOrder);
-    expect(
-      jest.mocked(getPostHogBooleanFlagDecisionForUser).mock
-        .invocationCallOrder[0],
     ).toBeGreaterThan(retryOrder);
   });
 

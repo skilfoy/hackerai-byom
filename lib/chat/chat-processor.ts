@@ -712,16 +712,19 @@ export async function processChatMessages({
   );
 
   // Process all file attachments: transform URLs, detect media/PDFs, and add document content
-  const { messages: messagesWithUrls, sandboxFiles } =
-    await processMessageFiles(
-      messagesWithLimitedFiles,
-      mode,
-      userId,
-      uploadBasePath,
-      subscription,
-      allowLocalDesktopFiles,
-      { chatId, triggerRunId, requestId },
-    );
+  const {
+    messages: messagesWithUrls,
+    sandboxFiles,
+    ownerCheckedUserImageUrls,
+  } = await processMessageFiles(
+    messagesWithLimitedFiles,
+    mode,
+    userId,
+    uploadBasePath,
+    subscription,
+    allowLocalDesktopFiles,
+    { chatId, triggerRunId, requestId },
+  );
 
   // Fix incomplete tool invocations and reasoning (from interrupted streams) before filtering.
   // This must happen BEFORE the empty-content filter because fixing incomplete parts can
@@ -803,6 +806,7 @@ export async function processChatMessages({
     processedMessages: cleanedMessages,
     selectedModel,
     sandboxFiles,
+    ownerCheckedUserImageUrls,
     moderationChecked: true,
     platformAuthorized: moderationResult.shouldUncensorResponse,
     allowsFreeAbliteration: moderationResult.allowsFreeAbliteration,

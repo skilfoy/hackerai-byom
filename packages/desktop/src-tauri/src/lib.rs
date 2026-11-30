@@ -1439,6 +1439,9 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // The same response's mitigation marker, on its own channel so the v1
     // response receipt shape is frozen.
     on_authorization_mitigation_diagnostic: Option<serde_json::Value>,
+    // Only an exact Vercel challenge of that response, on its own channel:
+    // independent of the response and mitigation channels and their shapes.
+    on_authorization_challenge_diagnostic: Option<serde_json::Value>,
     // The send error's unfolded IO kind and typed TLS presence, on its own
     // channel so the cause receipt's buckets are frozen.
     on_authorization_transport_diagnostic: Option<serde_json::Value>,
@@ -1481,6 +1484,8 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // macOS a stop request's first source and its tree-only leg's final
     // group probe class.
     include_stream_fence_darwin_stop: Option<serde_json::Value>,
+    // Only literal true beside the origin and cleanup opt-ins.
+    include_stream_fence_windows_leader_wait: Option<serde_json::Value>,
 }
 
 impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
@@ -1522,6 +1527,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             on_authorization_mitigation_diagnostic: CommandArg::from_command(item(
                 "onAuthorizationMitigationDiagnostic",
             ))?,
+            on_authorization_challenge_diagnostic: CommandArg::from_command(item(
+                "onAuthorizationChallengeDiagnostic",
+            ))?,
             on_authorization_transport_diagnostic: CommandArg::from_command(item(
                 "onAuthorizationTransportDiagnostic",
             ))?,
@@ -1560,6 +1568,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             ))?,
             include_stream_fence_darwin_stop: CommandArg::from_command(item(
                 "includeStreamFenceDarwinStop",
+            ))?,
+            include_stream_fence_windows_leader_wait: CommandArg::from_command(item(
+                "includeStreamFenceWindowsLeaderWait",
             ))?,
         })
     }
@@ -1637,6 +1648,7 @@ fn authorized_stream_rejection(
     include_stream_fence_cancel_wait_owner_phase: bool,
     include_stream_fence_stop_request_source: bool,
     include_stream_fence_darwin_stop: bool,
+    include_stream_fence_windows_leader_wait: bool,
 ) -> tauri::ipc::InvokeError {
     let fence_rejection =
         include_stream_fence_origin && error == stream_lifecycle::STOP_UNCONFIRMED;
@@ -1654,6 +1666,12 @@ fn authorized_stream_rejection(
     });
     if let Some(cleanup) = receipts.cleanup.filter(|_| include_stream_fence_cleanup) {
         rejection["streamFenceCleanup"] = serde_json::json!(cleanup);
+        if let Some(leader_wait) = receipts
+            .windows_leader_wait
+            .filter(|_| include_stream_fence_windows_leader_wait)
+        {
+            rejection["streamFenceWindowsLeaderWait"] = serde_json::json!(leader_wait);
+        }
         // The fence records a taskkill failure only with its own stop
         // request's or timeout's `tree_unconfirmed` leg.
         if let Some(taskkill) = receipts
@@ -1702,7 +1720,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
 ) -> Result<(), tauri::ipc::InvokeError> {
     use authorization_connector_diagnostics::ConnectorPhaseSnapshot;
     use authorization_response_diagnostics::{
-        ResponseMitigationReceipt, ResponseReadSnapshot, ResponseReadTiming,
+        ChallengeCandidate, ResponseMitigationReceipt, ResponseReadSnapshot, ResponseReadTiming,
         ResponseRejectionReceipt,
     };
     use authorization_send_diagnostics::{
@@ -1719,6 +1737,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         on_authorization_cause_diagnostic,
         on_authorization_response_diagnostic,
         on_authorization_mitigation_diagnostic,
+        on_authorization_challenge_diagnostic,
         on_authorization_transport_diagnostic,
         on_authorization_io_diagnostic,
         on_authorization_connector_diagnostic,
@@ -1732,6 +1751,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_cancel_wait_owner_phase,
         include_stream_fence_stop_request_source,
         include_stream_fence_darwin_stop,
+        include_stream_fence_windows_leader_wait,
     } = request;
     let webview = || AsRef::<tauri::Webview<R>>::as_ref(&window).clone();
     let response_channel =
@@ -1743,18 +1763,29 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
     // The read timing joins the response receipt itself, never a
     // mitigation marker alone.
     let has_response_channel = response_channel.is_some();
-    // Either channel alone is enough; each send fails on its own.
-    let response_rejection_observer = (response_channel.is_some() || mitigation_channel.is_some())
-        .then(|| {
-            move |receipt: ResponseRejectionReceipt, mitigation: ResponseMitigationReceipt| {
-                if let Some(channel) = &response_channel {
-                    let _ = channel.send(receipt);
-                }
-                if let Some(channel) = &mitigation_channel {
-                    let _ = channel.send(mitigation);
-                }
+    let challenge_channel =
+        authorization_diagnostic_channel_id(on_authorization_challenge_diagnostic)
+            .map(|id| id.channel_on::<R, ChallengeCandidate>(webview()));
+    // Any one channel alone is enough; each send fails on its own. The
+    // challenge candidate is moved out first, never serialized with the
+    // receipt, and dropped unsent without its own channel.
+    let response_rejection_observer = (response_channel.is_some()
+        || mitigation_channel.is_some()
+        || challenge_channel.is_some())
+    .then(|| {
+        move |mut receipt: ResponseRejectionReceipt, mitigation: ResponseMitigationReceipt| {
+            let challenge = receipt.take_challenge();
+            if let Some(channel) = &response_channel {
+                let _ = channel.send(receipt);
             }
-        });
+            if let Some(channel) = &mitigation_channel {
+                let _ = channel.send(mitigation);
+            }
+            if let (Some(channel), Some(challenge)) = (&challenge_channel, challenge) {
+                let _ = channel.send(challenge);
+            }
+        }
+    });
     let receipt_channel = authorization_diagnostic_channel_id(on_authorization_diagnostic)
         .map(|id| id.channel_on::<R, SendFailureReceipt>(webview()));
     let cause_channel = authorization_diagnostic_channel_id(on_authorization_cause_diagnostic)
@@ -1844,6 +1875,8 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_stop_request_source == Some(serde_json::Value::Bool(true));
     let include_stream_fence_darwin_stop =
         include_stream_fence_darwin_stop == Some(serde_json::Value::Bool(true));
+    let include_stream_fence_windows_leader_wait =
+        include_stream_fence_windows_leader_wait == Some(serde_json::Value::Bool(true));
     let keep_awake = window.try_state::<keep_awake::KeepAwake>();
     let _awake = keep_awake.as_deref().map(keep_awake::KeepAwake::activity);
     execute_stream_command(
@@ -1870,6 +1903,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
             include_stream_fence_cancel_wait_owner_phase,
             include_stream_fence_stop_request_source,
             include_stream_fence_darwin_stop,
+            include_stream_fence_windows_leader_wait,
         )
     })
 }
@@ -3038,7 +3072,7 @@ mod tests {
             ] {
                 // The origin opt-in alone, and beside the cleanup, Windows
                 // taskkill, root report, owner phase, stop request source and
-                // read timing connector opt-ins and all nine current channels.
+                // read timing connector opt-ins and all ten current channels.
                 for with_others in [false, true] {
                     for fence in &optional {
                         let mut body = serde_json::json!({
@@ -3057,6 +3091,8 @@ mod tests {
                                 "onAuthorizationConnectorDiagnostic",
                                 "onAuthorizationResponseReadDiagnostic",
                                 "onAuthorizationResponseReadTimingDiagnostic",
+                                // An older ABI ignores the challenge channel.
+                                "onAuthorizationChallengeDiagnostic",
                             ]
                             .into_iter()
                             .enumerate()
@@ -3911,6 +3947,7 @@ mod tests {
                         phase,
                         source,
                         darwin,
+                        false,
                     )
                     .0,
                     *expected,
@@ -3940,6 +3977,7 @@ mod tests {
                     true,
                     true,
                     true,
+                    false,
                 )
                 .0,
                 with_cleanup(failure),
@@ -4432,6 +4470,7 @@ mod tests {
                             opted_in,
                             opted_in,
                             opted_in,
+                            false,
                         )
                         .0
                     })
@@ -4463,6 +4502,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
             )
             .0,
             serde_json::json!(stream_lifecycle::STOP_UNCONFIRMED)

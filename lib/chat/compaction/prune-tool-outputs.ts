@@ -1,5 +1,10 @@
 import type { UIMessage } from "ai";
 import { safeCountTokens } from "@/lib/token-utils";
+import { collectSandboxDeliveryReceipts } from "@/lib/chat/sandbox-attachment-links";
+import {
+  dropReceiptUnlessExecRetained,
+  isStartedTerminalExec,
+} from "./terminal-start-receipt";
 
 /**
  * Default rolling token budget for tool outputs (protection window).
@@ -86,6 +91,7 @@ interface ToolPart {
   state?: string;
   input?: any;
   output?: any;
+  terminalStartReceipt?: unknown;
 }
 
 /** Keep mutation outcomes without retaining file contents or arbitrary error text. */
@@ -222,7 +228,8 @@ const buildPlaceholderFromParts = (
         (input?.action
           ? `${input.action} ${input.session ?? ""}`.trim()
           : "unknown");
-      const shortCmd = cmd.length > 80 ? cmd.slice(0, 77) + "..." : cmd;
+      const shortCmd =
+        cmd.length > 80 ? sliceStorageText(cmd, 0, 77) + "..." : cmd;
       const exitCode =
         output?.exitCode ??
         output?.exit_code ??
@@ -350,6 +357,21 @@ const buildPlaceholder = (part: ToolPart): string => {
 
 const isCompactPlaceholderOutput = (output: unknown): output is string =>
   typeof output === "string" && COMPACT_PLACEHOLDER_PATTERN.test(output);
+
+/**
+ * Replaces a completed part's full result with its placeholder. A started
+ * exec keeps its start receipt beside it (see terminal-start-receipt.ts); an
+ * already compact part, with any receipt it kept, is returned unchanged.
+ */
+const withCompactOutput = (part: ToolPart): ToolPart => {
+  if (isCompactPlaceholderOutput(part.output)) return part;
+  const { terminalStartReceipt: _receipt, ...rest } = part;
+  return {
+    ...rest,
+    output: buildPlaceholder(part),
+    ...(isStartedTerminalExec(part) ? { terminalStartReceipt: true } : {}),
+  };
+};
 
 const isPrunableToolPart = (part: ToolPart): boolean => {
   const toolName = part.type?.startsWith(TOOL_TYPE_PREFIX)
@@ -571,15 +593,15 @@ const compactToolPartForStorage = (
     return part;
   }
 
-  return {
-    ...part,
+  return dropReceiptUnlessExecRetained(part, {
+    ...(PROTECTED_TOOLS.has(toolName)
+      ? {
+          ...part,
+          output: compactProtectedToolOutputForStorage(toolName, part.output),
+        }
+      : withCompactOutput(part)),
     input: compactToolPartInputForStorage(toolName, part.input),
-    output: PROTECTED_TOOLS.has(toolName)
-      ? compactProtectedToolOutputForStorage(toolName, part.output)
-      : isCompactPlaceholderOutput(part.output)
-        ? part.output
-        : buildPlaceholder(part),
-  };
+  });
 };
 
 // ---------------------------------------------------------------------------
@@ -822,13 +844,13 @@ const compactNonCompletedPartForStorage = (
 ): UIMessage["parts"][number] => {
   const toolPart = part as ToolPart;
   if (toolPart.type?.startsWith(TOOL_TYPE_PREFIX)) {
-    return {
+    return dropReceiptUnlessExecRetained(toolPart, {
       ...toolPart,
       input: compactToolPartInputForStorage(
         toolPart.type.slice(TOOL_TYPE_PREFIX.length),
         toolPart.input,
       ),
-    } as UIMessage["parts"][number];
+    }) as UIMessage["parts"][number];
   }
 
   if ("data" in part) {
@@ -841,39 +863,58 @@ const compactNonCompletedPartForStorage = (
   return part;
 };
 
+type TextPart = Extract<
+  UIMessage["parts"][number],
+  { type: "text" | "reasoning" }
+>;
+
+const isTextPart = (part: UIMessage["parts"][number]): part is TextPart =>
+  (part.type === "text" || part.type === "reasoning") &&
+  typeof part.text === "string";
+
+/** Keeps the longest truncation of a text part that `fits` accepts. */
+const truncateTextPartToFit = (
+  part: TextPart,
+  fits: (candidate: UIMessage["parts"][number]) => boolean,
+): UIMessage["parts"][number] | null => {
+  const truncatedTo = (length: number) =>
+    ({
+      ...part,
+      text: truncateStorageString(part.text, length),
+    }) as UIMessage["parts"][number];
+  let best = truncatedTo(0);
+  if (!fits(best)) return null;
+
+  let low = 1;
+  let high = part.text.length;
+  while (low <= high) {
+    const midpoint = Math.floor((low + high) / 2);
+    const candidate = truncatedTo(midpoint);
+    if (fits(candidate)) {
+      best = candidate;
+      low = midpoint + 1;
+    } else {
+      high = midpoint - 1;
+    }
+  }
+  return best;
+};
+
 const fitSinglePartToByteLimit = (
   part: UIMessage["parts"][number],
   byteLimit: number,
   estimateSizeBytes: (value: unknown) => number,
 ): UIMessage["parts"][number] | null => {
-  if (
-    (part.type === "text" || part.type === "reasoning") &&
-    typeof part.text === "string"
-  ) {
-    let low = 0;
-    let high = part.text.length;
-    let best: UIMessage["parts"][number] | null = null;
-
-    while (low <= high) {
-      const midpoint = Math.floor((low + high) / 2);
-      const candidate = {
-        ...part,
-        text: truncateStorageString(part.text, midpoint),
-      } as UIMessage["parts"][number];
-      if (estimateSizeBytes([candidate]) <= byteLimit) {
-        best = candidate;
-        low = midpoint + 1;
-      } else {
-        high = midpoint - 1;
-      }
-    }
-
-    return best;
+  if (isTextPart(part)) {
+    return truncateTextPartToFit(
+      part,
+      (candidate) => estimateSizeBytes([candidate]) <= byteLimit,
+    );
   }
 
   const toolPart = part as ToolPart;
   if (toolPart.type?.startsWith(TOOL_TYPE_PREFIX)) {
-    const minimalToolPart = {
+    const minimalToolPart = dropReceiptUnlessExecRetained(toolPart, {
       type: toolPart.type,
       toolCallId: toolPart.toolCallId,
       state: toolPart.state,
@@ -886,7 +927,7 @@ const fitSinglePartToByteLimit = (
             ),
           }
         : {}),
-    } as UIMessage["parts"][number];
+    }) as UIMessage["parts"][number];
     if (estimateSizeBytes([minimalToolPart]) <= byteLimit) {
       return minimalToolPart;
     }
@@ -933,7 +974,47 @@ const enforceStorageByteLimit = (
     afterSizeBytes = estimateSizeBytes(compactedParts);
   }
 
+  // Fit the largest text first. If it cannot make enough space on its own,
+  // continue with the next largest part before giving up the receipt.
+  const fitTextAroundReceipt = (): boolean => {
+    const textParts = compactedParts
+      .flatMap((part, index) =>
+        isTextPart(part) && part.text.length > 0
+          ? [{ part, index, sizeBytes: estimateSizeBytes(part) }]
+          : [],
+      )
+      .sort((a, b) => b.sizeBytes - a.sizeBytes);
+    const fittedParts = compactedParts.slice();
+    let shortenedCount = 0;
+
+    for (const { part, index } of textParts) {
+      const fittedPart = truncateTextPartToFit(part, (candidate) => {
+        fittedParts[index] = candidate;
+        return estimateSizeBytes(fittedParts) <= byteLimit;
+      });
+      shortenedCount++;
+      if (fittedPart) {
+        fittedParts[index] = fittedPart;
+        compactedParts = fittedParts;
+        compactedCount += shortenedCount;
+        afterSizeBytes = estimateSizeBytes(compactedParts);
+        return true;
+      }
+      fittedParts[index] = { ...part, text: "" };
+    }
+
+    return false;
+  };
+
   while (compactedParts.length > 1 && afterSizeBytes > byteLimit) {
+    // Inline sandbox links resolve only through stored delivery receipts, so
+    // shorten text rather than drop a receipt while that alone meets the cap.
+    if (
+      collectSandboxDeliveryReceipts([compactedParts[0]]).length > 0 &&
+      fitTextAroundReceipt()
+    ) {
+      break;
+    }
     compactedParts = compactedParts.slice(1);
     compactedCount++;
     afterSizeBytes = estimateSizeBytes(compactedParts);
@@ -1185,13 +1266,7 @@ export function pruneToolOutputs(
     const newParts = msg.parts.map((part, pi) => {
       if (!toPrune.has(`${mi}:${pi}`)) return part;
 
-      const toolPart = part as ToolPart;
-      const placeholder = buildPlaceholder(toolPart);
-
-      return {
-        ...toolPart,
-        output: placeholder,
-      } as typeof part;
+      return withCompactOutput(part as ToolPart) as typeof part;
     });
 
     return { ...msg, parts: newParts } as typeof msg;

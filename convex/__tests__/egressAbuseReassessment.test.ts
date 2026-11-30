@@ -258,10 +258,9 @@ it("reads only the retained candidate of an overlap case and adds one audit read
   ])
     expect(convex.tables[table] ?? []).toHaveLength(0);
 
-  // The review and enforcement read keeps its cross-root guard.
+  // The enforcement re-read keeps its cross-root guard.
   await expect(
-    (review.readRunEvidence as any).handler(convex, {
-      serviceKey: KEY,
+    review.collectRunEvidence(convex as any, {
       userId: USER,
       chatId: CHAT,
       runId: RUN,
@@ -271,7 +270,48 @@ it("reads only the retained candidate of an overlap case and adds one audit read
   ).resolves.toEqual({ status: "unavailable", reason: "concurrent_run" });
 });
 
+it.each([
+  ["a browser snapshot", { terminal_evidence_state: "unverified" }, 0, 1],
+  [
+    "a worker save that lost terminal evidence",
+    { terminal_evidence_state: "incomplete" },
+    1,
+    1,
+  ],
+  [
+    "a compacted start receipt on a row saved before provenance",
+    {
+      parts: [
+        {
+          ...terminal("call-real-id", COMMAND, "output-available"),
+          output: `[Terminal: ran '${COMMAND}', exit code 0]`,
+          terminalStartReceipt: true,
+        },
+      ],
+    },
+    0,
+    1,
+  ],
+])(
+  "reads the candidate's %s as incomplete",
+  async (_label, change, commands, incomplete) => {
+    await seedCandidate();
+    Object.assign(
+      convex.tables.messages.find(({ id }: any) => id === "msg-assistant"),
+      change,
+    );
+    await recordCase();
+    const { evidence } = await reassess();
+    expect(evidence.commands).toHaveLength(commands);
+    expect(evidence.coverage.incompleteToolCalls).toBe(incomplete);
+  },
+);
+
 describe("fails closed without returning evidence", () => {
+  const historyLimited = {
+    outcome: "manual_review",
+    reason: "account_runs_unverified",
+  } as const;
   const record = (change: (value: any) => void) => {
     const value: any = overlapRecord();
     change(value);
@@ -310,6 +350,23 @@ describe("fails closed without returning evidence", () => {
       "an overlap case that kept no candidate",
       () => recordCase(overlapRecord({ run: undefined })),
       "no_candidate",
+    ],
+    [
+      "a history-limited case that kept no candidate",
+      () =>
+        recordCase(overlapRecord({ decision: historyLimited, run: undefined })),
+      "no_candidate",
+    ],
+    [
+      "a history-limited record that claims read evidence",
+      () =>
+        recordCase(
+          record((value) => {
+            value.reason = historyLimited.reason;
+            value.evidenceMode = "exact_run";
+          }),
+        ),
+      "record_invalid",
     ],
     [
       "a record whose owner does not hash to the case",

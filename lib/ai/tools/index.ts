@@ -11,6 +11,13 @@ import { createRunTerminalCmd } from "./run-terminal-cmd";
 import { createInteractTerminalSession } from "./interact-terminal-session";
 import { createGetTerminalFiles } from "./get-terminal-files";
 import { createFile, createFileEdit, createFileWrite } from "./file";
+import {
+  createFileViewPreviewUrlResolver,
+  type FileViewPreviewUrlRenewalSummary,
+} from "./utils/file-view-preview-urls";
+import { getSandboxUploadedFileUrl } from "./utils/sandbox-file-uploader";
+import type { Id } from "@/convex/_generated/dataModel";
+import type { OwnerCheckedUserImageUrl } from "@/lib/utils/file-transform-utils";
 import { createWebSearch } from "./web-search";
 import { createOpenUrlTool } from "./open-url";
 import { createTodoWrite } from "./todo-write";
@@ -55,6 +62,7 @@ import type {
   AgentToolApprovalRequester,
   AgentActiveTimeMeasurer,
   SandboxManager,
+  ReaderUsageReporter,
 } from "@/types";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import type { Geo } from "@vercel/functions";
@@ -97,6 +105,7 @@ export type CreateToolsRuntimePolicy = {
   keepE2BLeaseAliveForRun?: boolean;
   browserAgentId?: string;
   onBrowserOwnershipLost?: () => void;
+  onReaderUsage?: ReaderUsageReporter;
   /** Parent Agent runs only: stop after an abandoned handoff was committed.
    * Omitting it keeps an uncontrolled handoff holding the run. */
   onBrowserHandoffAbandoned?: () => void;
@@ -110,6 +119,12 @@ export type CreateToolsRuntimePolicy = {
   /** Expose variant hunt tools only when the caller already evaluated the
    * hunt rollout for this user. Starting a hunt re-checks the flag. */
   findingHuntToolsEnabled?: boolean;
+  /** Durable Agent runs only: keep run-minted file-view preview URLs fresh
+   * across tool rebuilds and provider requests (`renewProviderImageUrls`). */
+  renewFileViewPreviewUrls?: boolean;
+  /** With `renewFileViewPreviewUrls`: the user image URLs this run's
+   * `processMessageFiles` call obtained from the owner-checked lookup. */
+  ownerCheckedUserImageUrls?: readonly OwnerCheckedUserImageUrl[];
 };
 
 export type SandboxSessionUsage = {
@@ -332,12 +347,42 @@ export const createTools = (
     appendMetadataStream,
     onToolCost,
     onToolFailure,
+    onReaderUsage: runtimePolicy.onReaderUsage,
     requestToolApproval,
     autoReviewEvidenceEnabled,
     measureAgentActiveTime,
     onSandboxResourceMetrics,
     auxiliaryVision,
   };
+
+  // One resolver per run so aliases outlive model-specific tool rebuilds.
+  const renewalEvent =
+    (event: string) => (summary: FileViewPreviewUrlRenewalSummary) =>
+      phLogger.event(event, {
+        trigger_run_id: triggerRunId,
+        surface: summary.surface,
+        expired_image_count: summary.expired,
+        renewed_image_count: summary.renewed,
+        reused_image_count: summary.reused,
+        failed_image_count: summary.failed,
+        lookup_count: summary.lookups,
+        event_version: 1,
+      });
+  const fileViewPreviewUrls = runtimePolicy.renewFileViewPreviewUrls
+    ? createFileViewPreviewUrlResolver({
+        sign: (fileId) =>
+          getSandboxUploadedFileUrl({
+            fileId: fileId as Id<"files">,
+            userId: userID,
+            signal: runtimePolicy.signal,
+          }),
+        onRenewal: renewalEvent("file_view_preview_url_renewal"),
+        onUserImageRenewal: renewalEvent("user_image_url_renewal"),
+      })
+    : undefined;
+  for (const { fileId, url } of runtimePolicy.ownerCheckedUserImageUrls ?? []) {
+    fileViewPreviewUrls?.rememberUserImage(fileId, url);
+  }
 
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
@@ -353,7 +398,7 @@ export const createTools = (
       run_terminal_cmd: createRunTerminalCmd(context),
       interact_terminal_session: createInteractTerminalSession(context),
       get_terminal_files: createGetTerminalFiles(context),
-      file: createFile(context),
+      file: createFile(context, "file", fileViewPreviewUrls),
       file_edit: createFileEdit(context),
       file_write: createFileWrite(context),
       todo_write: createTodoWrite(context),
@@ -557,6 +602,8 @@ export const createTools = (
     stopE2BSandboxRunLeaseHeartbeat,
     setCurrentModelName,
     getToolsForModel,
+    renewFileViewPreviewImageUrls: fileViewPreviewUrls?.renewProviderMessages,
+    renewUserImageUiMessages: fileViewPreviewUrls?.renewUserImageUiMessages,
   };
 };
 

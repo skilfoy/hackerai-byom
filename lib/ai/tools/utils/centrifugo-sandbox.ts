@@ -6,7 +6,9 @@ import {
   recordAttachmentCommandReceiver,
   recordAttachmentCommandSetupAttempt,
   readAttachmentCommandReceiverClientError,
+  classifyRunnerSpawnError,
   type AttachmentClientSelection,
+  type AttachmentCommandTerminal,
   type AttachmentCommandReceiverClientError,
   type AttachmentDownloadBoundary,
   type AttachmentDownloadShellContextObservation,
@@ -51,10 +53,15 @@ import { abortableDelay } from "@/lib/utils/abortable-delay";
 import {
   DESKTOP_SESSION_CHALLENGE,
   DESKTOP_SESSION_PROOF,
+  continuesPastUnknownOutcome,
   type DesktopDispatchGate,
   type PublishedDesktopCommand,
 } from "@/lib/centrifugo/desktop-session";
-import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
+import {
+  LocalConnectionLostError,
+  type LocalOperationKind,
+  type LocalUnreconciledCause,
+} from "@/lib/chat/local-connection-stop";
 import { IncompleteFileWriteError } from "./incomplete-file-write";
 import { EventEmitter } from "events";
 import { Centrifuge, errorCodes, type Subscription } from "centrifuge";
@@ -108,8 +115,11 @@ import {
   type NativePathResolutionFailure,
   type NativePathReceiverMode,
   getLocalFileRequestFailure,
+  hasUnknownExecutionOutcome,
   isLocalCommandRelayUnsubscribedError,
+  markDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 
 const VALID_MESSAGE_TYPES = new Set([
   "command_output_unavailable",
@@ -363,7 +373,10 @@ const redactTransferDetails = (
   return redacted;
 };
 
+// A published operation whose outcome is unknown may still run on the host:
+// sending it again could duplicate it, so it is never retried.
 const isTransientCommandTimeoutError = (error: unknown): boolean =>
+  !hasUnknownExecutionOutcome(error) &&
   TRANSIENT_COMMAND_TIMEOUT_ERROR_PATTERN.test(getErrorMessage(error));
 
 /**
@@ -397,6 +410,24 @@ const isPreconnectTransportClosure = (error: unknown): boolean => {
       false
   );
 };
+
+/** The content-free cause of a receiver that ended without a terminal. */
+function unreconciledCause(
+  reason: ReceiverCleanupReason,
+): LocalUnreconciledCause {
+  switch (reason) {
+    case "unreconciled":
+      return "host_returned_unretained";
+    case "deadline":
+      return "receiver_deadline";
+    case "output_unavailable":
+      return "output_unavailable";
+    case "cancel_failed":
+      return "cancel_unconfirmed";
+    default:
+      return "receiver_failed";
+  }
+}
 
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -557,6 +588,31 @@ export interface CentrifugoConfig {
   tokenSecret: string;
 }
 
+/** A published operation this run continued past with an unknown outcome. */
+export type UnknownDesktopOperation = Readonly<{
+  operationId: string;
+  kind: LocalOperationKind;
+  cause: LocalUnreconciledCause;
+}>;
+
+/** The owner's handle on one published operation's registry entry. */
+export interface PublishedOperationRegistration {
+  /** Settled with a known outcome: nothing remains to reconcile. */
+  release(): void;
+  /**
+   * Its outcome is unknown and it may still run. It stays recorded for the
+   * run, is never reconciled or published again, and the gate is told so a
+   * later dispatch first needs a fresh proof of the same session. Pass
+   * `reconciled` only when the observer itself settled it during a proof it
+   * accepted, which needs no further report. Idempotent.
+   */
+  markUnknown(cause: LocalUnreconciledCause, reconciled?: boolean): void;
+}
+
+/** Output could not be recovered after the same Desktop session returned. */
+export const DESKTOP_OUTPUT_UNRECONCILED_MESSAGE =
+  "The Desktop connection was interrupted and its output could not be recovered after it reconnected";
+
 /**
  * Centrifugo-based sandbox that implements E2B-compatible interface.
  * Uses Centrifugo pub/sub for real-time command streaming.
@@ -573,6 +629,11 @@ export class CentrifugoSandbox extends EventEmitter {
       acknowledgedOutput: boolean;
       terminalAckPublished: boolean;
       lastReceivedSequence: number;
+      /** The received frame type that settled this result. */
+      terminal: AttachmentCommandTerminal;
+      /** A Desktop receiver's own error frame carried the exact native
+       * stop-unconfirmed message. Never set from output or other hosts. */
+      desktopStopUnconfirmed?: true;
     }
   >();
   private readonly reportedNativePathFailures =
@@ -583,6 +644,11 @@ export class CentrifugoSandbox extends EventEmitter {
   private readonly publishedCommands = new Map<
     string,
     PublishedDesktopCommand
+  >();
+  /** Published operations with an unknown outcome; never forgotten or resent. */
+  private readonly unknownOperations = new Map<
+    string,
+    UnknownDesktopOperation
   >();
 
   constructor(
@@ -639,16 +705,39 @@ export class CentrifugoSandbox extends EventEmitter {
     return [...this.publishedCommands.values()];
   }
 
+  /** Operations this run continued past with an unknown outcome. */
+  getUnknownOperations(): UnknownDesktopOperation[] {
+    return [...this.unknownOperations.values()];
+  }
+
   /**
    * Record an operation whose execution publication began, until it settles.
    * One without replayable output reports outputComplete() false, so a host
-   * return while it is active stops the run for manual Resume.
+   * return while it is active settles it as an unknown outcome.
    */
-  registerPublishedOperation(operation: PublishedDesktopCommand): () => void {
-    this.publishedCommands.set(operation.commandId, operation);
-    return () => {
-      if (this.publishedCommands.get(operation.commandId) === operation)
-        this.publishedCommands.delete(operation.commandId);
+  registerPublishedOperation(
+    operation: PublishedDesktopCommand,
+  ): PublishedOperationRegistration {
+    const { commandId, kind } = operation;
+    // The gate that admitted this publication is the one told of its outcome.
+    const gate = this.dispatchGate;
+    this.publishedCommands.set(commandId, operation);
+    const take = () => {
+      if (this.publishedCommands.get(commandId) !== operation) return false;
+      this.publishedCommands.delete(commandId);
+      return true;
+    };
+    return {
+      release: () => void take(),
+      markUnknown: (cause, reconciled = false) => {
+        if (!take()) return;
+        this.unknownOperations.set(
+          commandId,
+          Object.freeze({ operationId: commandId, kind, cause }),
+        );
+        if (!reconciled)
+          gate?.reportUncertainExecution?.({ cause, operation: kind });
+      },
     };
   }
 
@@ -1310,6 +1399,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
       const result = await new Promise<CommandResult>((resolve, fail) => {
         let commandPublicationStarted = false;
+        // Settled as unknown on a run that continues past it.
+        let outcomeUnknown = false;
         const reject = (
           error: unknown,
           retryable = false,
@@ -1322,6 +1413,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 error,
                 commandPublicationStarted,
                 retryable && !commandPublicationStarted,
+                outcomeUnknown,
               );
           // Every rejection follows cleanup; never fabricate a reason.
           if (cleanupReason)
@@ -1454,28 +1546,40 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
         const published: PublishedDesktopCommand = {
           commandId,
+          kind: "command",
           // Sequenced frames are accepted only in order, so a received
           // terminal means every frame before it was received too.
           outputComplete: () => acknowledgedOutput && terminalReceived,
           resumeOutput: () => {
             void sendOutputCursor("command_output_resume", true);
           },
+          abandon: () => {
+            if (settled) return;
+            settled = true;
+            cleanup("unreconciled");
+            reject(new Error(DESKTOP_OUTPUT_UNRECONCILED_MESSAGE));
+          },
         };
-        let unregisterPublished: (() => void) | undefined;
+        let registration: PublishedOperationRegistration | undefined;
         const markPublicationStarted = () => {
           commandPublicationStarted = true;
-          unregisterPublished ??= this.registerPublishedOperation(published);
+          registration ??= this.registerPublishedOperation(published);
         };
 
         const cleanup = (reason: ReceiverCleanupReason) => {
           cleanupReason = reason;
           diagnostics.finish(reason);
           // Published, but neither a terminal nor a confirmed cancellation
-          // arrived: execution may continue. Stop the run before forgetting
-          // it, so no recovery or later dispatch can proceed past it.
-          if (unregisterPublished && !terminalReceived && reason !== "canceled")
-            gate?.failUncertainExecution?.();
-          unregisterPublished?.();
+          // arrived: execution may continue. Keep it recorded as unknown, and
+          // let no later dispatch proceed past it without a fresh proof.
+          if (!terminalReceived && reason !== "canceled") {
+            registration?.markUnknown(
+              unreconciledCause(reason),
+              reason === "unreconciled",
+            );
+            outcomeUnknown =
+              registration !== undefined && continuesPastUnknownOutcome(gate);
+          } else registration?.release();
           dispatchAbort.abort();
           clearTimeout(acknowledgementTimer);
           // Every terminal path must release Stop callers before clearing the
@@ -1629,7 +1733,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           triggeredBySignal = false,
         ): Promise<boolean> => {
           cancelTriggeredBySignal ||= triggeredBySignal;
-          if (settled) return Promise.resolve(true);
+          // Settled. A command whose outcome is unknown may still run, so
+          // Stop never reports it terminated. It also sends no command_cancel:
+          // the receiver is already closed, and nothing about an unknown
+          // operation is published again. Stop reports it unconfirmed and
+          // the caller keeps reporting its outcome as unknown.
+          if (settled) return Promise.resolve(!outcomeUnknown);
           if (cancelAttemptPromise) return cancelAttemptPromise;
 
           cancelAttemptPromise = new Promise<boolean>((resolveAttempt) => {
@@ -1843,6 +1952,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   acknowledgedOutput,
                   terminalAckPublished: terminalCursorPublished,
                   lastReceivedSequence: lastStreamSequence,
+                  terminal: { type: "exit" },
                 });
                 resolve(completed);
               };
@@ -1928,6 +2038,20 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   acknowledgedOutput,
                   terminalAckPublished: terminalCursorPublished,
                   lastReceivedSequence: lastStreamSequence,
+                  terminal: {
+                    type: "error",
+                    // Only this frame's own message from a non-Desktop
+                    // runner; Desktop and unknown hosts stay unclassified.
+                    ...(this.connectionInfo.isDesktop === false && {
+                      runnerSpawnError: classifyRunnerSpawnError(
+                        message.message,
+                      ),
+                    }),
+                  },
+                  ...(this.connectionInfo.isDesktop === true &&
+                    message.message === STOP_UNCONFIRMED_MESSAGE && {
+                      desktopStopUnconfirmed: true as const,
+                    }),
                 });
                 resolve(completed);
               };
@@ -2095,9 +2219,24 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 // not implement transport-fragment reassembly.
                 await subscription!.publish(commandMessage);
               } else {
+                let first = true;
                 for (const fragment of fragmentCentrifugoMessage(
                   commandMessage as unknown as Record<string, unknown>,
                 )) {
+                  // As in isolated dispatch: each later fragment waits for a
+                  // verified host, and none follows once the command settled
+                  // (for example as unknown). A partial request is never
+                  // restarted or completed.
+                  if (!first) {
+                    while (gate && !gate.isReady())
+                      await gate.waitUntilReady(dispatchAbort.signal);
+                    dispatchAbort.signal.throwIfAborted();
+                    if (settled)
+                      throw new Error(
+                        "Command ended before dispatch completed",
+                      );
+                  }
+                  first = false;
                   await subscription!.publish(fragment);
                 }
               }
@@ -2403,7 +2542,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // Diagnostics cannot replace the original guarded failure.
           }
         }
-        throw new NativePathResolutionError(
+        const resolutionError = new NativePathResolutionError(
           failure,
           receiverMode
             ? {
@@ -2412,6 +2551,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
             : undefined,
         );
+        throw receipt?.desktopStopUnconfirmed
+          ? markDesktopStopUnconfirmed(resolutionError)
+          : resolutionError;
       }
       nativePaths?.set(path, resolved);
       return resolved;
@@ -2487,16 +2629,44 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         copyOwnerStage: copyRole && "shell_detection",
       });
     } catch (error) {
-      if (observation) observation.detectShellResult = "rejected";
+      if (observation) {
+        observation.detectShellResult = "rejected";
+        delete observation.detectShellTerminal;
+      }
       throw error;
     }
     if (probe.exitCode !== 0) {
-      if (observation)
+      if (observation) {
         observation.detectShellResult =
           probe.exitCode === -1
             ? "nonzero_exit_minus_one"
             : "nonzero_exit_other";
-      throw persistenceCommandError("Failed to detect local shell", probe);
+        const receipt =
+          probe.exitCode === -1 ? this.commandReceipts.get(probe) : undefined;
+        if (receipt) observation.detectShellTerminal = { ...receipt.terminal };
+        else delete observation.detectShellTerminal;
+        if (
+          this.connectionInfo.isDesktop === true &&
+          receipt?.terminal.type === "error"
+        ) {
+          try {
+            // Join only the exact probe receipt to existing native ACKs.
+            // Keep the identifier out of the attachment error and its metadata.
+            phLogger.info("attachment_download_desktop_shell_probe_error", {
+              diagnostic_version: 1,
+              service: this.getRelayTrafficSource(),
+              trigger_run_id: this.triggerRunId,
+              command_id: receipt.commandId,
+            });
+          } catch {
+            // Correlation logging must not change the attachment failure.
+          }
+        }
+      }
+      throw this.persistenceErrorForCommand(
+        "Failed to detect local shell",
+        probe,
+      );
     }
     this.shellKind = probe.stdout.trim() === "$BASH_VERSION" ? "cmd" : "bash";
     return this.shellKind;
@@ -2617,8 +2787,24 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       signal,
     });
     if (result.exitCode !== 0) {
-      throw persistenceCommandError("Failed to create directory", result);
+      throw this.persistenceErrorForCommand(
+        "Failed to create directory",
+        result,
+      );
     }
+  }
+
+  /** This relay's own `result` ended in a Desktop receiver's exact native
+   * stop-unconfirmed `error` frame. Copies, output and other hosts are false. */
+  isDesktopStopUnconfirmedResult(result: CommandResult): boolean {
+    return this.commandReceipts.get(result)?.desktopStopUnconfirmed === true;
+  }
+
+  private persistenceErrorForCommand(message: string, result: CommandResult) {
+    const error = persistenceCommandError(message, result);
+    return this.isDesktopStopUnconfirmedResult(result)
+      ? markDesktopStopUnconfirmed(error)
+      : error;
   }
 
   // Cache for the detected HTTP client, and whether a probe found it.
@@ -2686,6 +2872,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
   }
 
+  private throwIfAttachmentProbeStopUnconfirmed(result: CommandResult): void {
+    if (this.isDesktopStopUnconfirmedResult(result)) {
+      throw markDesktopStopUnconfirmed(new Error(STOP_UNCONFIRMED_MESSAGE));
+    }
+  }
+
   private async resolvePowerShellExecutable(
     signal?: AbortSignal,
   ): Promise<string> {
@@ -2713,6 +2905,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         { displayName: "", timeoutMs: 5_000, signal },
       );
       signal?.throwIfAborted();
+      this.throwIfAttachmentProbeStopUnconfirmed(result);
       if (
         result.exitCode === 0 &&
         result.stdout.trim() === "hackerai-powershell-ready"
@@ -2862,6 +3055,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         shell === "bash" ? "command -v curl || true" : "where curl 2>nul",
         { displayName: "", signal },
       );
+      this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
       if (
         curlCheck.exitCode === 0 &&
         /curl(?:\.exe)?/i.test(curlCheck.stdout)
@@ -3285,7 +3479,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               { displayName: i === 0 ? `Writing: ${fileName}` : "", signal },
             );
             if (result.exitCode !== 0) {
-              throw persistenceCommandError("Failed to write file", result);
+              throw this.persistenceErrorForCommand(
+                "Failed to write file",
+                result,
+              );
             }
           }
           // files.write replaces existing checkpoints, as the native and POSIX paths do.
@@ -3295,7 +3492,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: "", signal },
           );
           if (decodeResult.exitCode !== 0) {
-            throw persistenceCommandError(
+            throw this.persistenceErrorForCommand(
               "Failed to decode file",
               decodeResult,
             );
@@ -3319,7 +3516,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             signal,
           });
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
           return;
         }
@@ -3341,7 +3541,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             { displayName: offset === 0 ? `Writing: ${fileName}` : "", signal },
           );
           if (result.exitCode !== 0) {
-            throw persistenceCommandError("Failed to write file", result);
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
           }
         }
       }
@@ -3451,21 +3654,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       if (result.exitCode !== 0) {
         const failureDetail =
           result.stderr || result.stdout || `exit status ${result.exitCode}`;
-        throw recordLocalCopyFailure(
-          Object.assign(
-            new Error(`Failed to prepare local file: ${failureDetail}`),
-            { exitCode: result.exitCode },
-          ),
-          {
-            shell: destCtx.useBash ? "bash" : "cmd",
-            receiverMode: () => this.receiverMode(),
-            sourcePath: sourceCtx.path,
-            destinationPath: destCtx.path,
-            stderr: result.stderr,
-            // Only this relay's returned result has a receipt.
-            receipt: this.commandReceipts.get(result),
-          },
+        const copyError = Object.assign(
+          new Error(`Failed to prepare local file: ${failureDetail}`),
+          { exitCode: result.exitCode },
         );
+        if (this.isDesktopStopUnconfirmedResult(result))
+          markDesktopStopUnconfirmed(copyError);
+        throw recordLocalCopyFailure(copyError, {
+          shell: destCtx.useBash ? "bash" : "cmd",
+          receiverMode: () => this.receiverMode(),
+          sourcePath: sourceCtx.path,
+          destinationPath: destCtx.path,
+          stderr: result.stderr,
+          // Only this relay's returned result has a receipt.
+          receipt: this.commandReceipts.get(result),
+        });
       }
     },
 
@@ -3745,32 +3948,35 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               path,
               nativePath,
             ]);
-            throw recordAttachmentDownloadFailure(
-              new Error(
-                `Failed to download file: ${safeStderr}\n` +
-                  `  source: [redacted-url]\n` +
-                  `  destination: [redacted-destination-path]\n` +
-                  `  command: ${httpClient}\n` +
-                  `  exitCode: ${result.exitCode}\n` +
-                  `  diagnostics: ${diagnosticOutput}`,
-              ),
-              {
-                platform: this.isWindows()
-                  ? "windows"
-                  : ["linux", "darwin", "freebsd", "openbsd"].includes(
-                        this.connectionInfo.osInfo?.platform ?? "",
-                      )
-                    ? "posix"
-                    : "unknown",
-                shell: useBash ? "bash" : "cmd",
-                httpClient,
-                exitCode: result.exitCode,
-                stderr: result.stderr,
-                directoryProbe,
-                clientSelection,
-                ...(curlProgress && { curlProgressStdout: result.stdout }),
-              },
+            const downloadError = new Error(
+              `Failed to download file: ${safeStderr}\n` +
+                `  source: [redacted-url]\n` +
+                `  destination: [redacted-destination-path]\n` +
+                `  command: ${httpClient}\n` +
+                `  exitCode: ${result.exitCode}\n` +
+                `  diagnostics: ${diagnosticOutput}`,
             );
+            // Only the final attempt's own receipt.
+            if (this.isDesktopStopUnconfirmedResult(result))
+              markDesktopStopUnconfirmed(downloadError);
+            throw recordAttachmentDownloadFailure(downloadError, {
+              platform: this.isWindows()
+                ? "windows"
+                : ["linux", "darwin", "freebsd", "openbsd"].includes(
+                      this.connectionInfo.osInfo?.platform ?? "",
+                    )
+                  ? "posix"
+                  : "unknown",
+              shell: useBash ? "bash" : "cmd",
+              httpClient,
+              exitCode: result.exitCode,
+              stderr: result.stderr,
+              directoryProbe,
+              clientSelection,
+              ...(curlProgress && { curlProgressStdout: result.stdout }),
+              // Only this relay's returned result has a receipt.
+              terminal: this.commandReceipts.get(result)?.terminal,
+            });
           }
         } finally {
           await cleanupPowerShellScript?.().catch(() => undefined);
@@ -3782,6 +3988,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           resultState,
           shellContextStage: shellContextObservation.stage,
           shellContextDetectResult: shellContextObservation.detectShellResult,
+          shellContextDetectTerminal:
+            shellContextObservation.detectShellTerminal,
         });
         throw error;
       }
@@ -3791,6 +3999,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       rawPath: string,
       uploadUrl: string,
       contentType: string,
+      signedContentLength?: number,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
         await this.shellContext(rawPath);
@@ -3842,6 +4051,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             : buildPosixCurlUploadCommand(uploadPath, uploadUrl, contentType, {
                 sslNoRevoke:
                   this.isWindows() && (await this.detectCurlCaps()).sslNoRevoke,
+                signedContentLength,
               });
       } else if (httpClient === "wget") {
         command = `wget -q --method=PUT --header=${escapedContentType} --body-file=${escapedPath} -O - ${escapedUrl}`;

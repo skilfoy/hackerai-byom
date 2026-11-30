@@ -1,13 +1,18 @@
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
-import { streamText, type LanguageModel } from "ai";
+import { streamText, type LanguageModel, type ModelMessage } from "ai";
 import { TextDecoderStream, WritableStream } from "node:stream/web";
 import { withProviderStreamTimeout } from "../provider-stream-timeout";
 import { extractOpenRouterMetadataFromError } from "@/lib/api/openrouter-metadata";
 import {
+  classifyProviderOverflowError,
   extractErrorDetails,
+  getProviderErrorCategory,
   getProviderStatusCode,
+  isInvalidImageInputError,
 } from "@/lib/utils/error-utils";
 import { getOpenRouterStreamErrorContext } from "@/lib/utils/openrouter-stream-error-context";
+import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import { describeOpenRouterRequestJsonEscape } from "../openrouter-request-json-escape";
 import { withOpenRouterStreamErrorContext } from "../openrouter-stream-error-context";
 
 const edge = require("next/dist/compiled/@edge-runtime/primitives/fetch");
@@ -33,6 +38,257 @@ afterAll(() => {
   for (const [key, descriptor] of descriptors) {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor);
     else Reflect.deleteProperty(globalThis, key);
+  }
+});
+
+const ESCAPE_ERROR =
+  "Failed to deserialize the JSON body into the target type: unexpected end of hex escape";
+const ESCAPE_EVENT = "openrouter_request_json_escape_diagnostic";
+
+function jsonEscapeDiagnosticCalls(warn: jest.SpyInstance) {
+  return warn.mock.calls.flatMap(([value]) =>
+    typeof value === "string" && value.includes(ESCAPE_EVENT)
+      ? [JSON.parse(value)]
+      : [],
+  );
+}
+
+async function streamOpenRouterError(input: {
+  modelId?: string;
+  messages: ModelMessage[];
+  error?: {
+    code: number | string;
+    message: string;
+    param?: unknown;
+    metadata?: unknown;
+  };
+  bedrock?: boolean;
+}) {
+  const error = input.error ?? { code: 400, message: ESCAPE_ERROR };
+  const fetch = jest.fn().mockResolvedValue(
+    new Response(`data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" },
+    }),
+  );
+  const model = withOpenRouterStreamErrorContext(
+    createOpenRouter({ apiKey: "synthetic-unused", fetch }).chat(
+      input.modelId ?? DEEPSEEK_1017_SLUG,
+    ),
+    { bedrockStreamRejectionDiagnostic: input.bedrock },
+  );
+  const observed: unknown[] = [];
+  const stream = streamText({
+    model,
+    messages: input.messages,
+    maxRetries: 0,
+    onError: ({ error }) => {
+      observed.push(error);
+    },
+  });
+  const parts = [];
+  for await (const part of stream.fullStream) parts.push(part);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(observed).toHaveLength(1);
+  expect(observed[0]).toMatchObject(error);
+  expect(parts.find((part) => part.type === "error")?.error).toBe(observed[0]);
+  return observed[0];
+}
+
+it("projects a flat Bedrock SDK error into closed diagnostics without changing the operational error", async () => {
+  const error = await streamOpenRouterError({
+    modelId: "x-ai/grok-4.6",
+    bedrock: true,
+    messages: [{ role: "user", content: "synthetic" }],
+    error: {
+      code: 400,
+      message: "invalid_request",
+      param: "messages[19].content[1].image_url",
+      metadata: {
+        provider_name: "PRIVATE_PROVIDER_CANARY",
+        raw: {
+          error: {
+            message:
+              "Image in a tool result is unsupported. PRIVATE_RAW_CANARY",
+          },
+        },
+      },
+    },
+  });
+  const details = extractErrorDetails(error);
+  expect(details).toMatchObject({
+    openrouterBedrockStreamRejectionVersion: 1,
+    openrouterBedrockStreamRejectionParameter: "image",
+    openrouterBedrockStreamRejectionRawFormat: "object",
+    openrouterBedrockStreamRejectionMarker: "media",
+  });
+  expect(JSON.stringify(getOpenRouterStreamErrorContext(error))).not.toMatch(
+    /PRIVATE_|messages\[19\]|unsupported/,
+  );
+  expect(getProviderStatusCode(details)).toBe(400);
+  expect(getProviderErrorCategory(details)).toBe("provider_4xx");
+  expect(classifyProviderOverflowError(error)).toBeNull();
+  expect(isInvalidImageInputError(error)).toBe(false);
+  expect(details.providerRawError).toBeUndefined();
+  expect(details.providerErrorParam).toBeUndefined();
+  expect(extractOpenRouterMetadataFromError(error)).toEqual({});
+});
+
+it.each([
+  { bedrock: false, code: 400 },
+  { bedrock: true, code: 502 },
+])(
+  "does not project a Bedrock diagnostic for $bedrock / $code",
+  async ({ bedrock, code }) => {
+    const error = await streamOpenRouterError({
+      modelId: "x-ai/grok-4.6",
+      bedrock,
+      messages: [{ role: "user", content: "synthetic" }],
+      error: {
+        code,
+        message: "invalid_request",
+        param: "messages[0].tool_call_id",
+      },
+    });
+    expect(extractErrorDetails(error)).not.toHaveProperty(
+      "openrouterBedrockStreamRejectionVersion",
+    );
+  },
+);
+
+it("distinguishes an outer bad surrogate from nested tool JSON through the SDK", async () => {
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await streamOpenRouterError({
+      messages: [{ role: "user", content: "PRIVATE_CANARY \ud83d" }],
+    });
+    await streamOpenRouterError({
+      messages: [
+        { role: "user", content: "Valid pair 😀 and literal \\ud83d" },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "private-call",
+              toolName: "private-tool",
+              input: { privateInput: "\ud83d" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "private-call",
+              toolName: "private-tool",
+              output: { type: "json", value: { privateOutput: "\ud83d" } },
+            },
+          ],
+        },
+      ],
+    });
+    const common = {
+      event: ESCAPE_EVENT,
+      diagnostic_version: 1,
+      source: "sdk_request_body",
+    };
+    expect(jsonEscapeDiagnosticCalls(warn)).toEqual([
+      {
+        ...common,
+        outer: "present",
+        tool_arguments_json: "absent",
+        tool_content_json: "absent",
+      },
+      {
+        ...common,
+        outer: "absent",
+        tool_arguments_json: "present",
+        tool_content_json: "present",
+      },
+    ]);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it("requires the exact DeepSeek error and treats literal escape text as well formed", async () => {
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const messages: ModelMessage[] = [
+      { role: "user", content: "a regular pair 😀 and escaped text \\ud83d" },
+    ];
+    await streamOpenRouterError({ messages, modelId: "unrelated/model" });
+    await streamOpenRouterError({
+      messages,
+      error: { code: 400, message: "Other provider rejection" },
+    });
+    expect(jsonEscapeDiagnosticCalls(warn)).toEqual([]);
+    await streamOpenRouterError({ messages });
+    expect(jsonEscapeDiagnosticCalls(warn)).toEqual([
+      {
+        event: ESCAPE_EVENT,
+        diagnostic_version: 1,
+        source: "sdk_request_body",
+        outer: "absent",
+        tool_arguments_json: "absent",
+        tool_content_json: "absent",
+      },
+    ]);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it("keeps the scan bounded and declines getters without invoking them", () => {
+  const unreadable = jest.fn();
+  const body = Object.defineProperty({}, "messages", {
+    enumerable: true,
+    get: unreadable,
+  });
+  expect(describeOpenRouterRequestJsonEscape(body)).toEqual({
+    outer: "unavailable",
+    tool_arguments_json: "unavailable",
+    tool_content_json: "unavailable",
+  });
+  expect(unreadable).not.toHaveBeenCalled();
+  expect(
+    describeOpenRouterRequestJsonEscape({
+      messages: [{ role: "user", content: "a".repeat(2 * 1024 * 1024) }],
+    }),
+  ).toEqual({
+    outer: "limited",
+    tool_arguments_json: "limited",
+    tool_content_json: "limited",
+  });
+});
+
+it("does not inspect or report a healthy DeepSeek stream", async () => {
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const fetch = jest
+      .fn()
+      .mockResolvedValue(
+        new Response(
+          'data: {"id":"gen-test","model":"deepseek","choices":[{"index":0,"delta":{"content":"reply"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      );
+    const model = withOpenRouterStreamErrorContext(
+      createOpenRouter({ apiKey: "synthetic-unused", fetch }).chat(
+        DEEPSEEK_1017_SLUG,
+      ),
+    );
+    const stream = streamText({
+      model,
+      prompt: "synthetic \ud83d",
+      maxRetries: 0,
+    });
+    expect(await stream.text).toBe("reply");
+    expect(jsonEscapeDiagnosticCalls(warn)).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    warn.mockRestore();
   }
 });
 
@@ -140,7 +396,12 @@ it("associates a frozen error without mutating its shape or replacing the emitte
 });
 
 /** Exercise middleware forwarding with an owned SDK-shaped result. */
-const open = async (parts: unknown[], headers: unknown, cancel = jest.fn()) => {
+const open = async (
+  parts: unknown[],
+  headers: unknown,
+  cancel = jest.fn(),
+  bedrock = false,
+) => {
   const model: LanguageModel = {
     specificationVersion: "v3",
     provider: "openrouter",
@@ -158,7 +419,9 @@ const open = async (parts: unknown[], headers: unknown, cancel = jest.fn()) => {
       response: { headers },
     }),
   };
-  const wrapped = withOpenRouterStreamErrorContext(model);
+  const wrapped = withOpenRouterStreamErrorContext(model, {
+    bedrockStreamRejectionDiagnostic: bedrock,
+  });
   if (typeof wrapped === "string") throw new Error("Expected model");
   return { result: await wrapped.doStream({ prompt: [] }), model, wrapped };
 };
@@ -211,6 +474,50 @@ it("declines reused error identity across calls instead of assigning a preceding
     association: "ambiguous",
   });
   expect(extractOpenRouterMetadataFromError(error)).toEqual({});
+});
+
+it("drops only the closed diagnostics when a Bedrock error is reused or accessor-backed", async () => {
+  const error = Object.freeze({
+    code: "400",
+    param: "messages[3].tool_call_id",
+    metadata: { raw: "unmatched invalid_tool_result" },
+  });
+  const part = { type: "error", error };
+  for (const requestId of ["req-bedrock-first", "req-bedrock-second"]) {
+    const { result } = await open(
+      [part],
+      { "x-request-id": requestId },
+      undefined,
+      true,
+    );
+    expect((await result.stream.getReader().read()).value).toBe(part);
+    if (requestId === "req-bedrock-first") {
+      expect(extractErrorDetails(error)).toMatchObject({
+        openrouterBedrockStreamRejectionParameter: "tool_pairing",
+        openrouterBedrockStreamRejectionRawFormat: "text",
+        openrouterBedrockStreamRejectionMarker: "tool_pairing",
+      });
+    }
+  }
+  expect(extractErrorDetails(error)).not.toHaveProperty(
+    "openrouterBedrockStreamRejectionVersion",
+  );
+
+  const getter = jest.fn(() => {
+    throw new Error("must not run");
+  });
+  const unreadable = { code: 400, message: "invalid_request", metadata: {} };
+  Object.defineProperty(unreadable.metadata, "raw", { get: getter });
+  const unreadablePart = { type: "error", error: unreadable };
+  const { result } = await open([unreadablePart], undefined, undefined, true);
+  expect((await result.stream.getReader().read()).value).toBe(unreadablePart);
+  expect(getter).not.toHaveBeenCalled();
+  expect(getOpenRouterStreamErrorContext(unreadable)?.association).toBe(
+    "same_call",
+  );
+  expect(extractErrorDetails(unreadable)).not.toHaveProperty(
+    "openrouterBedrockStreamRejectionVersion",
+  );
 });
 
 const unreadableHeaderGetter = jest.fn(() => {

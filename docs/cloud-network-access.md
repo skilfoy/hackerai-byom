@@ -323,15 +323,19 @@ A run fails and reaches the environment's existing Trigger error alerts when:
 
 - its configuration is missing or invalid
 - a region has uploaded nothing in the five most recent settled minutes
+- a region's oldest minute is still missing on its final warning scan
 - a collector reported an incomplete minute, dropped events or dropped batches
 - telemetry or the registry cannot be read, or a warning cannot be written or
   recorded
+- more warnings reach their final scan than the run can log
 - an abuse review cannot be queued or dispatched, or expires before dispatch
 
 Warnings are deduplicated per region, minute and owner. Each run logs up to
-20 new warnings, largest first. Later runs can log the rest while their minute
-is still in the evaluation window. A failed log or write of the deduplication
-mark can be retried in the next run. An uncertain write can repeat the warning.
+20 new warnings. It gives the oldest minute priority on its final scan, then
+uses the remaining slots for the largest warnings. Later runs can log deferred
+warnings while their minute is still in the evaluation window. A failed log
+or write of the deduplication mark can be retried in the next run. An uncertain
+write can repeat the warning.
 
 Incomplete minutes include the first partial minute after initial installation.
 Wait for it to leave the evaluation window before expecting a clean run.
@@ -339,8 +343,10 @@ Wait for it to leave the evaluation window before expecting a clean run.
 #### Missing heartbeat
 
 A `<region> collector heartbeat missing` failure says only that no upload for
-that region was stored for any minute in the window. Compare the window from
-three places before naming a cause:
+that region was stored for any minute in the window. For an isolated gap, the
+`Egress telemetry minute missing` log identifies the region and minute that
+missed its last warning scan. Compare the timestamps from three places before
+naming a cause:
 
 1. The failed run logs `Egress collector heartbeat missing` with the region and
    the exact settled UTC window, `windowStart` (inclusive) to `windowEnd`
@@ -382,10 +388,12 @@ collector's service state before inferring a stop. The SOCKS health monitor
 probes the traffic path independently of telemetry collection.
 These logs carry no keys, payloads, identities, addresses or destinations.
 
-To verify the monitor in Preview, upload synthetic telemetry above the Preview
-threshold, then trigger `egress-burst-alerts` manually in Preview with a
-`timestamp` two minutes after the synthetic minute. Confirm that the run
-succeeds and logs the expected warning.
+To verify the monitor in Preview, upload complete telemetry for both regions
+for a test minute and its four preceding minutes. Use quiet batches apart
+from synthetic traffic above the Preview threshold in the test minute.
+Trigger `egress-burst-alerts` manually in Preview with a `timestamp` two
+minutes after the test minute. Confirm that the run succeeds and logs the
+expected warning.
 
 Counts are accepted authenticated SOCKS connections, not HTTP requests: one
 connection can carry many requests, and exact request counts are not
@@ -418,13 +426,20 @@ that chat, run and time, after ownership and network verification. The write is
 best effort and not awaited, so a store outage cannot delay or fail an
 acquisition. The review selects each run's latest acquisition before the
 burst ended and checks the run's persisted timing for overlap. It uses up to
-16 records per workspace from the six hours before the burst. Additional
-records signal incomplete coverage and route the case to manual review. A
+48 records per workspace from the six hours before the burst and up to 16
+distinct runs. Records evicted past that bound make any review whose window
+reaches them incomplete and route the case to manual review. A
 run's repeated reconnects are coalesced atomically without losing the record
 that places it before a burst; see
 [Acquisition links](abuse-response.md#automated-egress-burst-review). The
 older per-run format expires on its original six-hour schedule. These links
 are separate from attribution credentials.
+`E2B_EGRESS_RUN_TIMELINE_SHADOW_ENABLED=true` adds a diagnostic-only run
+timeline at the same boundary; see
+[Run timeline shadow](abuse-response.md#run-timeline-shadow).
+`E2B_EGRESS_TERMINAL_START_SHADOW_ENABLED=true` separately records verified
+foreground terminal starts on that client; see
+[Terminal start shadow](abuse-response.md#terminal-start-shadow).
 
 ### Coverage and delivery
 

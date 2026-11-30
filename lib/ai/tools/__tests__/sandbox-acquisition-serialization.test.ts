@@ -77,6 +77,13 @@ jest.mock("../utils/sandbox-fallback", () => ({
     mockGetSandboxWithFallbackGuard(...args),
 }));
 
+const mockGetSandboxUploadedFileUrl = jest.fn();
+jest.mock("../utils/sandbox-file-uploader", () => ({
+  ...jest.requireActual("../utils/sandbox-file-uploader"),
+  getSandboxUploadedFileUrl: (...args: unknown[]) =>
+    mockGetSandboxUploadedFileUrl(...args),
+}));
+
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn() },
   getPostHogBooleanFlagDecisionForUser: jest.fn(async () => true),
@@ -87,7 +94,12 @@ jest.mock("@/lib/logger", () => ({
 
 import { createTools } from "..";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
-import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
+import { createOpenUrlTool } from "../open-url";
+import { createFile } from "../file";
+import {
+  getPostHogBooleanFlagDecisionForUser,
+  phLogger,
+} from "@/lib/posthog/server";
 import { E2B_COST_PER_MS } from "../utils/e2b-cost";
 
 describe("sandbox acquisition serialization", () => {
@@ -102,6 +114,92 @@ describe("sandbox acquisition serialization", () => {
 
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it("gives only opted-in runs one preview URL resolver across tool rebuilds", () => {
+    const args: Parameters<typeof createTools> = [
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+    ];
+    const lastResolver = () => jest.mocked(createFile).mock.calls.at(-1)![2];
+
+    const plain = createTools(...args);
+    expect(lastResolver()).toBeUndefined();
+    expect(plain.renewFileViewPreviewImageUrls).toBeUndefined();
+
+    args[22] = { renewFileViewPreviewUrls: true };
+    const run = createTools(...args);
+    const resolver = lastResolver();
+    expect(resolver).toBeDefined();
+    run.getToolsForModel("model-kimi-k3");
+    expect(lastResolver()).toBe(resolver);
+    expect(run.renewFileViewPreviewImageUrls).toBe(
+      resolver!.renewProviderMessages,
+    );
+  });
+
+  it("renews only the run's owner-checked user images through the run user's signer", async () => {
+    const amzDate = (ms: number) =>
+      new Date(ms)
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}/, "");
+    const upload = (signedAtMs: number, sig: string) =>
+      `https://files.s3.us-east-1.amazonaws.com/user-1/up.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=${amzDate(signedAtMs)}&X-Amz-Expires=900&X-Amz-Signature=${sig}`;
+    const expired = upload(Date.now() - 3_600_000, "old");
+    const fresh = upload(Date.now() - 1_000, "new");
+    mockGetSandboxUploadedFileUrl.mockResolvedValue(fresh);
+    const signal = new AbortController().signal;
+    const args: Parameters<typeof createTools> = [
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+    ];
+    args[20] = "run-1";
+    const userTurn = (url: string) => [
+      {
+        role: "user" as const,
+        content: [{ type: "file" as const, mediaType: "image/png", data: url }],
+      },
+    ];
+
+    // Without the durable-run opt-in, provenance is ignored.
+    args[22] = {
+      ownerCheckedUserImageUrls: [{ fileId: "file-up", url: expired }],
+    };
+    const plain = createTools(...args);
+    expect(plain.renewUserImageUiMessages).toBeUndefined();
+
+    args[22] = {
+      renewFileViewPreviewUrls: true,
+      signal,
+      ownerCheckedUserImageUrls: [{ fileId: "file-up", url: expired }],
+    };
+    const run = createTools(...args);
+    const sent = await run.renewFileViewPreviewImageUrls!(userTurn(expired));
+
+    expect(JSON.stringify(sent)).toContain(fresh);
+    expect(mockGetSandboxUploadedFileUrl).toHaveBeenCalledTimes(1);
+    expect(mockGetSandboxUploadedFileUrl).toHaveBeenCalledWith({
+      fileId: "file-up",
+      userId: "user-1",
+      signal,
+    });
+    expect(phLogger.event).toHaveBeenCalledWith("user_image_url_renewal", {
+      trigger_run_id: "run-1",
+      surface: "provider_request",
+      expired_image_count: 1,
+      renewed_image_count: 1,
+      reused_image_count: 0,
+      failed_image_count: 0,
+      lookup_count: 1,
+      event_version: 1,
+    });
   });
 
   it.each(["PREVIEW", "PRODUCTION"])(
@@ -172,6 +270,36 @@ describe("sandbox acquisition serialization", () => {
     expect(execute).toHaveBeenCalledTimes(2);
     expect(mockNetworkQuery).not.toHaveBeenCalled();
   });
+
+  it.each(["ask", "agent"] as const)(
+    "hands the runtime Reader meter to open_url in %s mode",
+    (mode) => {
+      const originalKey = process.env.JINA_API_KEY;
+      process.env.JINA_API_KEY = "test-key";
+      try {
+        const onReaderUsage = jest.fn();
+        const args: Parameters<typeof createTools> = [
+          "user-1",
+          "chat-1",
+          {} as never,
+          mode,
+          {} as never,
+        ];
+        args[22] = { onReaderUsage };
+        createTools(...args);
+        const contexts = jest
+          .mocked(createOpenUrlTool)
+          .mock.calls.map(([context]) => context);
+        expect(contexts.length).toBeGreaterThan(0);
+        for (const context of contexts) {
+          expect(context?.onReaderUsage).toBe(onReaderUsage);
+        }
+      } finally {
+        if (originalKey === undefined) delete process.env.JINA_API_KEY;
+        else process.env.JINA_API_KEY = originalKey;
+      }
+    },
+  );
 
   it.each([
     ["agent", "e2b", true],

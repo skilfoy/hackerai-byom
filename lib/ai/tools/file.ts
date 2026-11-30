@@ -21,6 +21,7 @@ import { logger } from "@/lib/logger";
 import { phLogger } from "@/lib/posthog/server";
 import { validateImageBytes } from "@/lib/utils/image-validation";
 import { validateDownloadUrl } from "./utils/path-validation";
+import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
 import {
   getSandboxWithFallbackGuard,
@@ -1270,11 +1271,14 @@ async function uploadViewPreviewFiles(args: {
   payload: SandboxViewPayload;
 }): Promise<{ files: ViewPreviewFile[]; url: string }> {
   const { context, sandbox, sourcePath, payload } = args;
+  if (!payload.data) throw new Error("View preview requires validated bytes.");
 
   const uploaded = await uploadSandboxFileToConvex({
     sandbox,
     userId: context.userID,
     fullPath: sourcePath,
+    // Upload the validated bytes; the sandbox path may have changed since.
+    content: Buffer.from(payload.data, "base64"),
     mediaType: payload.mediaType,
     name: getFilename(sourcePath),
     storageRegion: context.triggerRegion,
@@ -1296,6 +1300,9 @@ async function uploadViewPreviewFiles(args: {
 export const createFile = (
   context: ToolContext,
   toolName: "file" | "file_write" | "file_edit" = "file",
+  /** Agent runs only: run-scoped preview URLs that renew after expiry and
+   * survive tool rebuilds. Omitted, URLs stay cached for this closure. */
+  previewUrlResolver?: FileViewPreviewUrlResolver,
 ) => {
   const { sandboxManager, modelName, getCurrentModelName } = context;
   const getAuxiliaryVision = () =>
@@ -1468,11 +1475,9 @@ export const createFile = (
 
               let viewPayload: SandboxViewPayload;
               try {
-                viewPayload = await readSandboxFileForView(
-                  sandbox,
-                  path,
-                  !!getAuxiliaryVision(),
-                );
+                // Validate the complete bytes on every vision path before the
+                // preview upload can produce a URL a model would receive.
+                viewPayload = await readSandboxFileForView(sandbox, path, true);
               } catch (error) {
                 const classification = classifyFileViewError(error);
                 captureFileViewImageUsage({
@@ -1506,7 +1511,14 @@ export const createFile = (
                 previewFiles = uploadedPreview.files;
                 const previewFileId = String(uploadedPreview.files[0].fileId);
                 validateDownloadUrl(uploadedPreview.url);
-                previewUrlCache.set(previewFileId, uploadedPreview.url);
+                if (previewUrlResolver) {
+                  previewUrlResolver.remember(
+                    previewFileId,
+                    uploadedPreview.url,
+                  );
+                } else {
+                  previewUrlCache.set(previewFileId, uploadedPreview.url);
+                }
               } catch (error) {
                 previewUploadError =
                   error instanceof Error ? error.message : String(error);
@@ -1739,7 +1751,7 @@ export const createFile = (
                 const details = missingFinds
                   .map(
                     (m) =>
-                      `Edit #${m.index}: "${m.find.length > 50 ? m.find.slice(0, 50) + "..." : m.find}"`,
+                      `Edit #${m.index}: "${m.find.length > 50 ? m.find.slice(0, 50).replace(/[\uD800-\uDBFF]$/, "") + "..." : m.find}"`,
                   )
                   .join("\n");
                 return {
@@ -1914,8 +1926,10 @@ export const createFile = (
           if (previewFile) {
             try {
               const previewFileId = String(previewFile.fileId);
-              let imageUrl = previewUrlCache.get(previewFileId);
-              if (!imageUrl) {
+              let imageUrl = previewUrlResolver
+                ? await previewUrlResolver.resolve(previewFileId)
+                : previewUrlCache.get(previewFileId);
+              if (!imageUrl && !previewUrlResolver) {
                 imageUrl = await getSandboxUploadedFileUrl({
                   fileId: previewFile.fileId,
                   userId: context.userID,
@@ -1924,7 +1938,9 @@ export const createFile = (
 
               if (imageUrl) {
                 validateDownloadUrl(imageUrl);
-                previewUrlCache.set(previewFileId, imageUrl);
+                if (!previewUrlResolver) {
+                  previewUrlCache.set(previewFileId, imageUrl);
+                }
                 try {
                   captureFileViewImageUsage({
                     context,

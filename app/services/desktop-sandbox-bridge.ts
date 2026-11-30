@@ -80,6 +80,7 @@ import {
   desktopInvocationUnknownDiagnostic,
   desktopStreamFenceDiagnostic,
   desktopStreamFenceRendererCancelDiagnostic,
+  desktopStreamFenceWindowsLeaderWaitDiagnostic,
   parseNativeStreamFenceRejection,
   type DesktopInvocationAdmissionDiagnostic,
   type DesktopInvocationRejectionDiagnostic,
@@ -89,11 +90,17 @@ import {
   type DesktopStreamFenceCleanupFailure,
   type DesktopStreamFenceOrigin,
   type DesktopStreamFenceStopRequestSource,
+  type DesktopStreamFenceWindowsLeaderState,
   type NativeStreamFenceDarwinStop,
   type NativeStreamFenceWindowsTaskkill,
 } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
 import { captureDesktopOperationReadinessFailure } from "@/lib/analytics/desktop-operation-readiness";
+import {
+  isAuthorizationChallengeOrigin,
+  parseNativeAuthorizationChallenge,
+  uploadNativeAuthorizationChallenge,
+} from "@/lib/desktop/authorization-challenge-diagnostic";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
 import {
   readClosedConvexAuthProviderState,
@@ -654,6 +661,7 @@ interface DesktopBridgeConfig {
       operationChannels?: boolean;
       commandStdin?: boolean;
     };
+    nativeSession?: { launchId: string; pageGeneration: number };
   }) => Promise<{
     connectionId: string;
     centrifugoToken: string;
@@ -765,6 +773,19 @@ export class DesktopSandboxBridge {
     this.relayTelemetry =
       config.relayTelemetry ??
       new DesktopRelayTelemetry(captureAuthenticatedEvent);
+  }
+
+  /** Read after getOsInfo(), which proves this launch's native identity. */
+  private registrationNativeSession() {
+    const session = this.nativeSession;
+    return session
+      ? {
+          nativeSession: {
+            launchId: session.launchId,
+            pageGeneration: session.pageGeneration,
+          },
+        }
+      : {};
   }
 
   getConnectionId(): string | null {
@@ -1132,6 +1153,8 @@ export class DesktopSandboxBridge {
           operationChannels: true,
           ...(commandStdin && { commandStdin: true }),
         },
+        // Lets the server recognize this same session when it reconnects.
+        ...this.registrationNativeSession(),
       });
     } catch (error) {
       // Observe only: an authentication rejection before any connection ID
@@ -1965,6 +1988,13 @@ export class DesktopSandboxBridge {
     let mitigationOpen = true;
     let responseReadOpen = true;
     let responseReadTimingOpen = true;
+    // The challenge record has its own latch and fence, independent of the
+    // analytics identity: it is uploaded once and never joins any final.
+    let challengeOpen = true;
+    const challengeFenced = () =>
+      this.isStoppingOrStopped ||
+      this.operationRouter !== router ||
+      this.connectionId !== connectionId;
     let streamFenceOrigin: DesktopStreamFenceOrigin | null = null;
     let streamFenceCleanupFailure: DesktopStreamFenceCleanupFailure | null =
       null;
@@ -1975,6 +2005,7 @@ export class DesktopSandboxBridge {
     let streamFenceStopRequestSource: DesktopStreamFenceStopRequestSource | null =
       null;
     let streamFenceDarwinStop: NativeStreamFenceDarwinStop | null = null;
+    let windowsLeaderState: DesktopStreamFenceWindowsLeaderState | null = null;
     let sendReceipt: NativeAuthorizationSendReceipt | null = null;
     let sendCause: NativeAuthorizationSendCause | null = null;
     let sendTransport: NativeAuthorizationSendTransport | null = null;
@@ -2031,6 +2062,7 @@ export class DesktopSandboxBridge {
         mitigationOpen = false;
         responseReadOpen = false;
         responseReadTimingOpen = false;
+        challengeOpen = false;
         terminalLatched = true;
         if (cancelAttempts) cancelAttempts.open = false;
         const streamFence =
@@ -2046,6 +2078,10 @@ export class DesktopSandboxBridge {
                 streamFenceDarwinStop,
               )
             : null;
+        const windowsLeaderWait = desktopStreamFenceWindowsLeaderWaitDiagnostic(
+          streamFence,
+          windowsLeaderState,
+        );
         const rendererCancel =
           cancelAttempts &&
           desktopStreamFenceRendererCancelDiagnostic(
@@ -2073,7 +2109,11 @@ export class DesktopSandboxBridge {
                 ...(invocationSpawnHint && { invocationSpawnHint }),
                 ...(invocationUnknown && { invocationUnknown }),
                 ...(streamFence && {
-                  streamFence: { ...streamFence, ...rendererCancel },
+                  streamFence: {
+                    ...streamFence,
+                    ...rendererCancel,
+                    ...windowsLeaderWait,
+                  },
                 }),
               }),
             ...(invocationRejected &&
@@ -2145,6 +2185,7 @@ export class DesktopSandboxBridge {
     let connectorChannel: object | undefined;
     let responseReadChannel: object | undefined;
     let responseReadTimingChannel: object | undefined;
+    let challengeChannel: object | undefined;
     // Set before the invocation, once both channels it joins exist.
     let readTimingConnectorOffered = false;
     try {
@@ -2298,6 +2339,29 @@ export class DesktopSandboxBridge {
           responseReadTimingChannel && connectorChannel,
         );
       }
+      // Created after every optional receipt channel, so none of their
+      // construction changes. Offered to any authorized-capable native app on
+      // the canonical or a localhost page, whatever the analytics identity; an
+      // older native app ignores it. A record goes only to this origin's own
+      // endpoint.
+      if (
+        !usesPublishedLegacyDesktopCommands(nativeAppVersion) &&
+        isAuthorizationChallengeOrigin(globalThis.location?.origin)
+      ) {
+        try {
+          const challenge = new Channel<unknown>();
+          challenge.onmessage = (value) => {
+            if (!challengeOpen) return;
+            challengeOpen = false;
+            if (challengeFenced()) return;
+            const record = parseNativeAuthorizationChallenge(value);
+            if (record) uploadNativeAuthorizationChallenge(record);
+          };
+          challengeChannel = challenge;
+        } catch {
+          challengeChannel = undefined;
+        }
+      }
       const channel = new Channel<StreamChunk>();
       channel.onmessage = (chunk) => {
         if (chunk.type === "exit") {
@@ -2343,6 +2407,9 @@ export class DesktopSandboxBridge {
               ...(mitigationChannel && {
                 onAuthorizationMitigationDiagnostic: mitigationChannel,
               }),
+              ...(challengeChannel && {
+                onAuthorizationChallengeDiagnostic: challengeChannel,
+              }),
               ...(transportChannel && {
                 onAuthorizationTransportDiagnostic: transportChannel,
               }),
@@ -2380,6 +2447,7 @@ export class DesktopSandboxBridge {
               ...(streamFenceWindowsOffered && {
                 includeStreamFenceCancelWaitOwnerPhase: true,
                 includeStreamFenceStopRequestSource: true,
+                includeStreamFenceWindowsLeaderWait: true,
               }),
               // Only with the origin and cleanup opt-ins, and only to Darwin
               // Desktop. An older native app ignores it and keeps the cleanup.
@@ -2416,6 +2484,9 @@ export class DesktopSandboxBridge {
             : null;
           streamFenceDarwinStop = streamFenceDarwinOffered
             ? (fenceRejection?.darwinStop ?? null)
+            : null;
+          windowsLeaderState = streamFenceWindowsOffered
+            ? (fenceRejection?.windowsLeaderState ?? null)
             : null;
           if (invocationTrace.adapter) {
             // One read of the message yields every class.
@@ -2485,6 +2556,7 @@ export class DesktopSandboxBridge {
         connectorChannel,
         responseReadChannel,
         responseReadTimingChannel,
+        challengeChannel,
       ]) {
         try {
           (

@@ -13,7 +13,6 @@ import type { GoalJudgment } from "@/lib/goals/contracts";
 import { api as goalApi } from "@/convex/_generated/api";
 import { getConvexClient as goalConvex } from "@/lib/db/convex-client";
 import { createRunSteerInbox } from "@/lib/chat/agent-steer-backend";
-import { isAgentSteeringEnabled } from "@/lib/experiments/agent-steering.server";
 import {
   getGoal,
   goalServiceKey,
@@ -22,11 +21,14 @@ import {
 } from "@/lib/goals/server";
 import { scheduleGoalContinuation } from "./agent-goal-dispatch";
 import { scheduleQueuedMessageDispatch } from "./agent-queue-dispatch";
+import { recordLocalAutoContinueStop } from "./agent-local-auto-continue";
 import { captureAgentFollowUp } from "@/lib/analytics/agent-follow-up";
 import { trace } from "@opentelemetry/api";
 import { getAgentRunClockContext } from "@/lib/chat/agent-run-clock";
 import { restoreProviderRecoveryContext } from "@/lib/chat/provider-recovery-context";
 import { estimateSummaryInputTokens } from "@/lib/chat/summarization/helpers";
+import { estimateToolSchemaTokens } from "@/lib/chat/summarization/rolling-context";
+import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
 import {
@@ -47,6 +49,7 @@ import {
 import {
   BrowserHandoffAbandonedError,
   manualAgentResumeFinishReason,
+  type AgentResumeTrigger,
 } from "@/lib/chat/manual-agent-resume";
 import { enforceRegionalSubscriptionFirst } from "@/lib/experiments/regional-subscription-first.server";
 import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
@@ -106,6 +109,8 @@ import {
   type ByomRoute,
 } from "@/lib/ai/byom";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { getSameCallGrokBedrockPromptContextLimit } from "@/lib/utils/openrouter-stream-error-context";
 import {
   AGENT_PROVIDER_IDLE_TIMEOUT_MS,
   AGENT_PROVIDER_TOTAL_TIMEOUT_MS,
@@ -171,7 +176,6 @@ import {
   replaceUsageSettlementState,
   shouldSettleUsageMidRun,
   reservePaidDailyFreeAllowanceRequest,
-  verifyPaidDailyFreeAllowanceReservationOwnership,
   type PaidDailyFreeAllowanceReservation,
   UsageRefundTracker,
 } from "@/lib/rate-limit";
@@ -240,11 +244,11 @@ import {
   getPostHogBooleanFlagDecisionForUser,
 } from "@/lib/posthog/server";
 import {
-  AGENT_LIMIT_WRAPUP_FLAG,
   AGENT_RUNTIME_CHECKPOINT_FLAG,
   createAgentRuntimeCheckpoint,
   resolveAgentRuntimeCheckpointEnabled,
 } from "@/lib/chat/agent-runtime-checkpoint";
+import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
 import {
   evaluateFlashRouting,
   getActiveFlashRoutingAssignment,
@@ -328,6 +332,7 @@ import {
   type ActiveRuntimeBudget,
   type RuntimeSettlementWatchdog,
 } from "@/lib/chat/active-runtime-budget";
+import { assertResumedAgentRunCapacity } from "@/lib/chat/agent-resume-capacity";
 import {
   AgentApprovalAuthorizationError,
   verifyAgentToolApprovalInputAuthorization,
@@ -353,6 +358,7 @@ import {
   prepareAgentFinishContinuation,
   getMaxAgentFirstRecoveryModel,
   getNextProviderDisconnectRetryModel,
+  prepareGrokBedrockContextRecovery,
   prepareProviderDisconnectContinuation,
   type ProviderDisconnectContinuationRejection,
   PROVIDER_DISCONNECT_CONTINUATION_PROMPT,
@@ -1638,8 +1644,12 @@ export type AgentLongPayload = {
   requestRegionClass?: RequestRegionClass;
   isAutoContinue?: boolean;
   isAutomaticContinuation?: boolean;
-  /** A user-initiated run resuming this saved manual-resume stop. */
+  /** A run resuming this saved manual-resume stop. */
   resumeFromFinishReason?: string;
+  /** Whether the user or the server started that resume (HAC-275). */
+  resumeTrigger?: AgentResumeTrigger;
+  /** The stopped run this automatic continuation resumes. */
+  localAutoContinueOfRunId?: string;
   regenerate?: boolean;
   isNewChat?: boolean;
   limitRescue?: LimitRescueRequest;
@@ -1818,6 +1828,7 @@ export const agentLongTask = task({
       isAutoContinue,
       isAutomaticContinuation,
       resumeFromFinishReason,
+      resumeTrigger,
       regenerate,
       isNewChat,
       limitRescue,
@@ -2072,6 +2083,7 @@ export const agentLongTask = task({
       endpoint,
       isAutoContinue: !!isAutoContinue,
       resumeFromFinishReason,
+      resumeTrigger,
       getFailureSignalContext: (error) =>
         agentFailureSignalContext(error, triggerSignal, userStopSignal.signal),
       setRunMetadata: (key, value) => {
@@ -2338,6 +2350,7 @@ export const agentLongTask = task({
         processedMessages,
         selectedModel,
         sandboxFiles,
+        ownerCheckedUserImageUrls,
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
@@ -2551,25 +2564,19 @@ export const agentLongTask = task({
       // Claimed goals checkpoint progress and continue across runs, including
       // past step limits. Do not add time- or limit-pressure prompts to
       // initial, resumed, or automatic goal runs.
-      const [runtimeCheckpointEnabled, limitWrapUpEnabled] = activeGoal
-        ? [false, false]
-        : await Promise.all(
-            [AGENT_RUNTIME_CHECKPOINT_FLAG, AGENT_LIMIT_WRAPUP_FLAG].map(
-              (flagKey) =>
-                resolveAgentRuntimeCheckpointEnabled({
-                  signal: userStopSignal.signal,
-                  loadDecision: () =>
-                    getPostHogBooleanFlagDecisionForUser(
-                      flagKey,
-                      userId,
-                      undefined,
-                      { sendFeatureFlagEvents: false },
-                    ),
-                }),
-            ),
-          );
       const runtimeCheckpoint = createAgentRuntimeCheckpoint({
-        enabled: runtimeCheckpointEnabled,
+        enabled:
+          !activeGoal &&
+          (await resolveAgentRuntimeCheckpointEnabled({
+            signal: userStopSignal.signal,
+            loadDecision: () =>
+              getPostHogBooleanFlagDecisionForUser(
+                AGENT_RUNTIME_CHECKPOINT_FLAG,
+                userId,
+                undefined,
+                { sendFeatureFlagEvents: false },
+              ),
+          })),
         maxDurationMs: agentLongMaxDurationMs,
         getElapsedTimeMs: runtimeBudget.getElapsedTimeMs,
         onExposed: (timing) =>
@@ -2582,21 +2589,20 @@ export const agentLongTask = task({
             ...timing,
             $process_person_profile: false,
           }),
-        limitWrapUp: {
-          enabled: limitWrapUpEnabled,
-          onExposed: (exposure) =>
-            phLogger.event("agent_limit_wrapup_exposed", {
-              userId,
-              trigger_run_id: ctx.run.id,
-              chat_id: chatId,
-              flag_key: AGENT_LIMIT_WRAPUP_FLAG,
-              [`$feature/${AGENT_LIMIT_WRAPUP_FLAG}`]: true,
-              subscription_tier: subscription,
-              ...exposure,
-              $process_person_profile: false,
-            }),
-        },
       });
+      const limitWrapUp = activeGoal
+        ? undefined
+        : createAgentLimitWrapUp({
+            onExposed: (exposure) =>
+              phLogger.event("agent_limit_wrapup_exposed", {
+                userId,
+                trigger_run_id: ctx.run.id,
+                chat_id: chatId,
+                subscription_tier: subscription,
+                ...exposure,
+                $process_person_profile: false,
+              }),
+          });
       userStopSignal.signal.throwIfAborted();
       runtimeSettlementWatchdog = createRuntimeSettlementWatchdog({
         delayMs: AGENT_LONG_RUNTIME_SETTLEMENT_WATCHDOG_MS,
@@ -2793,7 +2799,9 @@ export const agentLongTask = task({
               }
 
               const allowanceReservation =
-                await reservePaidDailyFreeAllowanceRequest(allowanceContext);
+                await reservePaidDailyFreeAllowanceRequest(allowanceContext, {
+                  requireExistingConsent: !limitRescue,
+                });
               error.metadata = {
                 ...error.metadata,
                 paidDailyFreeAllowance: paidDailyFreeAllowanceStatusToMetadata(
@@ -2922,6 +2930,20 @@ export const agentLongTask = task({
                 );
               });
             };
+            const logAllowanceLostAfterWait =
+              (stage: "approval" | "auto_review" | "user_wait") =>
+              (reason: string) => {
+                triggerLogger.warn(
+                  "[agent-long] daily allowance lease unavailable after wait",
+                  {
+                    chatId,
+                    userId,
+                    runId: ctx.run.id,
+                    stage,
+                    reason,
+                  },
+                );
+              };
             const revalidateAfterApprovalSuspend = async (
               input: AgentToolApprovalInputRecord,
             ) => {
@@ -2994,15 +3016,21 @@ export const agentLongTask = task({
                   authorization.subscription,
                 );
 
-              await checkRateLimitCapacity(
+              await assertResumedAgentRunCapacity({
                 userId,
-                mode,
-                authorization.subscription,
-                currentModelExtraUsageConfig,
-                selectedModel,
-                authorization.organizationId,
-                freeQuotaSubject,
-              );
+                admittedAllowanceReservation: paidDailyFreeAllowanceReservation,
+                checkCapacity: () =>
+                  checkRateLimitCapacity(
+                    userId,
+                    mode,
+                    authorization.subscription,
+                    currentModelExtraUsageConfig,
+                    selectedModel,
+                    authorization.organizationId,
+                    freeQuotaSubject,
+                  ),
+                onAllowanceLost: logAllowanceLostAfterWait("approval"),
+              });
               if (authorization.subscription === "free") {
                 const lock = await acquireFreeRunConcurrencyLock(
                   freeUsageSubject,
@@ -3068,42 +3096,21 @@ export const agentLongTask = task({
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
                 );
-              const admittedAllowanceReservation =
-                paidDailyFreeAllowanceReservation;
-              if (admittedAllowanceReservation) {
-                // Included capacity was already exhausted when this run was
-                // admitted; it continues only on its original lease and cap.
-                const ownership =
-                  await verifyPaidDailyFreeAllowanceReservationOwnership(
+              await assertResumedAgentRunCapacity({
+                userId,
+                admittedAllowanceReservation: paidDailyFreeAllowanceReservation,
+                checkCapacity: () =>
+                  checkRateLimitCapacity(
                     userId,
-                    admittedAllowanceReservation,
-                  );
-                if (!ownership.owned) {
-                  triggerLogger.warn(
-                    "[agent-long] daily allowance lease unavailable after user wait",
-                    {
-                      chatId,
-                      userId,
-                      runId: ctx.run.id,
-                      reason: ownership.reason,
-                    },
-                  );
-                  throw new AgentApprovalAuthorizationError(
-                    "authorization_mismatch",
-                    "The daily allowance for this run is no longer available.",
-                  );
-                }
-              } else {
-                await checkRateLimitCapacity(
-                  userId,
-                  mode,
-                  currentEntitlement.subscription,
-                  currentModelExtraUsageConfig,
-                  selectedModel,
-                  currentEntitlement.organizationId,
-                  freeQuotaSubject,
-                );
-              }
+                    mode,
+                    currentEntitlement.subscription,
+                    currentModelExtraUsageConfig,
+                    selectedModel,
+                    currentEntitlement.organizationId,
+                    freeQuotaSubject,
+                  ),
+                onAllowanceLost: logAllowanceLostAfterWait("user_wait"),
+              });
               if (currentEntitlement.subscription === "free") {
                 await checkFreeMonthlyCostLimit(freeUsageSubject);
                 const lock = await acquireFreeRunConcurrencyLock(
@@ -3182,15 +3189,21 @@ export const agentLongTask = task({
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
                 );
-              await checkRateLimitCapacity(
+              await assertResumedAgentRunCapacity({
                 userId,
-                mode,
-                currentEntitlement.subscription,
-                currentModelExtraUsageConfig,
-                selectedModel,
-                currentEntitlement.organizationId,
-                freeQuotaSubject,
-              );
+                admittedAllowanceReservation: paidDailyFreeAllowanceReservation,
+                checkCapacity: () =>
+                  checkRateLimitCapacity(
+                    userId,
+                    mode,
+                    currentEntitlement.subscription,
+                    currentModelExtraUsageConfig,
+                    selectedModel,
+                    currentEntitlement.organizationId,
+                    freeQuotaSubject,
+                  ),
+                onAllowanceLost: logAllowanceLostAfterWait("auto_review"),
+              });
               if (currentEntitlement.subscription === "free") {
                 await checkFreeMonthlyCostLimit(freeUsageSubject);
               }
@@ -3274,6 +3287,8 @@ export const agentLongTask = task({
               getBrowserHandoffNotes,
               waitForBrowserHandoff,
               canRecoverBrowserHandoff,
+              renewFileViewPreviewImageUrls,
+              renewUserImageUiMessages,
             } = createTools(
               userId,
               chatId,
@@ -3313,7 +3328,10 @@ export const agentLongTask = task({
                 notesRelevantRecallEnabled: await notesRecallAssignment,
                 findingHuntToolsEnabled: await findingHuntAssignment,
                 signal: userStopSignal.signal,
+                onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
                 keepE2BLeaseAliveForRun: true,
+                renewFileViewPreviewUrls: true,
+                ownerCheckedUserImageUrls,
                 onBrowserOwnershipLost: () =>
                   stopSignal.abort("browser_ownership_lost"),
                 onBrowserHandoffAbandoned: () =>
@@ -3382,6 +3400,14 @@ export const agentLongTask = task({
             );
             const tools = baseTools;
             const getToolsForModel = getBaseToolsForModel;
+            // Auxiliary vision fetches the same user image URLs the provider
+            // would; give it the same copy-on-write renewal.
+            const withRenewedUserImageUrls = async (
+              messages: UIMessage[],
+            ): Promise<UIMessage[]> =>
+              renewUserImageUiMessages && !userStopSignal.signal.aborted
+                ? await renewUserImageUiMessages(messages)
+                : messages;
             finishE2BIdleLeaseRelease = async () => {
               await stopE2BSandboxRunLeaseHeartbeat();
               await releaseE2BSandboxIdleLease();
@@ -3586,7 +3612,7 @@ export const agentLongTask = task({
 
             const resumeContext = regenerate
               ? ""
-              : getResumeSection(chat?.finish_reason);
+              : getResumeSection(chat?.finish_reason, resumeTrigger);
             if (resumeContext) {
               finalMessages = appendSystemReminderToLastUserMessage(
                 finalMessages,
@@ -4332,40 +4358,39 @@ export const agentLongTask = task({
                   }
                 : null;
 
-            // Only rollout users can send steers; others skip the per-step read.
-            const steerInbox = (await isAgentSteeringEnabled(userId, posthog))
-              ? createRunSteerInbox({
+            const steerInbox = createRunSteerInbox({
+              userId,
+              chatId,
+              runId: ctx.run.id,
+              onError: (error) =>
+                triggerLogger.warn("[agent-long] steer claim failed", {
+                  event: "agent_steer_claim_failed",
+                  chatId,
+                  runId: ctx.run.id,
+                  error_name:
+                    error instanceof Error ? error.name : "UnknownError",
+                }),
+              onClaimed: (steers) =>
+                void captureAgentFollowUp("steer_read", {
                   userId,
                   chatId,
                   runId: ctx.run.id,
-                  onError: (error) =>
-                    triggerLogger.warn("[agent-long] steer claim failed", {
-                      event: "agent_steer_claim_failed",
-                      chatId,
-                      runId: ctx.run.id,
-                      error_name:
-                        error instanceof Error ? error.name : "UnknownError",
-                    }),
-                  onClaimed: (steers) =>
-                    void captureAgentFollowUp("steer_read", {
-                      userId,
-                      chatId,
-                      runId: ctx.run.id,
-                      subscription,
-                      steerCount: steers.length,
-                      dedupeKey: steers.map((steer) => steer.id).join(","),
-                    }),
-                })
-              : undefined;
+                  subscription,
+                  steerCount: steers.length,
+                  dedupeKey: steers.map((steer) => steer.id).join(","),
+                }),
+            });
             // Shared runner context — immutable deps + platform hook.
             const streamCtx: AgentStreamContext = {
               runtimeCheckpoint,
+              limitWrapUp,
               canRecoverBrowserHandoff,
               browserHandoffGoalObjective: activeGoal?.objective,
               getBrowserHandoffNotes,
               waitForBrowserHandoff,
               steerInbox,
               cacheVisionDescription: cacheAuxiliaryVisionDescription,
+              renewProviderImageUrls: renewFileViewPreviewImageUrls,
               onAgentGuardrail: (observation) =>
                 phLogger.warn("Agent guardrail observed", {
                   event: "agent_guardrail_observed",
@@ -4620,6 +4645,62 @@ export const agentLongTask = task({
               }
             };
 
+            // The transcript a checkpoint continuation actually sends.
+            const withProviderDisconnectContinuationPrompt = (
+              continuationMessages: UIMessage[],
+            ): UIMessage[] => [
+              ...state.finalMessages,
+              ...continuationMessages,
+              {
+                id: generateId(),
+                role: "user",
+                parts: [
+                  {
+                    type: "text",
+                    text: PROVIDER_DISCONNECT_CONTINUATION_PROMPT,
+                  },
+                ],
+              },
+            ];
+
+            // Size a recovery input as its stream will serialize and restore
+            // it. A conversion failure leaves the size unknown, which no
+            // context-checked recovery admits.
+            const estimateRecoveryContextTokens = async (
+              messages: UIMessage[],
+              tools: typeof streamCtx.tools,
+              includeCurrentToolOverhead = false,
+            ): Promise<number | undefined> => {
+              try {
+                const raw = await convertToModelMessagesWithSteers(messages, {
+                  tools: createPromptSerializationTools(tools),
+                });
+                const projected =
+                  restoreProviderRecoveryContext(
+                    state.providerRecoveryContext,
+                    raw,
+                  ) ?? raw;
+                const networkPrompt =
+                  (await streamCtx.cloudNetworkPrompt?.()) ?? "";
+                const runtimePrompt = includeCurrentToolOverhead
+                  ? networkPrompt +
+                    getSandboxBrowserGuidance(
+                      streamCtx.sandboxManager.getSandboxInfo?.(),
+                    )
+                  : networkPrompt;
+                return (
+                  estimateSummaryInputTokens(projected) +
+                  streamCtx.systemPromptTokens +
+                  safeCountTokens(runtimePrompt) +
+                  (includeCurrentToolOverhead
+                    ? await estimateToolSchemaTokens(tools)
+                    : 0)
+                );
+              } catch {
+                return undefined;
+              }
+            };
+
             const recordProviderDisconnectRecoveryAttempt = ({
               failedModel,
               retryModel,
@@ -4823,6 +4904,7 @@ export const agentLongTask = task({
                   configuredMaxSteps: state.configuredMaxSteps,
                   stepCount: state.agentStepCount,
                   stepLimitReached: state.stoppedDueToStepLimit,
+                  finalStepHasText: state.lastStepHasText,
                   todoRunMetrics: getTodoManager().getRunMetrics(),
                 }),
                 ...getProviderRecoveryAnalytics(outcome),
@@ -4883,6 +4965,7 @@ export const agentLongTask = task({
                   chatId,
                   userId,
                   triggerRunId: ctx.run.id,
+                  attestTerminalEvidence: true,
                   message: processed,
                   extraFileIds: newFileIds,
                   usage: state.streamUsage,
@@ -5022,9 +5105,11 @@ export const agentLongTask = task({
                   try {
                     state.finalMessages =
                       await describeImageAttachmentsWithAuxiliaryVision({
-                        messages: omitImageViewToolResultsForProviderRetry(
-                          state.finalMessages,
-                        ).messages,
+                        messages: await withRenewedUserImageUrls(
+                          omitImageViewToolResultsForProviderRetry(
+                            state.finalMessages,
+                          ).messages,
+                        ),
                         requestId: ctx.run.id,
                         userId,
                         chatId,
@@ -5282,8 +5367,68 @@ export const agentLongTask = task({
                       let continuationRejection:
                         | ProviderDisconnectContinuationRejection
                         | "not_evaluated" = "not_evaluated";
+                      // Grok 4.6 on Bedrock rejected this step's prompt as
+                      // over its window after the stream opened. One
+                      // context-checked DeepSeek continuation may follow;
+                      // other rejections keep the existing handling.
+                      const grokContextRejection =
+                        getSameCallGrokBedrockPromptContextLimit(
+                          state.providerError,
+                        );
+                      const plannedGrokContextRecovery = grokContextRejection
+                        ? await prepareGrokBedrockContextRecovery({
+                            rejection: grokContextRejection,
+                            mode,
+                            selectedModelOverride,
+                            activeModelName,
+                            cancelled:
+                              isAborted || userStopSignal.signal.aborted,
+                            alreadyRetried: isRetryWithFallback,
+                            competingRecovery:
+                              uncertainToolOutcome ||
+                              agentLongDurationExceeded ||
+                              state.stoppedDueToStepLimit ||
+                              state.stoppedDueToElapsedTimeout ||
+                              state.stoppedDueToBudgetExhaustion ||
+                              state.stoppedDueToAgentRunSpendCap ||
+                              state.stoppedDueToPostSummarizationIncomplete ||
+                              providerContentBlocked ||
+                              loopTriggeredRetry ||
+                              confirmedFailureLoop ||
+                              terminalEmptyResponse ||
+                              shouldRecoverAbliterationStreamError ||
+                              shouldRetryWithVisionSummary ||
+                              shouldRetryWithoutImageToolResults ||
+                              state.providerRejectedMultimodalToolResults ||
+                              Boolean(finishContinuation) ||
+                              isTrustedBrowserHandoffReadFailure(
+                                streamError,
+                                state.providerError,
+                              ),
+                            messages: normalizedFinishedMessages,
+                            buildRecoveryMessages:
+                              withProviderDisconnectContinuationPrompt,
+                            // Keep sizing side-effect free. The stream's final
+                            // send guard checks the actual DeepSeek tool schemas.
+                            estimateRequiredContextTokens: (messages) =>
+                              estimateRecoveryContextTokens(
+                                messages,
+                                streamCtx.tools,
+                                true,
+                              ),
+                            agentModelContextEnabled,
+                            subscription,
+                          })
+                        : undefined;
+                      const grokContextPlan =
+                        plannedGrokContextRecovery?.reason === "eligible"
+                          ? plannedGrokContextRecovery
+                          : undefined;
+                      const grokContextContinuation =
+                        grokContextPlan?.continuation;
                       const providerDisconnectContinuation =
-                        !uncertainToolOutcome &&
+                        grokContextContinuation ??
+                        (!uncertainToolOutcome &&
                         (hasTerminalProviderStreamError ||
                           terminalEmptyResponse) &&
                         (terminalEmptyResponse ||
@@ -5302,7 +5447,7 @@ export const agentLongTask = task({
                                 },
                               },
                             )
-                          : undefined;
+                          : undefined);
                       const shouldContinueAfterProviderDisconnect = Boolean(
                         providerDisconnectContinuation,
                       );
@@ -5335,6 +5480,12 @@ export const agentLongTask = task({
                         // Provider recovery cannot repair a failed local
                         // browser safety read, whichever error recorded it.
                         hasCandidate:
+                          // A rejected context plan cannot fall through to the
+                          // ordinary replay path for an empty provider response.
+                          (!plannedGrokContextRecovery ||
+                            plannedGrokContextRecovery.reason ===
+                              "not_max_bedrock_step" ||
+                            Boolean(grokContextPlan)) &&
                           !isTrustedBrowserHandoffReadFailure(
                             streamError,
                             state.providerError,
@@ -5380,10 +5531,11 @@ export const agentLongTask = task({
                         try {
                           recoveredVisionMessages =
                             await describeImageAttachmentsWithAuxiliaryVision({
-                              messages:
+                              messages: await withRenewedUserImageUrls(
                                 omitImageViewToolResultsForProviderRetry(
                                   loopRecoveryMessages ?? state.finalMessages,
                                 ).messages,
+                              ),
                               requestId: ctx.run.id,
                               userId,
                               chatId,
@@ -5464,6 +5616,10 @@ export const agentLongTask = task({
                             providerDisconnectContinuation
                               ? "prepared"
                               : continuationRejection,
+                          ...(plannedGrokContextRecovery && {
+                            grok_bedrock_context_recovery:
+                              plannedGrokContextRecovery.reason,
+                          }),
                           ...getProviderOutputDiagnostics(
                             lastAssistantMessageParts,
                           ),
@@ -5497,48 +5653,52 @@ export const agentLongTask = task({
                                 ? "vision_summary_recovery"
                                 : shouldRetryWithoutImageToolResults
                                   ? "image_tool_result_rejection"
-                                  : shouldContinueAfterProviderDisconnect
-                                    ? "provider_disconnect_continuation"
-                                    : providerContentBlocked
-                                      ? "content_filter"
-                                      : stoppedDueToAssistantContentLoop
-                                        ? "assistant_content_loop"
-                                        : state.stoppedDueToDoomLoop
-                                          ? "doom_loop"
-                                          : shouldRetryInterruptedToolInput
-                                            ? "interrupted_tool_input"
-                                            : shouldRetryNonDurableOutputLimit
-                                              ? "non_durable_output_limit"
-                                              : shouldRetryReasoningOnlyProviderError
-                                                ? "reasoning_only_provider_error"
-                                                : "incomplete_stream";
+                                  : grokContextContinuation
+                                    ? "grok_bedrock_context_continuation"
+                                    : shouldContinueAfterProviderDisconnect
+                                      ? "provider_disconnect_continuation"
+                                      : providerContentBlocked
+                                        ? "content_filter"
+                                        : stoppedDueToAssistantContentLoop
+                                          ? "assistant_content_loop"
+                                          : state.stoppedDueToDoomLoop
+                                            ? "doom_loop"
+                                            : shouldRetryInterruptedToolInput
+                                              ? "interrupted_tool_input"
+                                              : shouldRetryNonDurableOutputLimit
+                                                ? "non_durable_output_limit"
+                                                : shouldRetryReasoningOnlyProviderError
+                                                  ? "reasoning_only_provider_error"
+                                                  : "incomplete_stream";
                         const blockedProviderModel = providerContentBlocked
                           ? state.responseModel
                           : undefined;
-                        const retryModel = shouldRecoverAbliterationStreamError
-                          ? fallbackModel
-                          : finishContinuation
-                            ? selectedModel
-                            : shouldRetryWithVisionSummary
-                              ? selectModel(
-                                  mode,
-                                  subscription,
-                                  selectedModelOverride,
-                                  false,
-                                  false,
-                                  { extraUsageAvailable },
-                                )
-                              : shouldRetryWithoutImageToolResults
-                                ? selectedModel
-                                : providerContentBlocked &&
-                                    selectedModelOverride !== "hackerai-max"
-                                  ? getContentFilterRetryModel(
-                                      selectedModel,
-                                      mode,
-                                      blockedProviderModel,
-                                      fallbackModel,
-                                    )
-                                  : fallbackModel;
+                        const retryModel = grokContextContinuation
+                          ? DEEPSEEK_1017_MODEL_KEY
+                          : shouldRecoverAbliterationStreamError
+                            ? fallbackModel
+                            : finishContinuation
+                              ? selectedModel
+                              : shouldRetryWithVisionSummary
+                                ? selectModel(
+                                    mode,
+                                    subscription,
+                                    selectedModelOverride,
+                                    false,
+                                    false,
+                                    { extraUsageAvailable },
+                                  )
+                                : shouldRetryWithoutImageToolResults
+                                  ? selectedModel
+                                  : providerContentBlocked &&
+                                      selectedModelOverride !== "hackerai-max"
+                                    ? getContentFilterRetryModel(
+                                        selectedModel,
+                                        mode,
+                                        blockedProviderModel,
+                                        fallbackModel,
+                                      )
+                                    : fallbackModel;
                         const retryModelSlug =
                           trackedProvider.languageModel(retryModel).modelId;
                         streamCtx.ignoredProviderSlugs =
@@ -5592,7 +5752,10 @@ export const agentLongTask = task({
                           !shouldRetryWithVisionSummary
                         ) {
                           recordProviderDisconnectRecoveryAttempt({
-                            failedModel: selectedModel,
+                            // The rejection is attributed to its own step.
+                            failedModel: grokContextContinuation
+                              ? activeModelName
+                              : selectedModel,
                             retryModel,
                             continuation: providerDisconnectContinuation,
                           });
@@ -5656,20 +5819,11 @@ export const agentLongTask = task({
                             }),
                           );
                         } else if (providerDisconnectContinuation) {
-                          state.finalMessages = [
-                            ...state.finalMessages,
-                            ...providerDisconnectContinuation.messages,
-                            {
-                              id: generateId(),
-                              role: "user",
-                              parts: [
-                                {
-                                  type: "text",
-                                  text: PROVIDER_DISCONNECT_CONTINUATION_PROMPT,
-                                },
-                              ],
-                            },
-                          ];
+                          state.finalMessages =
+                            grokContextPlan?.messages ??
+                            withProviderDisconnectContinuationPrompt(
+                              providerDisconnectContinuation.messages,
+                            );
                         } else if (refusalContinuation) {
                           state.finalMessages = [
                             ...state.finalMessages,
@@ -5738,6 +5892,7 @@ export const agentLongTask = task({
                               chatId,
                               userId,
                               triggerRunId: ctx.run.id,
+                              attestTerminalEvidence: true,
                               message: summarizationTracker.withSteerParts(
                                 loopContinuation &&
                                   message.id === loopRecoverySourceMessageId
@@ -5875,53 +6030,19 @@ export const agentLongTask = task({
                                       : undefined;
                                   const nextRecoveryMessages:
                                     UIMessage[] | undefined = nextContinuation
-                                    ? [
-                                        ...state.finalMessages,
-                                        ...nextContinuation.messages,
-                                        {
-                                          id: generateId(),
-                                          role: "user",
-                                          parts: [
-                                            {
-                                              type: "text",
-                                              text: PROVIDER_DISCONNECT_CONTINUATION_PROMPT,
-                                            },
-                                          ],
-                                        },
-                                      ]
+                                    ? withProviderDisconnectContinuationPrompt(
+                                        nextContinuation.messages,
+                                      )
                                     : undefined;
-                                  let requiredContextTokens: number | undefined;
-                                  if (
+                                  const requiredContextTokens =
                                     selectedModelOverride === "hackerai-max" &&
-                                    nextRecoveryMessages
-                                  ) {
-                                    try {
-                                      const raw =
-                                        await convertToModelMessagesWithSteers(
+                                    nextRecoveryMessages &&
+                                    !grokContextContinuation
+                                      ? await estimateRecoveryContextTokens(
                                           nextRecoveryMessages,
-                                          {
-                                            tools:
-                                              createPromptSerializationTools(
-                                                streamCtx.tools,
-                                              ),
-                                          },
-                                        );
-                                      const projected =
-                                        restoreProviderRecoveryContext(
-                                          state.providerRecoveryContext,
-                                          raw,
-                                        ) ?? raw;
-                                      requiredContextTokens =
-                                        estimateSummaryInputTokens(projected) +
-                                        streamCtx.systemPromptTokens +
-                                        safeCountTokens(
-                                          (await streamCtx.cloudNetworkPrompt?.()) ??
-                                            "",
-                                        );
-                                    } catch {
-                                      // Unknown input size cannot admit the smaller fallback.
-                                    }
-                                  }
+                                          streamCtx.tools,
+                                        )
+                                      : undefined;
                                   const finalRetryModel = nextContinuation
                                     ? getNextProviderDisconnectRetryModel({
                                         originalModel:
@@ -5933,6 +6054,9 @@ export const agentLongTask = task({
                                         agentModelContextEnabled,
                                         subscription,
                                         requiredContextTokens,
+                                        afterPromptContextRecovery: Boolean(
+                                          grokContextContinuation,
+                                        ),
                                       })
                                     : undefined;
 
@@ -5981,6 +6105,7 @@ export const agentLongTask = task({
                                         chatId,
                                         userId,
                                         triggerRunId: ctx.run.id,
+                                        attestTerminalEvidence: true,
                                         message:
                                           summarizationTracker.withSteerParts(
                                             message,
@@ -6225,6 +6350,7 @@ export const agentLongTask = task({
                             configuredMaxSteps: state.configuredMaxSteps,
                             stepCount: state.agentStepCount,
                             stepLimitReached: state.stoppedDueToStepLimit,
+                            finalStepHasText: state.lastStepHasText,
                             todoRunMetrics: getTodoManager().getRunMetrics(),
                           }),
                           ...getProviderRecoveryAnalytics(outcome),
@@ -6398,6 +6524,7 @@ export const agentLongTask = task({
                               processed.role === "assistant"
                                 ? ctx.run.id
                                 : undefined,
+                            attestTerminalEvidence: true,
                             message: processed,
                             extraFileIds: newFileIds,
                             model: state.responseModel || configuredModelId,
@@ -6833,6 +6960,16 @@ export const agentLongTask = task({
         await compactionReporter.flush().catch(() => undefined);
       }
       await finishCloudSandboxLifecycle();
+      if (localConnectionLost() && !goalClaimed)
+        await recordLocalAutoContinueStop({
+          payload,
+          stoppedRunId: ctx.run.id,
+          runStartedAt: ctx.run.createdAt.getTime(),
+          stopCause: userStopSignal.signal.reason,
+          usageLimited:
+            !!terminalAgentState?.stoppedDueToBudgetExhaustion ||
+            !!terminalAgentState?.stoppedDueToAgentRunSpendCap,
+        });
       runCleanupMap.delete(ctx.run.id);
       if (goalClaimed) {
         await finishGoalRun(payload, ctx.run.id, {
