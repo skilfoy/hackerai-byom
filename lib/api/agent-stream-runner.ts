@@ -2,6 +2,8 @@ import {
   INFERENCE_MAX_IMAGES_PER_REQUEST,
   isInferenceCyberModel,
 } from "@/lib/ai/inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
@@ -229,6 +231,7 @@ import {
 import {
   PLATFORM_AUTHORIZATION_ANNOTATION,
   preparePlatformAuthorizationForModel,
+  sanitizeToolResultAuthorization,
 } from "@/lib/chat/platform-authorization";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
 import type { AgentMemoryActivity } from "@/lib/chat/agent-long-memory-telemetry";
@@ -380,9 +383,11 @@ export const resolveAgentModelForImageToolResults = (
   if (mode !== "agent" || !hasImageToolResults || auxiliaryVisionEnabled) {
     return modelName;
   }
-  // Grok Max handles images natively. Preserve the legacy GLM promotion for
+  // Grok Max handles images natively. Text-only Max Ergo switches to
+  // Grok for the rest of the run. Preserve the legacy GLM promotion for
   // restored runs and keep explicitly selected recovery models unchanged.
   if (selectedModelOverride === "hackerai-max") {
+    if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
     return modelName === "model-glm-5.3" ? DEEPSEEK_1017_MODEL_KEY : modelName;
   }
   // Native Standard and Pro vision need no promotion. The dedicated Standard
@@ -1245,11 +1250,10 @@ export async function createAgentStream(
                   // Below recovery middleware: each real adapter call counts,
                   // including rejected requests and compacted same-step retries.
                   ctx.usageTracker.recordModelCall?.();
-                  ctx.onProviderRequestStart?.(
-                    entry.requested,
+                  const hasImageInputs =
                     streamHasImageViewResults ||
-                      uiMessagesContainImageAttachment(state.finalMessages),
-                  );
+                    uiMessagesContainImageAttachment(state.finalMessages);
+                  ctx.onProviderRequestStart?.(entry.requested, hasImageInputs);
                 }
               },
             })
@@ -1496,6 +1500,13 @@ export async function createAgentStream(
   let streamHasImageViewResults =
     !ctx.auxiliaryVisionEnabled &&
     uiMessagesContainImageViewResult(state.finalMessages);
+  // Ergo is text-only: once a run has an image result it stays on Grok, even
+  // after compaction removes the image from context.
+  const pinMaxVisionRoute = () => {
+    if (streamHasImageViewResults && routeModelName === MAX_ERGO_MODEL_KEY)
+      routeModelName = GROK_4_6_BEDROCK_MODEL_KEY;
+  };
+  pinMaxVisionRoute();
   let streamHasPdfAttachments = state.finalMessages.some((message) =>
     message.parts?.some(
       (part) => part.type === "file" && part.mediaType === "application/pdf",
@@ -2277,6 +2288,7 @@ export async function createAgentStream(
   };
   let preparedRuntimeCheckpoint = false;
   let preparedLimitWrapUp = false;
+  let preparedFinalReport = false;
   return streamText({
     // Step results outlive prompt compaction. Do not retain another serialized
     // copy of every provider request; response messages still drive persistence.
@@ -2377,6 +2389,7 @@ export async function createAgentStream(
     prepareStep: async ({ steps, messages, stepNumber }) => {
       contextBudgetDecision = CONTEXT_BUDGET_DECISION_NOT_EVALUATED;
       contextBudgetStepIndex = undefined;
+      preparedFinalReport = false;
       reportMemoryActivity({ operation: "prepare_step" });
       await ctx.waitForBrowserHandoff?.(abortSignal);
       // Keep admission outside preparation recovery: an exhausted shared ledger
@@ -2463,6 +2476,16 @@ export async function createAgentStream(
         (lastStep && (lastStep as { toolResults?: unknown[] }).toolResults) ||
         [];
       const parentGate = await resolveParentGate(toolResults);
+      // The wrap-up note alone left most step-limit runs ending on a tool call
+      // (HAC-265). On the last allowed step, require text so the run ends with
+      // the report. A blocked parent gate keeps its extra steps and its choice.
+      const toolChoice =
+        parentGate.toolChoice ??
+        (limitWrapUpNotice !== undefined &&
+        generationStepIndex + 1 >= configuredMaxSteps
+          ? ("none" as const)
+          : undefined);
+      preparedFinalReport = toolChoice === "none";
       const enforceParentGateTool = (
         activeTools: Array<keyof typeof ctx.tools> | undefined,
       ): Array<keyof typeof ctx.tools> | undefined => {
@@ -2516,6 +2539,7 @@ export async function createAgentStream(
           toolResultsContainImageViewResult(toolResults)
         ) {
           streamHasImageViewResults = true;
+          pinMaxVisionRoute();
         }
         const effectiveModelInfo = getEffectiveModelInfo(generationStepIndex);
 
@@ -2744,9 +2768,7 @@ export async function createAgentStream(
                 providerOptions,
                 messages: preparedMessages,
                 system: requestSystemPrompt(continuationModelInfo.modelName),
-                ...(parentGate.toolChoice
-                  ? { toolChoice: parentGate.toolChoice }
-                  : {}),
+                ...(toolChoice ? { toolChoice } : {}),
               };
             }
           } else if (
@@ -2779,6 +2801,7 @@ export async function createAgentStream(
               maxTokens: activeContextBudget,
               providerPromptPressure,
               compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
+              nextStepModelName: effectiveModelInfo.modelName,
               hasExistingSummary:
                 ctx.summarizationTracker.hasSummarized ||
                 state.finalMessages.some((message) =>
@@ -2934,9 +2957,7 @@ export async function createAgentStream(
                   providerOptions,
                   messages: preparedMessages,
                   system: requestSystemPrompt(continuationModelInfo.modelName),
-                  ...(parentGate.toolChoice
-                    ? { toolChoice: parentGate.toolChoice }
-                    : {}),
+                  ...(toolChoice ? { toolChoice } : {}),
                 };
               }
             }
@@ -3044,9 +3065,7 @@ export async function createAgentStream(
           providerOptions,
           messages: preparedMessages,
           system: requestSystemPrompt(effectiveModelInfo.modelName),
-          ...(parentGate.toolChoice
-            ? { toolChoice: parentGate.toolChoice }
-            : {}),
+          ...(toolChoice ? { toolChoice } : {}),
         };
       } catch (error) {
         // Do not persist a request assembled through the recovery path as an exact replay.
@@ -3090,9 +3109,7 @@ export async function createAgentStream(
           ),
           providerOptions,
           messages: fallbackMessages,
-          ...(parentGate.toolChoice
-            ? { toolChoice: parentGate.toolChoice }
-            : {}),
+          ...(toolChoice ? { toolChoice } : {}),
           system: buildSystemPrompt(
             ctx.currentSystemPrompt + runtimeSection,
             fallbackModelInfo.requestedSlug,
@@ -3288,6 +3305,13 @@ export async function createAgentStream(
     }) => {
       reportMemoryActivity({ operation: "step_finalize" });
       lastCompletedResponseMessages = response?.messages ?? [];
+      // A text-only final report ends the loop without reaching stopWhen, so
+      // attribute the step-limit stop here.
+      const finishedFinalReport = preparedFinalReport;
+      if (finishedFinalReport) {
+        preparedFinalReport = false;
+        state.stoppedDueToStepLimit = true;
+      }
       if (ctx.subscription === "free") {
         ctx.abliteratedTelemetry?.recordToolStep(
           toolCalls ?? [],
@@ -3335,7 +3359,9 @@ export async function createAgentStream(
         const digests = sourceMessageDigests(source);
         const replay = [
           ...lastHistoryRequest,
-          ...response.messages.slice(lastHistoryResponseCursor),
+          ...response.messages
+            .slice(lastHistoryResponseCursor)
+            .map(sanitizeToolResultAuthorization),
         ];
         if (
           digests.length === source.length &&
@@ -3352,6 +3378,15 @@ export async function createAgentStream(
       }
       ctx.onModelStreamFinish?.();
       state.agentStepCount += 1;
+      // Report after the increment so the halt carries the completed count.
+      if (finishedFinalReport) {
+        reportGuardrail({
+          reason: "step_limit",
+          action: "halt",
+          tool_names: [],
+          repeat_count: 1,
+        });
+      }
       state.lastStepHasText = Boolean(text?.trim());
       // Ledger reporting only: a served model in this step's provider fallback
       // chain is a confirmed fallback; any other served ID is normal routing.

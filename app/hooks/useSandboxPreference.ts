@@ -13,6 +13,7 @@ import type { SandboxPreference } from "@/types/chat";
 import { toast } from "sonner";
 import type {
   DesktopSandboxBridge,
+  HeartbeatAuthSettlementOutcome,
   NativeAuthFrontendState,
 } from "@/app/services/desktop-sandbox-bridge";
 import {
@@ -23,6 +24,7 @@ import {
 import { getDesktopFileFailure } from "@/lib/centrifugo/desktop-file-errors";
 import {
   captureAuthenticatedEvent,
+  getPermittedAnalyticsUserId,
   subscribeAuthenticatedAnalytics,
 } from "@/lib/analytics/client";
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
@@ -36,6 +38,7 @@ import {
   readConvexAuthProviderState,
   type ConvexAuthProviderState,
 } from "@/lib/auth/convex-auth-diagnostics";
+import { LOCAL_SANDBOX_PRESENCE_GRACE_MS } from "@/lib/centrifugo/presence";
 
 export type DesktopBridgeStatus =
   "idle" | "connecting" | "connected" | "failed";
@@ -124,7 +127,9 @@ const bridgeTelemetry = new DesktopRelayTelemetry(captureAuthenticatedEvent);
 // Each commit's snapshot object is its owner token for cleanup.
 let nativeAuthFrontendSnapshot: {
   state: NativeAuthFrontendState;
+  isRefreshing: boolean;
   ownerId?: string;
+  consumer: symbol;
 } | null = null;
 
 function readNativeAuthFrontendState(): NativeAuthFrontendState {
@@ -145,6 +150,7 @@ const SETTLED_REGISTRATION_AUTH_STATES = new Set<NativeAuthFrontendState>([
 ]);
 // Woken on each committed auth/owner change and each generation change, then
 // removed; a wait never outlives the commit, cancellation or stop that ends it.
+// Registration and held heartbeats share these waiters.
 const registrationAuthWaiters = new Set<() => void>();
 
 function notifyRegistrationAuthWaiters(): void {
@@ -154,6 +160,87 @@ function notifyRegistrationAuthWaiters(): void {
 function advanceBridgeGeneration(): void {
   bridgeGeneration += 1;
   notifyRegistrationAuthWaiters();
+  checkHeartbeatAuthSettlement();
+}
+
+// Diagnostics only: at most one pending observation of the next committed
+// Convex auth result after a heartbeat auth stop the bridge offered. Bound to
+// this mounted consumer, the stop's bridge generation and session owner.
+// It never wakes, starts or stops a bridge.
+let heartbeatAuthSettlement: {
+  generation: number;
+  ownerId: string;
+  consumer: symbol;
+  deadline: number;
+  report: (outcome: HeartbeatAuthSettlementOutcome) => void;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function clearHeartbeatAuthSettlement(): void {
+  if (!heartbeatAuthSettlement) return;
+  clearTimeout(heartbeatAuthSettlement.timer);
+  heartbeatAuthSettlement = null;
+}
+
+function checkHeartbeatAuthSettlement(expired = false): void {
+  const pending = heartbeatAuthSettlement;
+  if (!pending) return;
+  const snapshot = nativeAuthFrontendSnapshot;
+  if (
+    pending.generation !== bridgeGeneration ||
+    snapshot?.consumer !== pending.consumer ||
+    snapshot.ownerId !== pending.ownerId ||
+    getPermittedAnalyticsUserId() !== pending.ownerId
+  ) {
+    clearHeartbeatAuthSettlement();
+    return;
+  }
+
+  const loading = snapshot.state === "owner_present_convex_loading";
+  if (loading && !expired) return;
+  clearHeartbeatAuthSettlement();
+
+  // A suspended webview can commit before its overdue timer callback runs.
+  // Do not attribute a settled result outside the observed time window.
+  if (!loading && !(performance.now() < pending.deadline)) return;
+  try {
+    if (loading) pending.report("unsettled");
+    if (snapshot.state === "owner_present_convex_authenticated")
+      pending.report("authenticated");
+    if (snapshot.state === "owner_present_convex_unauthenticated")
+      pending.report("unauthenticated");
+  } catch {
+    // Diagnostics only.
+  }
+}
+
+function observeHeartbeatAuthSettlement(
+  generation: number,
+  ownerId: string | undefined,
+  report: (outcome: HeartbeatAuthSettlementOutcome) => void,
+): void {
+  const snapshot = nativeAuthFrontendSnapshot;
+  if (
+    heartbeatAuthSettlement ||
+    generation !== bridgeGeneration ||
+    ownerId === undefined ||
+    snapshot?.ownerId !== ownerId ||
+    getPermittedAnalyticsUserId() !== ownerId ||
+    snapshot.state !== "owner_present_convex_loading"
+  )
+    return;
+  const pending = {
+    generation,
+    ownerId,
+    consumer: snapshot.consumer,
+    deadline: performance.now() + LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+    report,
+    timer: setTimeout(() => {
+      if (heartbeatAuthSettlement === pending)
+        checkHeartbeatAuthSettlement(true);
+    }, LOCAL_SANDBOX_PRESENCE_GRACE_MS),
+  };
+  heartbeatAuthSettlement = pending;
 }
 
 function createRegistrationAuthGate(
@@ -200,6 +287,66 @@ function createRegistrationAuthGate(
   };
 }
 
+// The committed snapshot while it still belongs to this bridge generation's
+// session owner; null once the generation or owner has been replaced.
+function heartbeatAuthOwnerSnapshot(
+  generation: number,
+  ownerId: string | undefined,
+) {
+  const snapshot = nativeAuthFrontendSnapshot;
+  return generation === bridgeGeneration &&
+    ownerId !== undefined &&
+    snapshot?.ownerId === ownerId
+    ? snapshot
+    : null;
+}
+
+// The same race for an established bridge: a periodic heartbeat sent while our
+// token recovery holds this owner's Convex session in loading can reach the
+// backend after the SDK clears auth. The bridge bounds the hold; only a later
+// committed authenticated result for the same owner and generation resumes it,
+// and an ended session or replaced owner stops it unsent. Every other state
+// sends as before, so the server still decides ordinary auth failures.
+function createHeartbeatAuthGate(
+  generation: number,
+  ownerId: string | undefined,
+) {
+  return (
+    signal: AbortSignal,
+    previouslyDeferred: boolean,
+  ): boolean | Promise<void> => {
+    const snapshot = heartbeatAuthOwnerSnapshot(generation, ownerId);
+    if (previouslyDeferred) {
+      if (
+        !snapshot ||
+        snapshot.state === "owner_present_convex_unauthenticated"
+      )
+        return false;
+      if (
+        snapshot.state === "owner_present_convex_authenticated" &&
+        !snapshot.isRefreshing
+      )
+        return true;
+    } else if (
+      !snapshot ||
+      snapshot.state !== "owner_present_convex_loading" ||
+      !REGISTRATION_AUTH_WAIT_PROVIDER_STATES.has(readConvexAuthProviderState())
+    ) {
+      return true;
+    }
+    if (signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const wake = () => {
+        registrationAuthWaiters.delete(wake);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      };
+      registrationAuthWaiters.add(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
+  };
+}
+
 function clearBridgeRecovery(resetAttempt: boolean): void {
   if (bridgeRecoveryTimer) {
     clearTimeout(bridgeRecoveryTimer);
@@ -234,8 +381,10 @@ export function useSandboxPreference(
     useState<DesktopBridgeStatus>("idle");
   const [desktopBridgeRetryAttempt, setDesktopBridgeRetryAttempt] = useState(0);
   const [desktopEnvironmentId, setDesktopEnvironmentId] = useState<string>();
+  const [authConsumer] = useState(() => Symbol());
 
   const convexAuth = useConvexAuth();
+  const { isRefreshing } = convexAuth;
   const nativeAuthFrontendState: NativeAuthFrontendState = !isAuthenticated
     ? "owner_absent"
     : convexAuth.isLoading
@@ -247,16 +396,27 @@ export function useSandboxPreference(
   useLayoutEffect(() => {
     const snapshot = {
       state: nativeAuthFrontendState,
+      isRefreshing,
       ownerId: committedOwnerId,
+      consumer: authConsumer,
     };
     nativeAuthFrontendSnapshot = snapshot;
     notifyRegistrationAuthWaiters();
+    checkHeartbeatAuthSettlement();
     return () => {
       if (nativeAuthFrontendSnapshot === snapshot) {
         nativeAuthFrontendSnapshot = null;
       }
     };
-  }, [nativeAuthFrontendState, committedOwnerId]);
+  }, [nativeAuthFrontendState, isRefreshing, committedOwnerId, authConsumer]);
+  useLayoutEffect(
+    () => () => {
+      if (heartbeatAuthSettlement?.consumer === authConsumer) {
+        clearHeartbeatAuthSettlement();
+      }
+    },
+    [authConsumer],
+  );
 
   const [sandboxPreference, setSandboxPreferenceState] =
     useState<SandboxPreference>(() => {
@@ -519,6 +679,19 @@ export function useSandboxPreference(
                     generation,
                     startOwnerId,
                   ),
+                  heartbeatAuthGate: createHeartbeatAuthGate(
+                    generation,
+                    startOwnerId,
+                  ),
+                  // Diagnostics only, under the heartbeat gate's own fence.
+                  readHeartbeatAuthHoldFrontendState: () =>
+                    heartbeatAuthOwnerSnapshot(generation, startOwnerId)?.state,
+                  observeHeartbeatAuthSettlement: (report) =>
+                    observeHeartbeatAuthSettlement(
+                      generation,
+                      startOwnerId,
+                      report,
+                    ),
                   onConnectionState: (state, environmentId) => {
                     if (generation !== bridgeGeneration) return;
                     desktopReturnReporter.onState(
@@ -636,9 +809,15 @@ export function useSandboxPreference(
 
   useEffect(() => {
     // Auth/account and consent changes invalidate pending aggregates too.
-    const unsubscribe = subscribeAuthenticatedAnalytics(() =>
-      bridgeTelemetry.reset(),
-    );
+    const unsubscribe = subscribeAuthenticatedAnalytics(() => {
+      bridgeTelemetry.reset();
+      if (
+        heartbeatAuthSettlement &&
+        getPermittedAnalyticsUserId() !== heartbeatAuthSettlement.ownerId
+      ) {
+        clearHeartbeatAuthSettlement();
+      }
+    });
     const flush = () => bridgeTelemetry.flush();
     window.addEventListener("pagehide", flush);
     return () => {

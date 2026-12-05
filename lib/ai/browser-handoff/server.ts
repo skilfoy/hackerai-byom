@@ -13,6 +13,7 @@ import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
 import { browserSessionCommand } from "@/lib/ai/tools/utils/browser-session-program";
 import { buildSandboxCommandOptions } from "@/lib/ai/tools/utils/sandbox-command-options";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
+import { validateImageBytes } from "@/lib/utils/image-validation";
 import {
   BROWSER_BRIDGE_CLOSED_EXIT,
   browserBridgeCommand,
@@ -1081,6 +1082,11 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // that refused it. Proves neither that a close ran nor its absence, and is no cause.
   // Absent is unmeasured (older helper, budget or an unclassified error).
   capture_close_proof_failure_v1?: (typeof BROWSER_CLOSE_PROOF_FAILURES)[number];
+  // Same recognizeClosed status exit2 with no close proof only: the helper reread
+  // the selected session's latest wrapper and sticky OPEN records once and both still
+  // showed that same plain OPEN STARTED with its exact incarnation visible. Not daemon
+  // startup, a socket it will create or a cause. Route decision only, never logged.
+  capture_open_pre_socket_v1?: "still_started";
   // Stream-status SDK rejection without an exit only: start means no process
   // handle was returned; wait means one was, with its acknowledgement latency.
   capture_sdk_command_diagnostic_version?: 1;
@@ -1177,6 +1183,48 @@ function statusSdkPhaseContext({
 }
 
 /**
+ * The display size of a structurally valid baseline or progressive JPEG, read
+ * from its only frame header before the first scan. Anything unusual (no or
+ * several frame headers or EXIF data that could rotate the displayed image)
+ * returns undefined. JPEG pixels can exceed the CSS viewport at higher device
+ * scale factors. The existing screenshot byte limit still applies.
+ */
+function screenshotJpegSize(bytes: Buffer) {
+  if (!validateImageBytes(bytes, "image/jpeg").valid) return undefined;
+  let size: { width: number; height: number } | undefined;
+  let offset = 2;
+  while (offset < bytes.length && bytes[offset] === 0xff) {
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset + 2 >= bytes.length) return undefined;
+    const marker = bytes[offset];
+    if (marker === 0xda) return size;
+    // Standalone markers do not belong before the first scan.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) return undefined;
+    const length = bytes.readUInt16BE(offset + 1);
+    if (length < 2 || offset + 1 + length > bytes.length) return undefined;
+    if (
+      marker >= 0xc0 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 &&
+      marker !== 0xc8 &&
+      marker !== 0xcc
+    ) {
+      if (size || length < 8) return undefined;
+      const height = bytes.readUInt16BE(offset + 4);
+      const width = bytes.readUInt16BE(offset + 6);
+      if (width === 0 || height === 0) return undefined;
+      size = { width, height };
+    } else if (
+      marker === 0xe1 &&
+      bytes.toString("latin1", offset + 3, offset + 7) === "Exif"
+    )
+      return undefined;
+    offset += 1 + length;
+  }
+  return undefined;
+}
+
+/**
  * Capture a validated frame, requesting a separate screenshot when freshness is required.
  * The optional failure observer receives only bounded context; observer failures
  * cannot replace the original rejection or change capture, cleanup, or retry behavior.
@@ -1194,6 +1242,11 @@ function statusSdkPhaseContext({
  * With onFailure, only that GET opts into observeStatusProgress for its own
  * port lookup, adding one bounded progress field to an SDK wait rejection,
  * plus a closed origin hint when that rejection is an SDK TimeoutError.
+ * Only that GET's passive fresh Agent refresh opts into freshScreenshotOnly for
+ * its own port lookup: after status validates the selected session it skips the
+ * frame bridge, whose image the fresh screenshot would replace anyway, and
+ * returns that screenshot with its own verified JPEG dimensions. Every other
+ * caller keeps the bridge frame and its dimensions.
  */
 export async function captureBrowserFrame(
   sandbox: Sandbox,
@@ -1207,6 +1260,7 @@ export async function captureBrowserFrame(
     deferDuringOpen?: boolean;
     recognizeClosed?: boolean;
     observeStatusProgress?: boolean;
+    freshScreenshotOnly?: boolean;
   },
 ) {
   let stage: BrowserCaptureFailureContext["capture_stage"] = "stream_status";
@@ -1226,6 +1280,10 @@ export async function captureBrowserFrame(
   const statusRecognizesClosed =
     streamPort === undefined && options?.recognizeClosed === true;
   const screenshotRecognizesClosed = requireFresh && statusRecognizesClosed;
+  const freshScreenshotOnly =
+    requireFresh &&
+    streamPort === undefined &&
+    options?.freshScreenshotOnly === true;
   try {
     const port =
       streamPort ??
@@ -1243,62 +1301,69 @@ export async function captureBrowserFrame(
         options?.observeStatusProgress === true,
         deferDuringOpen,
       ));
-    stage = "frame_bridge";
-    const result = await sandbox.commands.run(
-      browserBridgeCommand(port, "frame"),
-      {
-        ...buildSandboxCommandOptions(sandbox),
-        timeoutMs: 8_000,
-      },
-    );
-    if (result.exitCode !== 0) {
-      returnedBridgeFailure = result;
-      throw new BrowserPreviewUnavailable(
-        bridgeReportedClosed(result) ? "closed" : "disconnected",
+    // Assigned by the bridge frame, or only by the fresh screenshot below.
+    let imageUrl = "";
+    let width = 0;
+    let height = 0;
+    let capturedAt = 0;
+    if (!freshScreenshotOnly) {
+      stage = "frame_bridge";
+      const result = await sandbox.commands.run(
+        browserBridgeCommand(port, "frame"),
+        {
+          ...buildSandboxCommandOptions(sandbox),
+          timeoutMs: 8_000,
+        },
       );
-    }
-    let frame: {
-      data: string;
-      width: number;
-      height: number;
-      capturedAt: number;
-    };
-    stage = "frame_decode";
-    let stdout: unknown;
-    try {
-      stdout = result.stdout;
-      frame = JSON.parse(stdout as string) as typeof frame;
-    } catch (error) {
-      try {
-        decodeDiagnostic = frameDecodeDiagnostic(stdout, error);
-      } catch {
-        /* Optional diagnostics cannot replace the existing capture failure. */
+      if (result.exitCode !== 0) {
+        returnedBridgeFailure = result;
+        throw new BrowserPreviewUnavailable(
+          bridgeReportedClosed(result) ? "closed" : "disconnected",
+        );
       }
-      throw new BrowserPreviewUnavailable("disconnected");
+      let frame: {
+        data: string;
+        width: number;
+        height: number;
+        capturedAt: number;
+      };
+      stage = "frame_decode";
+      let stdout: unknown;
+      try {
+        stdout = result.stdout;
+        frame = JSON.parse(stdout as string) as typeof frame;
+      } catch (error) {
+        try {
+          decodeDiagnostic = frameDecodeDiagnostic(stdout, error);
+        } catch {
+          /* Optional diagnostics cannot replace the existing capture failure. */
+        }
+        throw new BrowserPreviewUnavailable("disconnected");
+      }
+      stage = "frame_validation";
+      if (
+        typeof frame.data !== "string" ||
+        frame.data.length > 900_000 ||
+        !Number.isFinite(frame.width) ||
+        !Number.isFinite(frame.height) ||
+        frame.width < 1 ||
+        frame.height < 1 ||
+        !Number.isFinite(frame.capturedAt)
+      )
+        throw new BrowserPreviewUnavailable("disconnected");
+      const image = Buffer.from(frame.data, "base64");
+      if (image.byteLength < 4 || image.byteLength > 675_000)
+        throw new BrowserPreviewUnavailable("disconnected");
+      const mime =
+        image[0] === 0xff && image[1] === 0xd8
+          ? "image/jpeg"
+          : image[0] === 0x89 && image[1] === 0x50
+            ? "image/png"
+            : null;
+      if (!mime) throw new BrowserPreviewUnavailable("disconnected");
+      imageUrl = `data:${mime};base64,${frame.data}`;
+      ({ width, height, capturedAt } = frame);
     }
-    stage = "frame_validation";
-    if (
-      typeof frame.data !== "string" ||
-      frame.data.length > 900_000 ||
-      !Number.isFinite(frame.width) ||
-      !Number.isFinite(frame.height) ||
-      frame.width < 1 ||
-      frame.height < 1 ||
-      !Number.isFinite(frame.capturedAt)
-    )
-      throw new BrowserPreviewUnavailable("disconnected");
-    const image = Buffer.from(frame.data, "base64");
-    if (image.byteLength < 4 || image.byteLength > 675_000)
-      throw new BrowserPreviewUnavailable("disconnected");
-    const mime =
-      image[0] === 0xff && image[1] === 0xd8
-        ? "image/jpeg"
-        : image[0] === 0x89 && image[1] === 0x50
-          ? "image/png"
-          : null;
-    if (!mime) throw new BrowserPreviewUnavailable("disconnected");
-    let imageUrl = `data:${mime};base64,${frame.data}`;
-    let capturedAt = frame.capturedAt;
     if (requireFresh) {
       // agent-browser 0.26 can replay cached frames with timestamp=0. A new
       // screenshot proves freshness without assigning a new age to that cache.
@@ -1367,6 +1432,11 @@ export async function captureBrowserFrame(
           fresh[1] !== 0xd8
         )
           throw new BrowserPreviewUnavailable("disconnected");
+        if (freshScreenshotOnly) {
+          const size = screenshotJpegSize(fresh);
+          if (!size) throw new BrowserPreviewUnavailable("disconnected");
+          ({ width, height } = size);
+        }
         imageUrl = `data:image/jpeg;base64,${fresh.toString("base64")}`;
       } finally {
         // The private memory-backed run directory is also erased at run cleanup.
@@ -1385,8 +1455,8 @@ export async function captureBrowserFrame(
     }
     return {
       image: imageUrl,
-      width: frame.width,
-      height: frame.height,
+      width,
+      height,
       capturedAt,
       browserSessionName,
     };
@@ -1474,6 +1544,7 @@ export async function captureBrowserFrame(
         | "capture_close_age"
         | "capture_close_open_order"
         | "capture_close_proof_failure_v1"
+        | "capture_open_pre_socket_v1"
       > = {};
       try {
         if (error instanceof CommandExitError) {
@@ -1786,6 +1857,22 @@ export async function captureBrowserFrame(
               )
                 precondition.capture_close_proof_failure_v1 =
                   BROWSER_CLOSE_PROOF_FAILURES[closeProof];
+              // The helper matches the two records and the plain declaration; neither
+              // is exported, so only the code beside the same started OPEN counts.
+              if (
+                precondition.capture_close_proof_failure_v1 ===
+                  "proof_absent" &&
+                precondition.capture_wrapper_action === "open" &&
+                precondition.capture_wrapper_phase === "started" &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_wrapper_process_visibility ===
+                  "same_incarnation_visible" &&
+                precondition.capture_open_receipt_status === "recorded" &&
+                precondition.capture_open_phase === "started" &&
+                precondition.capture_open_session_matches === true &&
+                parsed?.op1 === 1
+              )
+                precondition.capture_open_pre_socket_v1 = "still_started";
               const daemonVersion = parsed?.dv;
               if (
                 precondition.capture_open_receipt_status === "recorded" &&

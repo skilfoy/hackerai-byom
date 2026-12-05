@@ -58,6 +58,10 @@ import {
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
 import {
+  classifyHostCommand,
+  describeHostCommandRisks,
+} from "./utils/host-command-guard";
+import {
   waitForOutput,
   capOutput,
   stripAnsi,
@@ -98,7 +102,6 @@ import {
 import type { AnySandbox } from "@/types";
 import type { Sandbox } from "@e2b/code-interpreter";
 import { phLogger } from "@/lib/posthog/server";
-import { recordVerifiedTerminalStart } from "@/lib/abuse/egress-terminal-starts";
 
 const DEFAULT_STREAM_TIMEOUT_SECONDS =
   RUN_TERMINAL_DEFAULT_STREAM_TIMEOUT_SECONDS;
@@ -112,7 +115,7 @@ const INTERACTIVE_QUIET_WINDOW_MS = 500;
 // A local sandbox stays unavailable for the run; cloud managers report a
 // cooldown or a disabled reason instead and never suggest deleting the workspace.
 const LOCAL_SANDBOX_UNAVAILABLE_ERROR =
-  "Sandbox is unavailable after repeated health check failures. Do NOT retry any terminal or sandbox commands. Inform the user that the sandbox could not be reached and suggest they wait a moment and try again, or delete the sandbox in Settings > Data Controls. If the issue persists, contact HackerAI support.";
+  "Sandbox is unavailable after repeated health check failures. Do NOT retry any terminal or sandbox commands. Inform the user that the sandbox could not be reached and suggest they wait a moment and try a new run. If the issue persists, contact HackerAI support.";
 const READINESS_RECONNECT_FAILED =
   "The sandbox did not respond to its readiness check or to a reconnect. ";
 const getTerminalProcessStatus = (
@@ -429,7 +432,50 @@ export const createRunTerminalCmd = (context: ToolContext) => {
         }
       }
 
-      const approval = await context.requestToolApproval?.({
+      // On a user's machine (Desktop or Remote Control), flagged commands need
+      // a person's approval in every permission mode, Full access included.
+      // The isolated cloud sandbox keeps its existing behavior. With a cloud
+      // preference the sandbox is not acquired here, so a flagged command does
+      // not provision one early; the execution check below still refuses a
+      // connected machine that was not reviewed.
+      const hostCommandRisks = classifyHostCommand(command);
+      let hostCommandGuard: string | undefined;
+      if (
+        hostCommandRisks.length > 0 &&
+        sandboxManager?.getEffectivePreference?.() !== "e2b"
+      ) {
+        try {
+          const { sandbox } = await getSandboxWithFallbackGuard({
+            sandboxManager,
+          });
+          if (isCentrifugoSandbox(sandbox)) {
+            hostCommandGuard = describeHostCommandRisks(hostCommandRisks);
+          }
+        } catch (error) {
+          return {
+            result: {
+              output: "",
+              exitCode: 1,
+              error: resolveToolErrorMessage(error),
+            },
+          };
+        }
+      }
+      const requestApproval = hostCommandGuard
+        ? (context.requestHostCommandApproval ?? context.requestToolApproval)
+        : context.requestToolApproval;
+      if (hostCommandGuard && !requestApproval) {
+        return {
+          result: {
+            output: "",
+            exitCode: 1,
+            error: `${hostCommandGuard} Approval is unavailable in this run, so the command was not run.`,
+            approvalDenied: true,
+          },
+        };
+      }
+
+      const approval = await requestApproval?.({
         toolCallId,
         toolName: "run_terminal_cmd",
         operation: "terminal_execute",
@@ -442,6 +488,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           command,
           ...(terminalInspection ? { inspection: terminalInspection } : {}),
         },
+        ...(hostCommandGuard ? { hostCommandGuard } : {}),
       });
       if (approval && !approval.approved) {
         return {
@@ -462,6 +509,15 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           sandboxManager,
           expectedSandboxIdentity: approvedSandboxIdentity,
         });
+        if (
+          hostCommandRisks.length > 0 &&
+          !hostCommandGuard &&
+          isCentrifugoSandbox(result.sandbox)
+        ) {
+          throw new Error(
+            "The sandbox changed to a connected machine after this command was checked. The command was not run. Retry it so it can be reviewed.",
+          );
+        }
         if (
           approval?.approved &&
           approval.approvalSource === "auto_review" &&
@@ -1489,14 +1545,6 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 execution = started;
                 processId = started.pid;
                 commandHandle?.setPid(started.pid);
-                // Diagnostic only: the SDK accepted this process. Never
-                // awaited, and skipped unless this object was verified.
-                recordVerifiedTerminalStart(sandboxInstance, {
-                  pid: started.pid,
-                  userId: context.userID,
-                  chatId: context.chatId,
-                  runId: context.triggerRunId,
-                });
                 const result = await measureTerminalWait(() => started.wait());
                 return { ...result, pid: started.pid };
               }

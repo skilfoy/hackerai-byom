@@ -1549,6 +1549,101 @@ describe("native authorization send receipt", () => {
       expect(JSON.stringify([final, enriched])).not.toContain("PRIVATE");
     });
 
+    it("keeps TCP progress only beside a validated Windows send receipt", () => {
+      const windows = { ...group, native_platform: "windows" };
+      const progress = {
+        ...connector,
+        native_authorization_connector_version: 2,
+        native_authorization_connector_tcp_progress: "tcp_connected",
+      };
+      expect(
+        settle({
+          ...terminalError,
+          nativeAuthorization: windows,
+          nativeAuthorizationConnector: progress,
+        })?.properties,
+      ).toMatchObject({ ...windows, ...progress });
+      expect(
+        enrich({ terminalType: "error", ...windows, ...progress }).properties,
+      ).toEqual({ terminalType: "error", ...windows, ...progress });
+      expect(
+        connectorKeys(
+          settle({
+            ...terminalError,
+            nativeAuthorization: group,
+            nativeAuthorizationConnector: progress,
+          })?.properties,
+        ),
+      ).toEqual([]);
+      expect(
+        enrich({ terminalType: "error", ...group, ...progress }).properties,
+      ).toEqual({ terminalType: "error", ...group });
+    });
+
+    it("never admits Windows TCP progress from an accessor terminal type", () => {
+      const terminalType = jest
+        .fn()
+        .mockReturnValueOnce("error")
+        .mockReturnValue("exit");
+      const properties = Object.defineProperty(
+        {
+          ...group,
+          native_platform: "windows",
+          ...connector,
+          native_authorization_connector_version: 2,
+          native_authorization_connector_tcp_progress: "tcp_connected",
+        },
+        "terminalType",
+        { enumerable: true, get: terminalType },
+      );
+      const output = sanitizeDesktopAckEvent({
+        event: "desktop_ack_command_settled",
+        properties,
+      });
+      expect(terminalType).not.toHaveBeenCalled();
+      expect(output.properties).toEqual({});
+    });
+
+    it("omits malformed or accessor-backed progress without reading it", () => {
+      const windows = { ...group, native_platform: "windows" };
+      const progress = "native_authorization_connector_tcp_progress";
+      const getter = jest.fn(() => {
+        throw new Error("PRIVATE");
+      });
+      for (const snapshot of [
+        { ...connector, [progress]: undefined },
+        { ...connector, [progress]: "tcp_connected" },
+        {
+          ...connector,
+          native_authorization_connector_version: 2,
+          [progress]: "tcp_attempt_observed",
+        },
+        Object.defineProperty(
+          { ...connector, native_authorization_connector_version: 2 },
+          progress,
+          { enumerable: true, get: getter },
+        ),
+      ]) {
+        const final = settle({
+          ...terminalError,
+          nativeAuthorization: windows,
+          nativeAuthorizationConnector: snapshot,
+        });
+        expect(connectorKeys(final?.properties)).toEqual([]);
+        const properties = Object.defineProperties(
+          { terminalType: "error", ...windows },
+          Object.getOwnPropertyDescriptors(snapshot),
+        );
+        expect(
+          sanitizeDesktopAckEvent({
+            event: "desktop_ack_command_settled",
+            properties,
+          }).properties,
+        ).toEqual({ terminalType: "error", ...windows });
+      }
+      expect(getter).not.toHaveBeenCalled();
+    });
+
     it("never runs a snapshot getter at before_send and keeps the v1 group", () => {
       let reads = 0;
       const properties: Record<string, unknown> = {
@@ -5965,12 +6060,99 @@ describe("volume reduction and reliability counters", () => {
       ...change,
       telemetry_sampled: false,
       telemetry_sample_rate: 1,
+      telemetry_detail_sample_rate: 0.01,
     });
     expect(
       capture.mock.calls.some(
         ([event]) => event.event === "desktop_ack_command_started",
       ),
     ).toBe(false);
+  });
+
+  it("pairs a stable 1% start/final cohort by command key and keeps diagnostics outside it", () => {
+    const { sampleDiagnosticOperation: hash } = jest.requireActual<
+      typeof import("../diagnostic-sampling")
+    >("../diagnostic-sampling");
+    jest.mocked(sampleDiagnosticOperation).mockImplementation(hash);
+    const key = (commandId: string) =>
+      JSON.stringify(["connection", commandId]);
+    const ids = Array.from({ length: 2000 }, (_, index) => `command-${index}`);
+    const cohort = ids.find((id) => hash(key(id), 0.01))!;
+    const formerTenth = ids.find(
+      (id) => hash(key(id)) && !hash(key(id), 0.01),
+    )!;
+    const details = () =>
+      capture.mock.calls
+        .map(([event]) => event)
+        .filter(({ event }) => event !== "desktop_ack_delivery_summary");
+
+    start(formerTenth)(routine);
+    expect(details()).toEqual([]);
+
+    start(cohort)(routine);
+    const cohortDetail = {
+      commandId: cohort,
+      telemetry_sampled: true,
+      telemetry_sample_rate: 0.01,
+      telemetry_detail_sample_rate: 0.01,
+    };
+    expect(details()).toEqual([
+      expect.objectContaining({
+        event: "desktop_ack_command_started",
+        dedupeKey: key(cohort),
+        properties: expect.objectContaining(cohortDetail),
+      }),
+      expect.objectContaining({
+        event: "desktop_ack_command_settled",
+        dedupeKey: key(cohort),
+        properties: expect.objectContaining(cohortDetail),
+      }),
+    ]);
+
+    capture.mockClear();
+    start(formerTenth)({ ...routine, terminalExitCode: 1 });
+    start(`${cohort}-retry`);
+    expect(details()).toEqual([
+      expect.objectContaining({
+        event: "desktop_ack_command_settled",
+        properties: expect.objectContaining({
+          commandId: formerTenth,
+          terminalExitCode: 1,
+          telemetry_sampled: false,
+          telemetry_sample_rate: 1,
+          telemetry_detail_sample_rate: 0.01,
+        }),
+      }),
+    ]);
+
+    telemetry.flush();
+    const [summary] = summaries().at(-1)!;
+    expect(summary.properties).toMatchObject({
+      startedCount: 4,
+      settledCount: 3,
+      acknowledgedCount: 3,
+      nonzeroExitCount: 1,
+      telemetry_sample_rate: 1,
+    });
+    expect(summary.properties).not.toHaveProperty(
+      "telemetry_detail_sample_rate",
+    );
+    for (const event of [
+      "desktop_ack_command_started",
+      "desktop_ack_command_settled",
+    ])
+      expect(
+        sanitizeDesktopAckEvent({
+          event,
+          properties: { telemetry_detail_sample_rate: 0.01, command: "x" },
+        }).properties,
+      ).toEqual({ telemetry_detail_sample_rate: 0.01 });
+    expect(
+      sanitizeDesktopAckEvent({
+        event: "desktop_ack_delivery_summary",
+        properties: { telemetry_detail_sample_rate: 0.01 },
+      }).properties,
+    ).toEqual({});
   });
 
   it("preserves all-command and retry-evidence delivery rates independently of sampled details", () => {

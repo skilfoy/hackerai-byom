@@ -13,15 +13,54 @@ import {
  * accounts. Configuration is read from server-only environment variables and
  * never stored in, or returned with, the user's saved network settings.
  */
+
+/**
+ * E2B clusters HackerAI can tunnel through a managed proxy. Every other cluster
+ * always uses E2B's direct egress. US workspaces previously used a managed
+ * proxy, so a proxy found on a direct-egress workspace is a retired HackerAI
+ * identity and is cleared in place rather than rejected.
+ */
+export const MANAGED_EGRESS_CLUSTERS = [
+  "eu",
+] as const satisfies readonly E2BCluster[];
+export type ManagedEgressCluster = (typeof MANAGED_EGRESS_CLUSTERS)[number];
+
+/**
+ * The managed clusters whose proxy is in use, from the comma-separated
+ * E2B_MANAGED_EGRESS_CLUSTERS. Unset or empty pauses managed egress: every
+ * cluster uses E2B's direct egress and its HackerAI proxies are cleared in
+ * place. An unknown entry throws rather than silently dropping a region.
+ */
+export function proxiedEgressClusters(
+  env: NodeJS.ProcessEnv = process.env,
+): ManagedEgressCluster[] {
+  const entries = (env.E2B_MANAGED_EGRESS_CLUSTERS ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (
+    !entries.every((entry): entry is ManagedEgressCluster =>
+      (MANAGED_EGRESS_CLUSTERS as readonly string[]).includes(entry),
+    )
+  )
+    throw new ManagedEgressUnavailableError();
+  return [...new Set(entries)];
+}
+export const isManagedEgressCluster = (
+  cluster: E2BCluster,
+  env: NodeJS.ProcessEnv = process.env,
+): cluster is ManagedEgressCluster =>
+  (proxiedEgressClusters(env) as readonly E2BCluster[]).includes(cluster);
+
 type EgressProxy = { address: string; username: string; password: string };
 /**
  * `"*"` is general egress: the saved policy maps exactly as without a proxy.
  * A list is the pilot's operator hostname allowlist.
  */
 type Destinations = "*" | string[];
-/** Validated configuration for both E2B clusters. */
+/** Validated configuration for every proxied cluster. */
 export type ManagedEgressConfig = {
-  proxies: Record<E2BCluster, EgressProxy>;
+  proxies: Partial<Record<ManagedEgressCluster, EgressProxy>>;
   destinations: Destinations;
   attribution: EgressAttributionConfig | null;
 };
@@ -37,9 +76,8 @@ export type ManagedEgress = {
 };
 type ProxyReadback = { address: string; username?: string } | undefined;
 
-/** Each E2B cluster tunnels only through its own region's proxy. */
-const PROXY_ENV: Record<E2BCluster, string> = {
-  us: "E2B_MANAGED_EGRESS_US_PROXY",
+/** Each managed cluster tunnels only through its own region's proxy. */
+const PROXY_ENV: Record<ManagedEgressCluster, string> = {
   eu: "E2B_MANAGED_EGRESS_EU_PROXY",
 };
 
@@ -117,9 +155,6 @@ function isEnrolled(userId: string, env: NodeJS.ProcessEnv) {
   ).has(userId);
 }
 
-const proxyHost = ({ address }: EgressProxy) =>
-  address.slice(0, address.lastIndexOf(":"));
-
 function parseDestinations(value = ""): Destinations {
   const destinations = value.split(",").map((entry) => entry.trim());
   // "*" is valid only alone; mixed with hostnames it is ambiguous.
@@ -135,29 +170,30 @@ function parseDestinations(value = ""): Destinations {
 }
 
 /**
- * Returns null, without reading the proxy configuration, for every account
- * that is not enrolled. An enrolled account needs both regional proxies, on
- * distinct hosts, and valid destinations whichever region it uses: missing or
- * malformed configuration throws, so it never falls back to direct egress.
+ * Returns null, without reading the proxy configuration, while no cluster is
+ * proxied and for every account that is not enrolled. An enrolled account
+ * needs every proxied region's proxy and valid destinations whichever region
+ * it uses: missing or malformed configuration throws, so a proxied region
+ * never falls back to direct egress.
  */
 export function resolveManagedEgress(
   userId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): ManagedEgressConfig | null {
-  if (!isEnrolled(userId, env)) return null;
+  const clusters = proxiedEgressClusters(env);
+  if (!clusters.length || !isEnrolled(userId, env)) return null;
   try {
-    const proxies = {
-      us: proxySchema.parse(JSON.parse(env[PROXY_ENV.us] ?? "")),
-      eu: proxySchema.parse(JSON.parse(env[PROXY_ENV.eu] ?? "")),
-    };
-    // One host cannot provide two regional source IPs.
-    if (proxyHost(proxies.us) === proxyHost(proxies.eu))
-      throw new Error("Regional proxies share a host");
+    const proxies = Object.fromEntries(
+      clusters.map((cluster) => [
+        cluster,
+        proxySchema.parse(JSON.parse(env[PROXY_ENV[cluster]] ?? "")),
+      ]),
+    ) as ManagedEgressConfig["proxies"];
     const attribution = parseEgressAttribution(userId, env);
     // The proxy rejects a reserved name outright, never as a shared login.
     if (
       attribution &&
-      [proxies.us, proxies.eu].some(({ username }) =>
+      Object.values(proxies).some(({ username }) =>
         username.startsWith(ATTRIBUTED_USERNAME_PREFIX),
       )
     )
@@ -176,18 +212,18 @@ export function resolveManagedEgress(
  * Selects the proxy of the E2B cluster that hosts the workspace. Callers pass
  * the cluster chosen by Trigger region routing or the inventory being listed,
  * never one inferred from the user or provider metadata. There is no
- * cross-region fallback.
+ * cross-region fallback. A cluster that is not proxied has no proxy for anyone.
  */
 export function managedEgressForCluster(
   config: ManagedEgressConfig | null,
   cluster: E2BCluster,
 ): ManagedEgress | null {
-  if (!config) return null;
-  if (!Object.hasOwn(config.proxies, cluster))
-    throw new ManagedEgressUnavailableError();
+  if (!config || !isManagedEgressCluster(cluster)) return null;
+  const proxy = config.proxies[cluster];
+  if (!proxy) throw new ManagedEgressUnavailableError();
   const { attribution } = config;
   return {
-    proxy: config.proxies[cluster],
+    proxy,
     destinations: config.destinations,
     attribution: attribution && {
       region: cluster,
@@ -238,14 +274,19 @@ export function desiredE2BNetwork(
 
 /**
  * Compares E2B's masked proxy readback (the password is never returned).
- * Returns false when the desired proxy is absent so the writer can set it.
- * Any other present proxy is foreign and is rejected, never replaced or cleared.
+ * Returns false when the desired proxy is absent so the writer can set it, and
+ * for any proxy on a cluster that is not proxied so the writer clears it: only
+ * HackerAI's managed egress writes proxies to these workspaces, so it is a
+ * retired or paused HackerAI identity. On a proxied cluster any other present
+ * proxy is foreign and is rejected, never replaced or cleared.
  */
 export function hasDesiredEgressProxy(
   actual: ProxyReadback,
   egress: ManagedEgress | null,
+  cluster: E2BCluster,
 ) {
   if (!actual) return !egress;
+  if (!isManagedEgressCluster(cluster)) return false;
   if (
     !egress ||
     actual.address !== egress.proxy.address ||

@@ -80,6 +80,8 @@ const unavailable = (error: unknown) => {
 
 type PreviewDeferralReason = "wait" | "open";
 type NegotiatedPreviewDeferrals = "neither" | PreviewDeferralReason | "both";
+/** Which qualifying setup-only capture shape held; closed for telemetry. */
+type SetupOnlyCondition = "version_only" | "open_pre_socket";
 
 // The OTLP logger caps records at 80 attributes, seven of them supplied by the logger.
 const MAX_BROWSER_PREVIEW_LOG_FIELDS = 72;
@@ -89,6 +91,7 @@ const BROWSER_PREVIEW_REQUEST_ID =
 function recordPreviewPending(
   request: NextRequest,
   reason: PreviewDeferralReason | "setup_only",
+  setupCondition?: SetupOnlyCondition,
 ) {
   try {
     const requestId = request.headers.get("x-vercel-id");
@@ -102,6 +105,7 @@ function recordPreviewPending(
         diagnostic_version: 1,
         reason,
         request_id: requestId,
+        ...(setupCondition && { setup_condition: setupCondition }),
         ...(build && /^[a-f0-9]{40}$/i.test(build)
           ? { web_build_commit: build.toLowerCase() }
           : {}),
@@ -119,27 +123,70 @@ function recordPreviewPending(
   }
 }
 
-function hasSetupOnlyCaptureEvidence(context?: BrowserCaptureFailureContext) {
+function setupOnlyCaptureCondition(
+  context?: BrowserCaptureFailureContext,
+): SetupOnlyCondition | undefined {
   // Older or incomplete packets cannot distinguish setup from a lost browser.
-  return (
+  if (!(
     context?.capture_stage === "stream_status" &&
     context.capture_error_kind === "command_exit" &&
     context.capture_command_exit_code === 2 &&
     context.capture_precondition_reason === "socket_stat" &&
     context.capture_precondition_error === "missing" &&
     context.capture_wrapper_receipt_version === 1 &&
-    context.capture_wrapper_action === "version" &&
-    context.capture_wrapper_phase === "completed" &&
-    context.capture_wrapper_exit_code === 0 &&
     context.capture_wrapper_session_matches === true &&
     context.capture_wrapper_history_version === 1 &&
     context.capture_wrapper_history_scope === "handoff_root" &&
     context.capture_wrapper_other_cli_completed === false &&
     context.capture_wrapper_option_prefix_completed === false &&
     context.capture_open_receipt_version === 1 &&
-    context.capture_open_receipt_status === "not_observed" &&
     context.capture_close_receipt_version === 1 &&
     context.capture_close_receipt_status === "not_observed"
+  ))
+    return undefined;
+  // Only the version check has run.
+  if (context.capture_wrapper_action === "version")
+    return context.capture_wrapper_phase === "completed" &&
+      context.capture_wrapper_exit_code === 0 &&
+      context.capture_open_receipt_status === "not_observed"
+      ? "version_only"
+      : undefined;
+  // The first plain OPEN is still running before its socket exists: no close
+  // proof, and the helper's reread matched the same recent live invocation.
+  return context.capture_wrapper_action === "open" &&
+    context.capture_wrapper_phase === "started" &&
+    context.capture_wrapper_age === "lt10s" &&
+    context.capture_wrapper_process_visibility === "same_incarnation_visible" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "started" &&
+    context.capture_open_session_matches === true &&
+    context.capture_open_age === "lt10s" &&
+    context.capture_close_proof_failure_v1 === "proof_absent" &&
+    context.capture_open_pre_socket_v1 === "still_started"
+    ? "open_pre_socket"
+    : undefined;
+}
+
+/**
+ * A status exit2 beside a missing selected socket whose helper refused its own
+ * close proof as mismatched, while the guest recorded a just-completed,
+ * successful CLOSE of the selected session. A guest record never proves
+ * closure; it only admits the existing owner-scoped reread.
+ */
+function hasRecentSelectedCloseReceipt(context?: BrowserCaptureFailureContext) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 2 &&
+    context.capture_precondition_reason === "socket_stat" &&
+    context.capture_precondition_error === "missing" &&
+    context.capture_close_proof_failure_v1 === "proof_mismatch" &&
+    context.capture_close_receipt_version === 1 &&
+    context.capture_close_receipt_status === "recorded" &&
+    context.capture_close_scope === "selected_session" &&
+    context.capture_close_phase === "completed" &&
+    context.capture_close_exit_code === 0 &&
+    context.capture_close_age === "lt10s"
   );
 }
 
@@ -173,6 +220,8 @@ const unavailableGet = (
       capture_active_other_command_v1: activeOtherCommand,
       capture_close_proof_failure_v1: closeProofFailure,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
+      // A route decision input, not part of the unavailable event.
+      capture_open_pre_socket_v1: _preSocketOpen,
       ...captureFields
     } = captureContext ?? {};
     const fields = {
@@ -512,7 +561,7 @@ export const GET = withServiceQueryRecovery(async function GET(
     stage = "capture_frame";
     let frame: Awaited<ReturnType<typeof captureBrowserFrame>> | undefined;
     let deferralReason: PreviewDeferralReason | undefined;
-    let setupOnly = false;
+    let setupCondition: SetupOnlyCondition | undefined;
     try {
       frame = await captureBrowserFrame(
         sandbox,
@@ -528,6 +577,8 @@ export const GET = withServiceQueryRecovery(async function GET(
           observeStatusProgress: true,
           ...(deferDuringWait && { deferDuringWait: true }),
           ...(deferDuringOpen && { deferDuringOpen: true }),
+          // Display-only: input always installs a separate POST take frame first.
+          ...(passiveAgentRefresh && { freshScreenshotOnly: true }),
         },
       );
     } catch (error) {
@@ -544,11 +595,11 @@ export const GET = withServiceQueryRecovery(async function GET(
           resolved.session.state !== "agent" ||
           resolved.session.runActive !== true ||
           (error instanceof BrowserPreviewUnavailable &&
-            error.state === "closed") ||
-          !hasSetupOnlyCaptureEvidence(captureContext)
+            error.state === "closed")
         )
           throw error;
-        setupOnly = true;
+        setupCondition = setupOnlyCaptureCondition(captureContext);
+        if (!setupCondition) throw error;
       }
     }
     stage = "verify_active_session";
@@ -557,8 +608,8 @@ export const GET = withServiceQueryRecovery(async function GET(
       browserSessionName
     )
       return json({ state: "stale" }, 409);
-    if (setupOnly) {
-      recordPreviewPending(request, "setup_only");
+    if (setupCondition) {
+      recordPreviewPending(request, "setup_only", setupCondition);
       return json({ state: "loading" }, 202);
     }
     if (frame === undefined) {
@@ -590,16 +641,22 @@ export const GET = withServiceQueryRecovery(async function GET(
       captureContext.capture_fresh_read_diagnostic_version === 1 &&
       captureContext.capture_fresh_read_phase === "sdk_read" &&
       captureContext.capture_fresh_read_error_kind === "file_not_found";
+    const missingSocketAfterSelectedClose =
+      stage === "capture_frame" &&
+      request.nextUrl.searchParams.get("fresh") === "1" &&
+      hasRecentSelectedCloseReceipt(captureContext);
     if (
-      (missingActiveSession || missingFreshFrame) &&
+      (missingActiveSession ||
+        missingFreshFrame ||
+        missingSocketAfterSelectedClose) &&
       session.state === "agent" &&
       session.runActive === true &&
       serviceKey &&
       request.signal &&
       !request.signal.aborted
     ) {
-      // Owner cleanup can remove the selection or frame before the close is visible.
-      // Only the existing ownership-scoped query can confirm that close.
+      // Owner cleanup can remove the selection, frame or socket before the close
+      // is visible. Only the existing ownership-scoped query can confirm that close.
       const signal = AbortSignal.any([
         request.signal,
         AbortSignal.timeout(1_500),

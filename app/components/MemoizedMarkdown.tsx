@@ -15,6 +15,7 @@ import {
   remarkBareUrlSuffixes,
 } from "@/lib/chat/markdown-autolinks";
 import { rehypeMarkdownDirection } from "@/lib/chat/markdown-direction";
+import { isInAppHref } from "@/lib/chat/in-app-links";
 import {
   SANDBOX_ATTACHMENT_HREF_PREFIX,
   remarkSandboxAttachmentLinks,
@@ -29,6 +30,22 @@ import {
 function isLocalFilePath(href: string | undefined): boolean {
   if (!href) return false;
   return href.startsWith("/") || href.startsWith("~/");
+}
+
+/**
+ * Decode a local path href without throwing during render: quote a stray `%`
+ * and retry, then fall back to the raw href (e.g. `%FF` is not UTF-8).
+ */
+function decodeLocalPath(href: string): string {
+  try {
+    return decodeURIComponent(href);
+  } catch {
+    try {
+      return decodeURIComponent(href.replace(/%(?![0-9a-f]{2})/gi, "%25"));
+    } catch {
+      return href;
+    }
+  }
 }
 
 interface MemoizedMarkdownProps {
@@ -46,9 +63,21 @@ const MarkdownLink: NonNullable<Components["a"]> = ({ children, href }) => {
       </span>
     );
   }
+  if (isInAppHref(href)) {
+    return (
+      // Same tab: the destination is this app, not an external page.
+      <a
+        href={href}
+        dir="auto"
+        className="text-link hover:text-link/80 hover:underline transition-colors duration-200"
+      >
+        {children}
+      </a>
+    );
+  }
   // Local file paths: clickable in Tauri, plain text on web
   if (isLocalFilePath(href)) {
-    const decodedPath = decodeURIComponent(href!);
+    const decodedPath = decodeLocalPath(href!);
     if (isTauriEnvironment()) {
       return (
         <Tooltip>

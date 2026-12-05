@@ -2545,6 +2545,52 @@ describe("attachment write fallback observability", () => {
     },
   );
 
+  it("shows confirmed E2B disk exhaustion when the first URL has a generic write failure", async () => {
+    const sandbox = makeSandbox(
+      true,
+      false,
+      JSON.stringify({ ...JSON.parse(probeOutput), available_bytes: 0 }),
+    );
+    const run = sandbox.commands.run;
+    const runCommand = run.getMockImplementation()!;
+    let finishFirstDownload!: () => void;
+    const otherFilesProbed = new Promise<void>((resolve) => {
+      finishFirstDownload = resolve;
+    });
+    let probes = 0;
+    run.mockImplementation(async (command) => {
+      if (command.startsWith("curl") && command.includes(file.localPath))
+        await otherFilesProbed;
+      if (
+        command.startsWith("timeout --kill-after=1s 3s python3") &&
+        ++probes === 3
+      )
+        finishFirstDownload();
+      return runCommand(command);
+    });
+
+    const files = [
+      file,
+      ...[1, 2, 3].map((id) => ({
+        ...file,
+        localPath: `/home/user/upload/file-${id}.pdf`,
+      })),
+    ];
+    const result = await uploadSandboxFiles(files, async () => sandbox, {
+      logContext: context,
+    });
+
+    expect(result.failureDetails?.map(({ reason }) => reason)).toEqual([
+      "attachment_write_failed",
+      "attachment_disk_full",
+      "attachment_disk_full",
+      "attachment_disk_full",
+    ]);
+    expect(getSandboxUploadUserMessage(result)).toContain(
+      "Free some disk space",
+    );
+  });
+
   it("can recover onto a fallback filesystem with available space", async () => {
     const sandbox = makeSandbox(
       false,
@@ -3412,6 +3458,73 @@ describe("generic E2B curl progress marker", () => {
       attachment_download_curl_progress_milestone: expected.milestone,
     });
   });
+
+  it.each([
+    [
+      "a confirmed exit 60 without reported stdout",
+      {
+        exitCode: 60,
+        stderr:
+          "curl: (60) SSL: no alternative certificate subject name matches target hostname 'private.example'\nMore details here: https://curl.se/docs/sslcerts.html\n",
+      },
+      "hostname_mismatch",
+    ],
+    [
+      "an exit 60 known only from message text",
+      {
+        exitCode: 60,
+        stderr:
+          "exit status 60 curl: (60) SSL certificate problem: certificate has expired",
+        stdout: CONNECTED,
+        reported: false,
+      },
+      undefined,
+    ],
+  ] as const)(
+    "classifies curl60 wording for %s without another command or retry",
+    async (_, outcome, hint) => {
+      const sandbox = e2bSandbox([{ ...outcome }]);
+      const { metadata, progress, curlCommands } = await stage(sandbox);
+      const stagingEvent = jest
+        .mocked(phLogger.event)
+        .mock.calls.find(
+          ([name]) => name === "sandbox_attachment_staging_failed",
+        )?.[1] as object;
+      const curl60 = (fields: object) =>
+        Object.fromEntries(
+          Object.entries(fields).filter(([key]) => key.includes("curl60")),
+        );
+
+      // Exit 60 is not transient and never enters DNS-pin recovery.
+      expect(curlCommands).toHaveLength(1);
+      expect(resolveCloudAttachmentDnsPin).not.toHaveBeenCalled();
+      expect(progress).toEqual({});
+      expect(curl60(stagingEvent)).toEqual(curl60(metadata));
+      expect(JSON.stringify(stagingEvent)).not.toMatch(
+        /curl\.se|subject name|target host|certificate problem|has expired/,
+      );
+      if (!hint) {
+        expect(metadata).not.toHaveProperty(
+          "attachment_download_diagnostic_version",
+        );
+        expect(curl60(metadata)).toEqual({});
+        return;
+      }
+      expect(metadata).toMatchObject({
+        attachment_download_route: "generic_command",
+        attachment_download_platform: "unknown",
+        attachment_download_exit_code: 60,
+        attachment_download_stderr_signal: "tls",
+        attachment_download_reported_http_status: null,
+        attachment_download_stderr_truncated: false,
+      });
+      expect(curl60(metadata)).toEqual({
+        attachment_download_curl60_version: 1,
+        attachment_download_curl60_line_present: true,
+        attachment_download_curl60_hint: hint,
+      });
+    },
+  );
 });
 
 it.each([

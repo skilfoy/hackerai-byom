@@ -22,6 +22,11 @@ import type {
 import { NoSuchModelError } from "ai";
 import { buildPromptCacheOptions } from "@/lib/ai/prompt-cache";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import {
+  ERGO_1_CANONICAL_SLUG,
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
 import type {
   ChatMode,
   ExtraUsageConfig,
@@ -848,6 +853,7 @@ const EXPLICIT_RETRY_MODEL_KEYS = new Set<string>([
   "model-glm-5.3",
   "model-grok-4.6",
   GROK_4_6_BEDROCK_MODEL_KEY,
+  MAX_ERGO_MODEL_KEY,
 ]);
 const EXPLICIT_DEEPSEEK_PRO_RETRY_MODEL_KEYS = new Set<string>([
   "model-deepseek-v4-pro-0813",
@@ -955,6 +961,8 @@ export function getRetryFallbackModel(
   _media: { hasImageInputs?: boolean } = {},
 ): ModelName {
   if (isByomBillingModel(modelName)) return modelName;
+  // Text-only Max Ergo keeps Grok 4.6 on Bedrock as its fallback.
+  if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
   // Max serves Grok 4.6 only through Amazon Bedrock. Every Max route recovers
   // on DeepSeek 1017 with its own literal max reasoning.
   if (
@@ -1123,6 +1131,8 @@ const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
   "x-ai/grok-4.5": "model-grok-4.5",
   "x-ai/grok-4.5-20260708": "model-grok-4.5",
   "x-ai/grok-4.6": "model-grok-4.6",
+  [ERGO_1_SLUG]: MAX_ERGO_MODEL_KEY,
+  [ERGO_1_CANONICAL_SLUG]: MAX_ERGO_MODEL_KEY,
   "z-ai/glm-5.3": "model-glm-5.3",
   "z-ai/glm-5.3-20260816": "model-glm-5.3",
   [GLM_5_3_FLASH_SLUG]: "model-glm-5.3-flash",
@@ -1261,52 +1271,57 @@ export function buildProviderOptions(
   const usesFixedMaxGrokReasoning =
     isGrok46 && options.selectedModelOverride === "hackerai-max";
   // GLM titles need mandatory reasoning, kept low for the small output budget.
-  const reasoning = isExplicitPaidFlashTier
-    ? {
-        enabled: true,
-        effort:
-          options.selectedModelOverride === "hackerai-pro" ? "max" : "high",
-      }
-    : modelName === DEEPSEEK_1017_MODEL_KEY
-      ? {
-          enabled: true,
-          effort:
-            mode === "agent" && options.selectedModelOverride === "hackerai-max"
-              ? "max"
-              : "high",
-        }
-      : isTitleGeneration
-        ? { enabled: true, effort: "low" }
-        : isStandardGlmFlashVision
+  // Max Ergo uses the same fixed high effort as Grok Max.
+  const reasoning =
+    modelName === MAX_ERGO_MODEL_KEY
+      ? { enabled: true, effort: "high" }
+      : isExplicitPaidFlashTier
+        ? {
+            enabled: true,
+            effort:
+              options.selectedModelOverride === "hackerai-pro" ? "max" : "high",
+          }
+        : modelName === DEEPSEEK_1017_MODEL_KEY
           ? {
               enabled: true,
-              effort: "high",
+              effort:
+                mode === "agent" &&
+                options.selectedModelOverride === "hackerai-max"
+                  ? "max"
+                  : "high",
             }
-          : isMediumGrok45Vision
-            ? {
-                enabled: true,
-                effort: "medium",
-              }
-            : routesThroughHighReasoningModel
-              ? !usesFixedMaxGrokReasoning &&
-                isHighOrGreaterReasoningOverride(options.reasoningOverride)
-                ? options.reasoningOverride
-                : {
+          : isTitleGeneration
+            ? { enabled: true, effort: "low" }
+            : isStandardGlmFlashVision
+              ? {
+                  enabled: true,
+                  effort: "high",
+                }
+              : isMediumGrok45Vision
+                ? {
                     enabled: true,
-                    effort: "high",
+                    effort: "medium",
                   }
-              : (options.reasoningOverride ??
-                (isHighReasoningModel(modelName) || isAgentDeepSeekV4
-                  ? {
-                      enabled: true,
-                      effort: "high",
-                    }
-                  : isReasoningModel
-                    ? {
+                : routesThroughHighReasoningModel
+                  ? !usesFixedMaxGrokReasoning &&
+                    isHighOrGreaterReasoningOverride(options.reasoningOverride)
+                    ? options.reasoningOverride
+                    : {
                         enabled: true,
-                        ...(isDeepSeekV4 ? { effort: "xhigh" } : {}),
+                        effort: "high",
                       }
-                    : { enabled: false }));
+                  : (options.reasoningOverride ??
+                    (isHighReasoningModel(modelName) || isAgentDeepSeekV4
+                      ? {
+                          enabled: true,
+                          effort: "high",
+                        }
+                      : isReasoningModel
+                        ? {
+                            enabled: true,
+                            ...(isDeepSeekV4 ? { effort: "xhigh" } : {}),
+                          }
+                        : { enabled: false }));
 
   return {
     openrouter: {

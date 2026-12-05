@@ -64,6 +64,7 @@ import {
 } from "@/lib/chat/local-connection-stop";
 import { IncompleteFileWriteError } from "./incomplete-file-write";
 import { EventEmitter } from "events";
+import { createHash } from "node:crypto";
 import { Centrifuge, errorCodes, type Subscription } from "centrifuge";
 
 import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
@@ -120,6 +121,7 @@ import {
   markDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
 import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
+import { classifyNativeTerminalError } from "@/lib/analytics/desktop-terminal-error-diagnostics";
 
 const VALID_MESSAGE_TYPES = new Set([
   "command_output_unavailable",
@@ -186,19 +188,37 @@ function nativePathOutputShape(value: string) {
 const NATIVE_PATH_STDERR_SCAN_CODE_UNITS = 2048;
 
 type NativePathStderrFamily =
-  "empty" | "utility_name_prefix" | "runtime_fatal_shape" | "unknown";
+  | "empty"
+  | "utility_name_prefix"
+  | "runtime_fatal_shape"
+  | "shell_command_not_found"
+  | "shell_no_such_file"
+  | "unknown";
 
 /**
  * Classify returned conversion stderr by a fixed leading text shape only. A
  * shape is not proof of its producer or cause, and no text is retained.
  */
-function nativePathStderrFamily(stderr: string): NativePathStderrFamily {
+function nativePathStderrFamily(
+  stderr: string,
+  exitCode: number,
+): NativePathStderrFamily {
   if (stderr.length === 0) return "empty";
   const line = stderr
     .slice(0, NATIVE_PATH_STDERR_SCAN_CODE_UNITS)
     .split(/[\r\n]/, 1)[0];
   // MSYS2 cygpath.cc leads its own messages with its program name.
   if (/^cygpath(?:\.exe)?: /.test(line)) return "utility_name_prefix";
+  if (exitCode === 127) {
+    const shellReport =
+      /^(?:\/(?:usr\/)?bin\/)?bash(?:\.exe)?: (?:line \d{1,8}: )?\/usr\/bin\/cygpath: (command not found|No such file or directory)$/.exec(
+        line,
+      );
+    if (shellReport)
+      return shellReport[1] === "command not found"
+        ? "shell_command_not_found"
+        : "shell_no_such_file";
+  }
   // MSYS2/Cygwin api_fatal: "<n> [<thread>] <program> (<pid>) <path>: *** fatal error".
   if (
     /^ {0,16}\d{1,12} \[[A-Za-z0-9_]{1,32}\] /.test(line) &&
@@ -634,6 +654,7 @@ export class CentrifugoSandbox extends EventEmitter {
       /** A Desktop receiver's own error frame carried the exact native
        * stop-unconfirmed message. Never set from output or other hosts. */
       desktopStopUnconfirmed?: true;
+      desktopNativeCommandTimedOut?: true;
     }
   >();
   private readonly reportedNativePathFailures =
@@ -883,6 +904,19 @@ export class CentrifugoSandbox extends EventEmitter {
                 sender_phase: sender.phase,
                 sender_dispatch_entered: sender.dispatchEntered,
                 sender_publication_started: sender.publicationStarted,
+                // The sender did not see readiness. The request UUID digest
+                // lets operators join this to an exact receiver receipt.
+                ...(sender.phase === "operation_ready" &&
+                  sender.dispatchEntered &&
+                  sender.publicationStarted &&
+                  typeof sender.fileRequestId === "string" &&
+                  /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                    sender.fileRequestId,
+                  ) && {
+                    sender_file_request_sha256: createHash("sha256")
+                      .update(sender.fileRequestId)
+                      .digest("hex"),
+                  }),
               }),
             },
           });
@@ -2049,6 +2083,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                     }),
                   },
                   ...(this.connectionInfo.isDesktop === true &&
+                    terminalCursorPublished &&
+                    classifyNativeTerminalError(message.message) ===
+                      "native_command_timeout" && {
+                      desktopNativeCommandTimedOut: true as const,
+                    }),
+                  ...(this.connectionInfo.isDesktop === true &&
                     message.message === STOP_UNCONFIRMED_MESSAGE && {
                       desktopStopUnconfirmed: true as const,
                     }),
@@ -2469,6 +2509,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         {
           signal,
           copyOwnerStage: copyRole && `${copyRole}_native_path_conversion`,
+          retryReturnedNativeTimeout: true,
         },
       );
       const resolved = result.stdout.replace(/\r?\n$/, "");
@@ -2529,7 +2570,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   result.exitCode <= 255
                     ? result.exitCode
                     : "other",
-                stderr_family: nativePathStderrFamily(result.stderr),
+                stderr_family: nativePathStderrFamily(
+                  result.stderr,
+                  result.exitCode,
+                ),
               }),
               ...(failure === "non_absolute_output" && {
                 stdout_shape_version: 1,
@@ -2680,6 +2724,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       signal?: AbortSignal;
       /** Reused by each attempt; every attempt is its own command. */
       copyOwnerStage?: AttachmentLocalCopyOwnerStage;
+      /** The Windows path conversion only reads the shell mount mapping. */
+      retryReturnedNativeTimeout?: boolean;
     } = {},
   ): Promise<CommandResult> {
     for (let attempt = 1; attempt <= SETUP_COMMAND_MAX_ATTEMPTS; attempt++) {
@@ -2695,7 +2741,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           options.copyOwnerStage,
         );
         options.signal?.throwIfAborted();
-        return result;
+        if (
+          attempt === SETUP_COMMAND_MAX_ATTEMPTS ||
+          !options.retryReturnedNativeTimeout ||
+          !this.commandReceipts.get(result)?.desktopNativeCommandTimedOut
+        )
+          return result;
+        // A new invocation still goes through Desktop’s stop fence.
+        console.warn(
+          "[centrifugo-setup] Windows path conversion timed out, retrying once",
+        );
       } catch (error) {
         throwIfAttachmentAborted(options.signal, error);
         if (
@@ -2708,11 +2763,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         console.warn(
           `[centrifugo-setup] command timeout on attempt ${attempt}/${SETUP_COMMAND_MAX_ATTEMPTS}, retrying: ${getErrorMessage(error)}`,
         );
-        await abortableDelay(
-          SETUP_COMMAND_RETRY_DELAY_MS * attempt,
-          options.signal,
-        );
       }
+      await abortableDelay(
+        SETUP_COMMAND_RETRY_DELAY_MS * attempt,
+        options.signal,
+      );
     }
 
     throw new Error("Setup command failed without returning a result");
@@ -3957,6 +4012,35 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 `  diagnostics: ${diagnosticOutput}`,
             );
             // Only the final attempt's own receipt.
+            const commandReceipt = this.commandReceipts.get(result);
+            const runId = this.triggerRunId;
+            if (
+              commandReceipt?.desktopNativeCommandTimedOut &&
+              this.isWindows() &&
+              typeof runId === "string" &&
+              /^run_[a-z0-9]{20,40}$/.test(runId) &&
+              /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                commandReceipt.commandId,
+              )
+            ) {
+              try {
+                // Join this exact command to native ACKs by digest only.
+                // Keep it out of the attachment error and its metadata.
+                phLogger.info(
+                  "windows_attachment_download_native_timeout_receipt",
+                  {
+                    diagnostic_version: 1,
+                    trigger_run_id: runId,
+                    command_sha256: createHash("sha256")
+                      .update(commandReceipt.commandId)
+                      .digest("hex"),
+                    http_client: httpClient,
+                  },
+                );
+              } catch {
+                // Correlation logging must not change the download failure.
+              }
+            }
             if (this.isDesktopStopUnconfirmedResult(result))
               markDesktopStopUnconfirmed(downloadError);
             throw recordAttachmentDownloadFailure(downloadError, {
@@ -3974,8 +4058,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               directoryProbe,
               clientSelection,
               ...(curlProgress && { curlProgressStdout: result.stdout }),
-              // Only this relay's returned result has a receipt.
-              terminal: this.commandReceipts.get(result)?.terminal,
+              terminal: commandReceipt?.terminal,
+              desktopNativeCommandTimedOut:
+                commandReceipt?.desktopNativeCommandTimedOut,
             });
           }
         } finally {

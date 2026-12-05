@@ -5,7 +5,6 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import { GET, POST } from "../route";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { getChatById, getProjectById } from "@/lib/db/actions";
-import { phLogger } from "@/lib/posthog/server";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
   assertUserCanAccessChatHistory,
@@ -20,6 +19,8 @@ import {
   LocalCommandRelayUnsubscribedError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import { SandboxError, TimeoutError } from "@/lib/ai/tools/utils/e2b-errors";
+import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 
 jest.mock("@/lib/sandbox/local-workspace-files", () => ({
   accessLocalWorkspaceFiles: jest.fn(),
@@ -35,9 +36,6 @@ jest.mock("@/lib/db/actions", () => ({
   getProjectById: jest.fn(),
 }));
 jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
-jest.mock("@/lib/posthog/server", () => ({
-  phLogger: { event: jest.fn() },
-}));
 jest.mock("@/lib/sandbox/cloud-workspace-files", () => ({
   accessCloudWorkspaceFiles: jest.fn(),
 }));
@@ -45,16 +43,22 @@ jest.mock("@/lib/suspensions", () => ({
   assertUserCanMakeCostIncurringRequest: jest.fn(),
   assertUserCanAccessChatHistory: jest.fn(),
 }));
+// The SDK's template builder imports an ESM parser unused by error handling.
+jest.mock("dockerfile-ast", () => ({}), { virtual: true });
 // Lets the history-guard tests below load the real shared guard.
 jest.mock("server-only", () => ({}), { virtual: true });
 
 jest.mock("next/server", () => ({
   NextResponse: {
-    json: (body: unknown, init?: ResponseInit) => ({
-      status: init?.status ?? 200,
-      headers: new Headers(init?.headers),
-      json: async () => body,
-    }),
+    // Serializes eagerly, like the real response, so encoding failures throw.
+    json: (body: unknown, init?: ResponseInit) => {
+      const text = JSON.stringify(body);
+      return {
+        status: init?.status ?? 200,
+        headers: new Headers(init?.headers),
+        json: async () => JSON.parse(text),
+      };
+    },
   },
 }));
 const makeRequest = (
@@ -476,6 +480,242 @@ describe("POST rejection diagnostics", () => {
     });
   });
 
+  it("logs the Cloud resume failure step without exposing provider details", async () => {
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockImplementationOnce(
+        async (_userId, _region, _input, progress = {}) => {
+          progress.step = "connect";
+          throw new Error(`https://${MARKER}.e2b.dev/home/user/${MARKER}`);
+        },
+      );
+
+    await expectRejection(
+      POST(sensitive({ action: "resume", sandboxId: `sbx-${MARKER}` })),
+      503,
+      "workspace_unavailable",
+      {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "resume",
+        error_name: "other",
+        reader: "cloud",
+        failed_step: "connect",
+        connect_error_kind: "other_error",
+        connect_reported_status: "none",
+      },
+    );
+  });
+
+  describe("Cloud recovery refusals", () => {
+    const refuse = (
+      access:
+        typeof accessCloudWorkspaceFiles | typeof accessLocalWorkspaceFiles,
+      fields: Record<string, unknown>,
+      error = new CloudWorkspaceUnavailableError(),
+    ) =>
+      jest.mocked(access).mockImplementationOnce(async (...args: unknown[]) => {
+        Object.assign(args.at(-1) as object, fields);
+        throw error;
+      });
+    const existing = (action: string, recovery_reason = "unknown") => ({
+      reason: "recovery_required",
+      stage: "workspace",
+      action,
+      recovery_reason,
+    });
+
+    it.each([
+      ["list", {}],
+      ["resume", { sandboxId: `sbx-${MARKER}` }],
+    ] as const)(
+      "adds the step and validated phase when Cloud %s is refused before the fence",
+      async (action, values) => {
+        refuse(accessCloudWorkspaceFiles, {
+          step: "lookup",
+          recoveryWorkspacePhase: "cleanup",
+        });
+        await expectRejection(
+          POST(sensitive({ action, ...values })),
+          409,
+          "recovery_required",
+          {
+            ...existing(action),
+            failed_step: "lookup",
+            recovery_workspace_phase: "cleanup",
+          },
+        );
+      },
+    );
+
+    it("adds only the step for guard and fence refusals, keeping their reason", async () => {
+      refuse(
+        accessCloudWorkspaceFiles,
+        { step: "lookup" },
+        new CloudWorkspaceUnavailableError("state_unavailable"),
+      );
+      await expectRejection(POST(sensitive()), 409, "recovery_required", {
+        ...existing("list", "state_unavailable"),
+        failed_step: "lookup",
+      });
+      refuse(accessCloudWorkspaceFiles, {
+        step: "fence",
+        recoveryWorkspacePhase: "cleanup",
+      });
+      await expectRejection(POST(sensitive()), 409, "recovery_required", {
+        ...existing("list"),
+        failed_step: "fence",
+      });
+    });
+
+    it.each(["e2b", MARKER])(
+      "leaves out a phase outside the refusal vocabulary (%s)",
+      async (phase) => {
+        refuse(accessCloudWorkspaceFiles, {
+          step: "lookup",
+          recoveryWorkspacePhase: phase,
+        });
+        await expectRejection(POST(sensitive()), 409, "recovery_required", {
+          ...existing("list"),
+          failed_step: "lookup",
+        });
+      },
+    );
+
+    it("keeps other actions and Local readers to the existing fields", async () => {
+      const known = { step: "lookup", recoveryWorkspacePhase: "cleanup" };
+      refuse(accessCloudWorkspaceFiles, known);
+      await expectRejection(
+        POST(sensitive({ action: "preview", sandboxId: "sbx", path: "a" })),
+        409,
+        "recovery_required",
+        existing("preview"),
+      );
+      refuse(accessLocalWorkspaceFiles, known);
+      await expectRejection(
+        POST(sensitive({ environment: "desktop-environment:machine" })),
+        409,
+        "recovery_required",
+        existing("list"),
+      );
+    });
+  });
+
+  describe("Cloud resume connect failures", () => {
+    const failCloudAt = (step: string, error: unknown) =>
+      jest
+        .mocked(accessCloudWorkspaceFiles)
+        .mockImplementation(async (_userId, _region, _input, progress = {}) => {
+          (progress as { step?: string }).step = step;
+          throw error;
+        });
+    const resume = () =>
+      sensitive({ action: "resume", sandboxId: `sbx-${MARKER}` });
+    const unexpected = {
+      reason: "unexpected_error",
+      stage: "workspace",
+      action: "resume",
+      reader: "cloud",
+    };
+    // Shapes as E2B's connect and Node fetch produce them; text stays private.
+    const conflict = () =>
+      Object.assign(
+        new SandboxError(`409: Sandbox sbx-${MARKER} is in pausing state`),
+        { statusCode: 409 },
+      );
+    const fetchFailed = () =>
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error(`read ECONNRESET ${MARKER}.e2b.app`), {
+          code: "ECONNRESET",
+        }),
+      });
+
+    it.each([
+      [
+        "an SDK conflict",
+        conflict,
+        {
+          error_name: "other",
+          connect_error_kind: "sandbox_error",
+          connect_reported_status: 409,
+          connect_conflict_message_signal: "pausing",
+        },
+      ],
+      [
+        "an SDK request timeout",
+        () => new TimeoutError(`Request to ${MARKER}.e2b.app timed out`),
+        {
+          error_name: "TimeoutError",
+          connect_error_kind: "timeout",
+          connect_reported_status: "none",
+        },
+      ],
+      [
+        "a Node fetch transport failure",
+        fetchFailed,
+        {
+          error_name: "TypeError",
+          connect_error_kind: "other_error",
+          connect_reported_status: "none",
+          connect_type_error_signal: "fetch_failed",
+          connect_transport_code: "ECONNRESET",
+        },
+      ],
+    ])("adds closed context for %s", async (_label, error, fields) => {
+      failCloudAt("connect", error());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        failed_step: "connect",
+        ...fields,
+      });
+    });
+
+    it("keeps list connect and resume fence failures to the existing fields", async () => {
+      failCloudAt("connect", conflict());
+      await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
+        ...unexpected,
+        action: "list",
+        error_name: "other",
+        failed_step: "connect",
+      });
+      failCloudAt("fence", fetchFailed());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        error_name: "TypeError",
+        failed_step: "fence",
+      });
+    });
+  });
+
+  it("keeps Local resume warnings scoped to the existing fields", async () => {
+    jest
+      .mocked(accessLocalWorkspaceFiles)
+      .mockImplementationOnce(
+        async (_userId, _preference, _input, _root, progress = {}) => {
+          progress.step = "run_reader";
+          throw new Error(MARKER);
+        },
+      );
+
+    await expectRejection(
+      POST(
+        sensitive({
+          action: "resume",
+          environment: "desktop-environment:machine",
+          sandboxId: `sbx-${MARKER}`,
+        }),
+      ),
+      503,
+      "workspace_unavailable",
+      {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "resume",
+        error_name: "other",
+      },
+    );
+  });
+
   describe("local reader dispatch failures", () => {
     const environment = "desktop-environment:machine";
     const unexpected = {
@@ -679,16 +919,14 @@ describe("POST rejection diagnostics", () => {
       .mocked(accessCloudWorkspaceFiles)
       .mockImplementationOnce(async (_userId, _region, _input, progress) => {
         if (progress) progress.step = "decode";
-        return { state: "missing" };
+        // Serializing the response fails after the access completed.
+        return { state: "missing", size: BigInt(1) } as never;
       });
-    jest.mocked(phLogger.event).mockImplementationOnce(() => {
-      throw new Error(MARKER);
-    });
     await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
       reason: "unexpected_error",
       stage: "workspace",
       action: "list",
-      error_name: "other",
+      error_name: "TypeError",
     });
   });
 
@@ -742,21 +980,42 @@ describe("history guard transport failures", () => {
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it("enables the probe only after one transient read is retried clear", async () => {
-    query.mockRejectedValueOnce(fetchFailed()).mockResolvedValueOnce(null);
-    const response = await probe();
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ enabled: true });
-    expect(query).toHaveBeenCalledTimes(2);
-    expect(query.mock.calls[1][1]).toEqual({
-      serviceKey: "test",
-      userId: "owner",
-    });
-    const retryOrder = query.mock.invocationCallOrder[1];
-    expect(
-      jest.mocked(getChatById).mock.invocationCallOrder[0],
-    ).toBeGreaterThan(retryOrder);
-  });
+  it.each(["fetch failure", "plain 503"])(
+    "enables the probe only after a %s is retried clear",
+    async (caseName) => {
+      if (caseName === "plain 503") {
+        jest.mocked(getConvexClient).mockImplementation((_signal, observe) => {
+          return {
+            query: (...args: unknown[]) => {
+              if (query.mock.calls.length === 0) {
+                observe?.({ status: 503, hasRetryAfter: false });
+              }
+              return query(...args);
+            },
+          } as unknown as ReturnType<typeof getConvexClient>;
+        });
+      }
+      query
+        .mockRejectedValueOnce(
+          caseName === "plain 503"
+            ? new Error("Service Unavailable")
+            : fetchFailed(),
+        )
+        .mockResolvedValueOnce(null);
+      const response = await probe();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ enabled: true });
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(query.mock.calls[1][1]).toEqual({
+        serviceKey: "test",
+        userId: "owner",
+      });
+      const retryOrder = query.mock.invocationCallOrder[1];
+      expect(
+        jest.mocked(getChatById).mock.invocationCallOrder[0],
+      ).toBeGreaterThan(retryOrder);
+    },
+  );
 
   it("keeps a block returned by the retry as a denial", async () => {
     query.mockRejectedValueOnce(fetchFailed()).mockResolvedValueOnce(block);

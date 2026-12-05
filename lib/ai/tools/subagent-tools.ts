@@ -79,6 +79,8 @@ export type SubagentToolsRuntimeConfig = {
   sandboxPreference?: SandboxPreference;
   permissionMode: AgentPermissionMode;
   subscription: SubscriptionTier;
+  /** The parent run's resolved model; new children run on it. */
+  parentModel?: string;
   freeQuotaSubject?: string;
   triggerRegion?: TriggerRunRegion;
   approvalSessionId?: string;
@@ -250,12 +252,8 @@ export const createDelegateTaskTool = (
         expectedDurationMinutes: parsed.expected_duration_minutes,
         outputKind: parsed.output_kind,
         selectedModel: resolveInitialSubagentModel({
-          capabilities: parsed.capabilities,
-          complexity: parsed.complexity,
-          expectedDurationMinutes: parsed.expected_duration_minutes,
-          outputKind: parsed.output_kind,
+          parentModel: config.parentModel,
           subscription: config.subscription,
-          parentModel: context.getCurrentModelName?.() ?? context.modelName,
         }),
         subscription: config.subscription,
         freeQuotaSubject: config.freeQuotaSubject,

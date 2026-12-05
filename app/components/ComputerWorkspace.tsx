@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  Bot,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -24,9 +25,12 @@ import {
 } from "lucide-react";
 import {
   isSidebarFile,
+  isSidebarSubagents,
   isSidebarWorkspaceFiles,
   type SidebarContent,
+  type SidebarSubagents,
 } from "@/types/chat";
+import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
 import {
   collectChatFiles,
   type CapturedFile,
@@ -42,12 +46,12 @@ import {
 } from "./WorkspaceFilesPanel";
 import WorkspaceFilePreview from "./WorkspaceFilePreview";
 import {
-  elapsedMs,
-  saveFailureReason,
-  telemetryNow,
-  trackWorkspaceFiles,
-  type WorkspaceDownloadFailureReason,
-} from "@/lib/analytics/workspace-files";
+  type ResolvedSubagent,
+  SubagentListPanel,
+  SubagentTabIcon,
+  SubagentTabPanel,
+  useSubagentTabSummaries,
+} from "./SubagentsSidebar";
 import { downloadFile } from "@/lib/utils/file-download";
 import { isTauriEnvironment } from "../hooks/useTauri";
 import { useComputerSidebarOverlay } from "@/hooks/use-workspace-layout";
@@ -70,6 +74,17 @@ type FileTab = { id: string; name: string } & (
   | { kind: "captured"; capturedId: string }
   | { kind: "workspace"; loaded: LoadedWorkspaceFile }
 );
+/** `key` stays stable when a short handle resolves to the full subagent id. */
+type SubagentTab = {
+  key: string;
+  subagentId: string;
+  content: SidebarSubagents;
+  /** The child's persisted turn, once its panel has resolved it. */
+  parentMessageId?: string;
+};
+const subagentTabId = (key: string) => `subagent:${key}`;
+// Handles repeat across turns; only a full ID identifies one child everywhere.
+const isSubagentHandle = (id: string) => toSubagentHandle(id) === id;
 
 /** Tabs belong to one chat. Captured contents always resolve from its current messages. */
 export function ComputerWorkspace({
@@ -96,6 +111,14 @@ export function ComputerWorkspace({
   const [active, setActive] = useState("activity");
   const [filesVisited, setFilesVisited] = useState(false);
   const [tabs, setTabs] = useState<FileTab[]>([]);
+  const [subagentList, setSubagentList] = useState<SidebarSubagents | null>(
+    null,
+  );
+  const [subagentTabs, setSubagentTabs] = useState<SubagentTab[]>([]);
+  // The child tab opened with the list; its persisted parent decides the list.
+  const [subagentListOwner, setSubagentListOwner] = useState<string | null>(
+    null,
+  );
   const [activity, setActivity] = useState<SidebarContent | null>(null);
   const [expanded, setExpanded] = useState(false);
   const overlay = useComputerSidebarOverlay();
@@ -162,6 +185,100 @@ export function ComputerWorkspace({
     }
     setActive(id);
   };
+  const openSubagentTab = (
+    subagentId: string,
+    content: SidebarSubagents,
+  ): SubagentTab => {
+    // Handles are unique only within one turn: a handle reuses a tab from its own turn,
+    // and its tab key includes that turn. A full ID identifies the child in any turn.
+    const isHandle = isSubagentHandle(subagentId);
+    const existing = subagentTabs.find((tab) =>
+      isHandle
+        ? toSubagentHandle(tab.subagentId) === subagentId &&
+          (tab.parentMessageId ?? tab.content.parentMessageId) ===
+            content.parentMessageId
+        : tab.subagentId === subagentId,
+    );
+    if (existing) {
+      setActive(subagentTabId(existing.key));
+      return existing;
+    }
+    const key = isHandle
+      ? `${content.parentMessageId}:${subagentId}`
+      : subagentId;
+    const tab = { key, subagentId, content };
+    setSubagentTabs((current) => [...current, tab]);
+    setActive(subagentTabId(key));
+    return tab;
+  };
+  const openSubagents = (content: SidebarSubagents) => {
+    const list: SidebarSubagents = {
+      kind: "subagents",
+      parentMessageId: content.parentMessageId,
+      toolCallId: content.toolCallId,
+    };
+    if (content.selectedSubagentId) {
+      const tab = openSubagentTab(content.selectedSubagentId, list);
+      setSubagentListOwner(tab.key);
+      // A child opened from another turn lists the siblings from its own turn.
+      setSubagentList(
+        tab.parentMessageId
+          ? { ...list, parentMessageId: tab.parentMessageId }
+          : list,
+      );
+    } else {
+      setSubagentList(list);
+      setSubagentListOwner(null);
+      setActive("subagents");
+    }
+  };
+  const resolveSubagentTab = (key: string, child: ResolvedSubagent) => {
+    const { subagentId, parentMessageId } = child;
+    const tab = subagentTabs.find((candidate) => candidate.key === key);
+    const duplicate = isSubagentHandle(subagentId)
+      ? undefined
+      : subagentTabs.find(
+          (candidate) =>
+            candidate.key !== key && candidate.subagentId === subagentId,
+        );
+    // One tab per child: keep the selected tab when a handle resolves to an open child.
+    const dropped = duplicate
+      ? active === subagentTabId(key)
+        ? duplicate.key
+        : key
+      : null;
+    const kept = dropped === key && duplicate ? duplicate.key : key;
+    if (
+      dropped ||
+      tab?.subagentId !== subagentId ||
+      tab?.parentMessageId !== parentMessageId
+    )
+      setSubagentTabs((current) =>
+        current
+          .filter((candidate) => candidate.key !== dropped)
+          .map((candidate) =>
+            candidate.key === kept
+              ? { ...candidate, subagentId, parentMessageId }
+              : candidate,
+          ),
+      );
+    if (subagentListOwner !== key && subagentListOwner !== dropped) return;
+    if (dropped) setSubagentListOwner(kept);
+    // The list keeps the owner's turn even after the owner's tab closes.
+    setSubagentList((current) =>
+      current && current.parentMessageId !== parentMessageId
+        ? { ...current, parentMessageId }
+        : current,
+    );
+  };
+  const subagentIds = useMemo(
+    () => subagentTabs.map((tab) => tab.subagentId),
+    [subagentTabs],
+  );
+  const subagentSummaries = useSubagentTabSummaries(
+    subagentList?.parentMessageId,
+    subagentIds,
+  );
   useEffect(
     () => () => {
       for (const url of ownedUrls.current.values()) URL.revokeObjectURL(url);
@@ -170,32 +287,15 @@ export function ComputerWorkspace({
     [],
   );
 
-  // Background mounts keep tabs alive while hidden; count only what users see.
-  // Refs survive effect replay, so each chat reports once per mounted workspace.
-  const exposedChat = useRef<string | null>(null);
-  const viewedChat = useRef<string | null>(null);
-  useEffect(() => {
-    if (!open) return;
-    if (
-      exposedChat.current !== chatId &&
-      trackWorkspaceFiles("workspace_files_exposed", {})
-    ) {
-      exposedChat.current = chatId;
-    }
-    if (
-      active === "files" &&
-      viewedChat.current !== chatId &&
-      trackWorkspaceFiles("workspace_files_viewed", {})
-    ) {
-      viewedChat.current = chatId;
-    }
-  }, [open, active, chatId]);
-
   // Reconcile explicit open requests before rendering the selected panel. Streaming
   // updates and Activity timeline navigation retain the user's selected tab.
   if (selection !== previousSelection) {
     setPreviousSelection(selection);
-    if (selection && !isSidebarWorkspaceFiles(selection))
+    if (
+      selection &&
+      !isSidebarWorkspaceFiles(selection) &&
+      !isSidebarSubagents(selection)
+    )
       setActivity(selection);
     else if (!selection && open) setActivity(null);
   }
@@ -204,6 +304,8 @@ export function ComputerWorkspace({
     if (isSidebarWorkspaceFiles(selection)) {
       setFilesRequest((count) => count + 1);
       openFiles();
+    } else if (isSidebarSubagents(selection)) {
+      openSubagents(selection);
     } else {
       setActivity(selection);
       const capture =
@@ -218,8 +320,15 @@ export function ComputerWorkspace({
   }
 
   const activeFile = tabs.find((tab) => tab.id === active);
-  // Phone previews show one file with back navigation instead of the tab strip.
-  const phonePreview = phone && !!activeFile;
+  const activeSubagent = subagentTabs.find(
+    (tab) => subagentTabId(tab.key) === active,
+  );
+  const activeSubagentTitle = activeSubagent
+    ? (subagentSummaries.summaries.get(activeSubagent.subagentId)?.title ??
+      "Subagent")
+    : undefined;
+  // Phone previews show one file or subagent with back navigation instead of the tab strip.
+  const phonePreview = phone && (!!activeFile || !!activeSubagent);
 
   useEffect(() => {
     if (!open) return;
@@ -281,7 +390,7 @@ export function ComputerWorkspace({
       observer?.disconnect();
       strip.removeEventListener("scroll", update);
     };
-  }, [open, tabs.length, active, prefix, phone]);
+  }, [open, tabs.length, subagentTabs.length, active, prefix, phone]);
 
   const scrollTabs = (direction: number) => {
     const strip = tabStrip.current;
@@ -293,13 +402,6 @@ export function ComputerWorkspace({
     });
   };
 
-  const visibleTabs = [
-    { id: "activity", name: "Activity", icon: Monitor, closable: false },
-    { id: "files", name: "Files", icon: FolderOpen, closable: false },
-    ...tabs.map((tab) => ({ ...tab, icon: FileText, closable: true })),
-  ];
-  // Phones keep open previews in a menu on Files rather than in the strip.
-  const stripTabs = phone ? visibleTabs.slice(0, 2) : visibleTabs;
   const tabTitle = (tab: FileTab) => {
     if (tab.kind === "workspace")
       return `${tab.loaded.file.path} · ${tab.loaded.source}`;
@@ -315,6 +417,71 @@ export function ComputerWorkspace({
     if (!capture) return "Captured";
     return `${capture.source} · Captured${capture.capturedAt ? ` ${shortTime(capture.capturedAt)}` : ""}`;
   };
+  const { activeCount } = subagentSummaries;
+  const visibleTabs: Array<{
+    id: string;
+    name: string;
+    title: string;
+    icon: ReactNode;
+    closable: boolean;
+    badge?: ReactNode;
+  }> = [
+    {
+      id: "activity",
+      name: "Activity",
+      title: "Activity",
+      icon: <Monitor size={15} />,
+      closable: false,
+    },
+    {
+      id: "files",
+      name: "Files",
+      title: "Files",
+      icon: <FolderOpen size={15} />,
+      closable: false,
+    },
+    ...(subagentList
+      ? [
+          {
+            id: "subagents",
+            name: "Subagents",
+            title: "Subagents",
+            icon: <Bot size={15} />,
+            closable: false,
+            badge:
+              activeCount > 0 ? (
+                <span className="flex shrink-0 items-center gap-1 rounded-full bg-muted px-1.5 text-xs font-medium tabular-nums text-foreground">
+                  <SubagentTabIcon />
+                  <span aria-hidden>{activeCount}</span>
+                  <span className="sr-only"> ({activeCount} working)</span>
+                </span>
+              ) : undefined,
+          },
+        ]
+      : []),
+    ...subagentTabs.map((tab) => {
+      const summary = subagentSummaries.summaries.get(tab.subagentId);
+      const name = summary?.title ?? "Subagent";
+      return {
+        id: subagentTabId(tab.key),
+        name,
+        title: name,
+        icon: <SubagentTabIcon status={summary?.status} />,
+        closable: true,
+      };
+    }),
+    ...tabs.map((tab) => ({
+      id: tab.id,
+      name: tab.name,
+      title: tabTitle(tab),
+      icon: <FileText size={15} />,
+      closable: true,
+    })),
+  ];
+  // Phones keep open previews in a menu on Files rather than in the strip.
+  const stripTabs = phone
+    ? visibleTabs.filter((tab) => !tab.closable)
+    : visibleTabs;
   const focusTab = (id: string) => {
     if (id === "files") setFilesVisited(true);
     setActive(id);
@@ -324,7 +491,11 @@ export function ComputerWorkspace({
   };
   const closeTab = (id: string) => {
     const index = visibleTabs.findIndex((tab) => tab.id === id);
-    if (id === "activity" || id === "files") return;
+    if (!visibleTabs[index]?.closable) return;
+    // Closing a subagent tab only hides it; the run continues until canceled.
+    setSubagentTabs((current) =>
+      current.filter((tab) => subagentTabId(tab.key) !== id),
+    );
     const url = ownedUrls.current.get(id);
     if (url) URL.revokeObjectURL(url);
     ownedUrls.current.delete(id);
@@ -371,23 +542,25 @@ export function ComputerWorkspace({
     >
       <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-[22px] border border-border/40 bg-background max-sm:rounded-none max-sm:border-0">
         <div className="flex min-w-0 items-center gap-1 border-b bg-muted/20 px-2 pt-2">
-          {phonePreview && activeFile ? (
+          {phonePreview && (activeFile || activeSubagent) ? (
             <>
               <button
                 ref={backButton}
-                aria-label="Back to Files"
-                onClick={() => focusTab("files")}
+                aria-label={
+                  activeSubagent ? "Back to Subagents" : "Back to Files"
+                }
+                onClick={() => focusTab(activeSubagent ? "subagents" : "files")}
                 className="mb-1 flex min-h-11 shrink-0 items-center gap-1 rounded-md pl-1 pr-2 text-sm font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <ChevronLeft size={20} aria-hidden />
-                Files
+                {activeSubagent ? "Subagents" : "Files"}
               </button>
               <h2
                 id={`${prefix}-title`}
-                title={tabTitle(activeFile)}
+                title={activeFile ? tabTitle(activeFile) : activeSubagentTitle}
                 className="mb-1 min-w-0 flex-1 truncate px-1 text-sm font-medium"
               >
-                {activeFile.name}
+                {activeFile ? activeFile.name : activeSubagentTitle}
               </h2>
             </>
           ) : (
@@ -408,7 +581,7 @@ export function ComputerWorkspace({
                     aria-controls={`${prefix}-panel-${tab.id}`}
                     aria-selected={active === tab.id}
                     tabIndex={active === tab.id ? 0 : -1}
-                    title={"kind" in tab ? tabTitle(tab) : tab.name}
+                    title={tab.title}
                     onClick={() => focusTab(tab.id)}
                     className="flex min-w-0 items-center gap-2 px-3 py-2 text-sm max-sm:min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     onKeyDown={(event) => {
@@ -430,12 +603,11 @@ export function ComputerWorkspace({
                       }
                     }}
                   >
-                    <tab.icon
-                      size={15}
-                      className="shrink-0 max-sm:hidden"
-                      aria-hidden
-                    />
+                    <span className="flex shrink-0 max-sm:hidden" aria-hidden>
+                      {tab.icon}
+                    </span>
                     <span className="truncate">{tab.name}</span>
+                    {tab.badge}
                   </button>
                   {tab.closable && (
                     <button
@@ -577,6 +749,48 @@ export function ComputerWorkspace({
               />
             </div>
           )}
+          {subagentList && (
+            <div
+              role="tabpanel"
+              id={`${prefix}-panel-subagents`}
+              aria-labelledby={`${prefix}-tab-subagents`}
+              hidden={active !== "subagents"}
+              className="h-full flex-col data-[active=true]:flex"
+              data-active={active === "subagents"}
+            >
+              <SubagentListPanel
+                content={subagentList}
+                onOpen={(subagentId) =>
+                  openSubagentTab(subagentId, subagentList)
+                }
+              />
+            </div>
+          )}
+          {subagentTabs.map((tab) => {
+            const id = subagentTabId(tab.key);
+            return (
+              <div
+                key={tab.key}
+                role={phone ? "region" : "tabpanel"}
+                id={`${prefix}-panel-${id}`}
+                aria-labelledby={
+                  phone ? `${prefix}-title` : `${prefix}-tab-${id}`
+                }
+                hidden={active !== id}
+                className="h-full flex-col data-[active=true]:flex"
+                data-active={active === id}
+              >
+                <SubagentTabPanel
+                  subagentId={tab.subagentId}
+                  content={tab.content}
+                  computerOpen={open}
+                  shown={open && active === id}
+                  onResolve={(child) => resolveSubagentTab(tab.key, child)}
+                  onClose={phone ? () => closeTab(id) : undefined}
+                />
+              </div>
+            );
+          })}
           {tabs.map((tab) => (
             <div
               key={tab.id}
@@ -597,7 +811,6 @@ export function ComputerWorkspace({
                   return file ? (
                     <CapturedFilePreview
                       file={file}
-                      visible={open && active === tab.id}
                       compact={phone}
                       onClose={() => closeTab(tab.id)}
                     />
@@ -646,26 +859,12 @@ function LoadedFilePreview({
   const download = async () => {
     setBusy(true);
     setError("");
-    const started = telemetryNow();
-    const track = (
-      outcome: "success" | "initiated" | "canceled" | "failed",
-      reason?: WorkspaceDownloadFailureReason,
-    ) =>
-      trackWorkspaceFiles("workspace_file_download", {
-        outcome,
-        source: "workspace",
-        file_kind: "workspace_snapshot",
-        entry_point: "computer_files",
-        reason,
-        duration_ms: elapsedMs(started),
-      });
     try {
       if (isTauriEnvironment()) {
-        const result = await downloadFile({
+        await downloadFile({
           filename: loaded.file.name,
           content: loaded.bytes,
         });
-        track(result.outcome, saveFailureReason(result));
       } else {
         const url = URL.createObjectURL(new Blob([loaded.bytes]));
         const link = document.createElement("a");
@@ -675,11 +874,8 @@ function LoadedFilePreview({
         link.click();
         link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 30_000);
-        track("initiated");
       }
     } catch (cause) {
-      // The snapshot bytes are already loaded; only the save handoff failed.
-      track("failed", "write_failed");
       setError(cause instanceof Error ? cause.message : "Download failed.");
     } finally {
       setBusy(false);

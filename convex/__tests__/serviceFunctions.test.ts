@@ -30,13 +30,11 @@ Object.defineProperty(globalThis, "crypto", {
 });
 const secret = "synthetic-main-service-credential";
 const researchSecret = "synthetic-research-credential";
-const egressReviewSecret = "synthetic-egress-review-credential";
 const deployment = "https://fixture.convex.cloud";
 const original = { ...process.env };
 beforeEach(() => {
   process.env.CONVEX_SERVICE_ROLE_KEY = secret;
   process.env.CONVEX_USER_RESEARCH_SERVICE_KEY = researchSecret;
-  process.env.CONVEX_EGRESS_ABUSE_REVIEW_SERVICE_KEY = egressReviewSecret;
   process.env.CONVEX_CLOUD_URL = deployment;
   delete process.env.CONVEX_SERVICE_AUTH_LEGACY_UNTIL;
 });
@@ -157,106 +155,54 @@ describe("service registration boundary", () => {
     ]);
   });
 
-  it("isolates the burst review key from account enforcement and the general service key", async () => {
-    const registered = (mutation as any)({
+  it("limits the new-payer report key to its one query, and that query to it", async () => {
+    const reportSecret = "synthetic-report-credential";
+    process.env.CONVEX_NEW_PAYER_REPORT_KEY = reportSecret;
+    const handler = jest.fn(async () => null);
+    const registered = (query as any)({
       args: { serviceKey: v.string() },
       returns: v.null(),
-      handler: async () => null,
+      handler,
     });
-    const invoke = async (name: string, serviceKey: string) => {
-      const signed = await signServiceArgs(
-        { deployment, name, type: "mutation" },
-        { serviceKey },
-      );
-      return registered.handler(context(name), signed);
-    };
-    const review = "egressAbuseReview:recordCase";
-    await expect(invoke(review, egressReviewSecret)).resolves.toBeNull();
-    await expect(invoke(review, secret)).rejects.toThrow(unauthorized);
+    const reportName = "newPayerEnforcementReport:daily";
+    const proof = (name: string, key: string) =>
+      signServiceArgs({ deployment, name, type: "query" }, { serviceKey: key });
+
     await expect(
-      invoke("abuseResponse:apply", egressReviewSecret),
+      registered.handler(
+        context(reportName, "query"),
+        await proof(reportName, reportSecret),
+      ),
+    ).resolves.toBeNull();
+    expect(handler.mock.calls[0][1]).toEqual({ serviceKey: reportSecret });
+    for (const [name, key] of [
+      // The report key cannot sign any other function, including the
+      // review receipt write.
+      ["newPayerRisk:usageSummary", reportSecret],
+      ["newPayerReviews:record", reportSecret],
+      // Neither broader key can sign the report.
+      [reportName, secret],
+      [reportName, researchSecret],
+    ])
+      await expect(
+        registered.handler(context(name, "query"), await proof(name, key)),
+      ).rejects.toThrow(unauthorized);
+    // No raw-key legacy window for the report.
+    process.env.CONVEX_SERVICE_AUTH_LEGACY_UNTIL = String(Date.now() + 60_000);
+    await expect(
+      registered.handler(context(reportName, "query"), {
+        serviceKey: reportSecret,
+      }),
     ).rejects.toThrow(unauthorized);
-    delete process.env.CONVEX_EGRESS_ABUSE_REVIEW_SERVICE_KEY;
-    await expect(invoke(review, egressReviewSecret)).rejects.toThrow(
-      unauthorized,
-    );
-  });
-
-  it("extends the burst review key to exactly the two reassessment actions", async () => {
-    const registered = (action as any)({
-      args: { serviceKey: v.string() },
-      returns: v.null(),
-      handler: async () => null,
-    });
-    const invoke = async (name: string, serviceKey: string) => {
-      const signed = await signServiceArgs(
-        { deployment, name, type: "action" },
-        { serviceKey },
-      );
-      return registered.handler(context(name, "action"), signed);
-    };
-    for (const reassess of [
-      "egressAbuseReassessmentActions:readCaseEvidence",
-      "egressAbuseReassessmentActions:readBurstActivityEvidence",
-    ]) {
-      await expect(invoke(reassess, egressReviewSecret)).resolves.toBeNull();
-      await expect(invoke(reassess, secret)).rejects.toThrow(unauthorized);
-    }
-    for (const name of [
-      "egressAbuseReassessmentActions:other",
-      "egressAbuseReassessment:openCase",
-      "egressAbuseReassessment:readBurstActivity",
-      "abuseCases:read",
-    ])
-      await expect(invoke(name, egressReviewSecret)).rejects.toThrow(
-        unauthorized,
-      );
-  });
-
-  it("limits the enforcement and notice dispatcher keys to their own modules", async () => {
-    const enforcementSecret = "synthetic-enforcement-credential";
-    const dispatchSecret = "synthetic-dispatch-credential";
-    process.env.CONVEX_EGRESS_ABUSE_ENFORCEMENT_SERVICE_KEY = enforcementSecret;
-    process.env.CONVEX_ABUSE_NOTICE_DISPATCH_SERVICE_KEY = dispatchSecret;
-    const registered = (mutation as any)({
-      args: { serviceKey: v.string() },
-      returns: v.null(),
-      handler: async () => null,
-    });
-    const invoke = async (name: string, serviceKey: string) => {
-      const signed = await signServiceArgs(
-        { deployment, name, type: "mutation" },
-        { serviceKey },
-      );
-      return registered.handler(context(name), signed);
-    };
-    const block = "egressAbuseEnforcement:applyBlock";
-    const claim = "abuseBlockNotices:claim";
-    await expect(invoke(block, enforcementSecret)).resolves.toBeNull();
-    await expect(invoke(claim, dispatchSecret)).resolves.toBeNull();
-    for (const [name, wrong] of [
-      [block, egressReviewSecret],
-      [block, dispatchSecret],
-      [block, secret],
-      [claim, enforcementSecret],
-      [claim, secret],
-      ["abuseResponse:apply", enforcementSecret],
-      ["abuseCases:resolve", dispatchSecret],
-      ["egressAbuseReview:recordCase", enforcementSecret],
-    ])
-      await expect(invoke(name, wrong)).rejects.toThrow(unauthorized);
-    // A proof for one deployment is refused by another.
-    const elsewhere = await signServiceArgs(
-      {
-        deployment: "https://other.convex.cloud",
-        name: claim,
-        type: "mutation",
-      },
-      { serviceKey: dispatchSecret },
-    );
-    await expect(registered.handler(context(claim), elsewhere)).rejects.toThrow(
-      unauthorized,
-    );
+    // A report key equal to the general key authorizes nothing.
+    process.env.CONVEX_NEW_PAYER_REPORT_KEY = secret;
+    await expect(
+      registered.handler(
+        context(reportName, "query"),
+        await proof(reportName, secret),
+      ),
+    ).rejects.toThrow(unauthorized);
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 
   it("signs internal child calls again for their own destination and arguments", async () => {

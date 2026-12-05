@@ -220,7 +220,10 @@ function usesPublishedLegacyDesktopCommands(version: string): boolean {
   return patch >= 1 && patch <= 72;
 }
 
-/** Distinguishes the 500ms deadline from a native lookup resolving undefined. */
+/** The version lookup's first deadline; its class is recorded at this point. */
+const NATIVE_VERSION_LOOKUP_DEADLINE_MS = 500;
+
+/** Distinguishes the 500ms timer from a lookup without an in-window result. */
 const NATIVE_VERSION_LOOKUP_TIMED_OUT = Symbol("native version lookup timeout");
 
 /**
@@ -241,7 +244,16 @@ function classifyNativeVersion(value: unknown): {
   return { version: "unknown", lookup: "invalid" };
 }
 
-/** Monotonic diagnostics clock. A missing or failing clock only omits evidence. */
+interface NativeVersionSettlement {
+  readonly elapsedMs: number;
+  readonly version: string;
+  readonly lookup: Exclude<
+    DesktopNativeVersionLateLookup,
+    "pending" | "unresolved"
+  >;
+}
+
+/** Read the monotonic clock when it returns a finite timestamp. */
 function readDiagnosticClock(): number | undefined {
   try {
     const now = performance.now();
@@ -484,6 +496,18 @@ type TargetedIncomingMessage =
   | PtyResizeMessage
   | PtyKillMessage;
 
+const HEARTBEAT_AUTH_OPERATION_REJECTED =
+  "Desktop authentication is recovering. Wait for reconnection before trying again.";
+
+function canReceiveDuringHeartbeatRecovery(type: unknown): boolean {
+  return (
+    type === "command_cancel" ||
+    type === "command_output_ack" ||
+    type === "command_output_resume" ||
+    type === "pty_kill"
+  );
+}
+
 function isTargetedIncomingMessage(
   message: unknown,
 ): message is TargetedIncomingMessage {
@@ -561,6 +585,57 @@ type NativeAuthInvocation = {
   providerState: ConvexAuthProviderState;
   tokenDecision: ClosedConvexAuthTokenDecision;
 };
+
+/**
+ * The first committed Convex auth result its owner observed for the same page,
+ * session owner and bridge generation after a heartbeat auth stop, or
+ * "unsettled" when the owner's window closed with Convex still loading. This
+ * is frontend SDK state only: not relay presence or the backend principal.
+ */
+export type HeartbeatAuthSettlementOutcome =
+  "authenticated" | "unauthenticated" | "unsettled";
+
+const HEARTBEAT_AUTH_SETTLEMENT_EVENT =
+  "desktop_bridge_heartbeat_auth_settlement";
+// Our token recovery holds Convex in loading; only these invocations qualify.
+const HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES =
+  new Set<ConvexAuthProviderState>([
+    "token_recovery",
+    "authkit_loading_and_token_recovery",
+  ]);
+
+/** Settles on a gate wake, ended auth, or abort; never rejects. */
+async function waitForHeartbeatAuth(
+  wake: Promise<void>,
+  signal: AbortSignal,
+): Promise<"wake" | "auth_ended" | "aborted"> {
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      wake.then(
+        () => "wake" as const,
+        () => "auth_ended" as const,
+      ),
+      new Promise<"aborted">((resolve) => {
+        onAbort = () => resolve("aborted");
+        if (signal.aborted) return resolve("aborted");
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** Coarse latency from the stop's monotonic read; never a timestamp. */
+function heartbeatAuthSettlementLatency(startedAt: number | undefined) {
+  const elapsed =
+    startedAt === undefined ? undefined : diagnosticElapsedSince(startedAt);
+  if (elapsed === undefined) return "unavailable";
+  if (elapsed < 1_000) return "lt_1s";
+  if (elapsed < 5_000) return "1s_5s";
+  return elapsed < 30_000 ? "5s_30s" : "30s_plus";
+}
 
 // The committed provider's latest token attempt is telemetry context only: it
 // does not identify the token a heartbeat/token callback actually carried.
@@ -695,7 +770,46 @@ interface DesktopBridgeConfig {
    * belongs to the current session.
    */
   registrationAuthGate?: (signal: AbortSignal) => true | Promise<void>;
+  /**
+   * Asked synchronously immediately before each periodic heartbeat. Returns
+   * true when heartbeatDesktop may be invoked now; false when this session's
+   * auth has ended, so the heartbeat stops as unauthenticated without being
+   * sent; otherwise a promise that settles when the committed auth state or
+   * session owner may have changed (or `signal` aborts), after which it is
+   * asked again with `previouslyDeferred` true. A held heartbeat waits at
+   * most one heartbeat interval from its first deferral. Must not throw.
+   * Also asked once with `previouslyDeferred` false after a narrow heartbeat
+   * auth rejection (see `rejectedHeartbeatRecovery`); only a promise there
+   * defers that rejection's stop.
+   */
+  heartbeatAuthGate?: (
+    signal: AbortSignal,
+    previouslyDeferred: boolean,
+  ) => boolean | Promise<void>;
+  /**
+   * Diagnostics only. Offered once, after a heartbeat's own authentication
+   * stop has completed, when that heartbeat was invoked during our token
+   * recovery and Convex was still loading at the stop. The owner may call
+   * `report` at most once while the same page, session owner and bridge
+   * generation remain; ignoring the offer is always safe.
+   */
+  observeHeartbeatAuthSettlement?: (
+    report: (outcome: HeartbeatAuthSettlementOutcome) => void,
+  ) => void;
+  /**
+   * Diagnostics only. Read synchronously once, at a held heartbeat's deadline
+   * stop: the committed frontend state while the hold still belongs to the
+   * gate's bridge generation and session owner, otherwise undefined. Must not
+   * start, wake or stop anything.
+   */
+  readHeartbeatAuthHoldFrontendState?: () =>
+    NativeAuthFrontendState | undefined;
 }
+
+type HeartbeatAuthGate = NonNullable<DesktopBridgeConfig["heartbeatAuthGate"]>;
+type HeartbeatAuthHoldEnd = "deadline" | "auth_ended";
+/** Whether, and why, this heartbeat invocation followed an auth hold. */
+type HeartbeatAuthHoldOrigin = "none" | "pre_send" | "post_rejection";
 
 type NativeAuthStateReaders = Pick<
   DesktopBridgeConfig,
@@ -754,6 +868,10 @@ export class DesktopSandboxBridge {
   private sessionChallengeInFlight = false;
   /** The current start's pending registration auth wait, aborted at stop. */
   private registrationAuthWait: AbortController | null = null;
+  /** The current heartbeat's pending auth hold, aborted at stop/restart. */
+  private heartbeatAuthHold: AbortController | null = null;
+  /** A server auth rejection fences relay work until a successful heartbeat. */
+  private relayAwaitingAuthenticatedHeartbeat = false;
 
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private heartbeatInFlightGeneration: number | null = null;
@@ -841,6 +959,42 @@ export class DesktopSandboxBridge {
     };
   }
 
+  /**
+   * Frontend context read at a held heartbeat's deadline stop, for the same
+   * owner and generation the hold began under. The hold only begins while our
+   * token recovery holds that owner's Convex session in loading, so this is
+   * the state near the deadline to compare with that entry. It is not backend
+   * state and does not attribute the stop: no request was sent, so it carries
+   * no Convex function or request ID. Closed values only; omitted when the
+   * owner or generation changed or the fenced read failed. Relay telemetry
+   * still samples per signature: a repeated stop's summary carries the last
+   * stop's snapshot.
+   */
+  private heartbeatAuthHoldDeadlineSnapshot(): Record<string, string | number> {
+    let fenced: NativeAuthFrontendState | undefined;
+    try {
+      fenced = this.config.readHeartbeatAuthHoldFrontendState?.();
+    } catch {
+      return {};
+    }
+    if (fenced === undefined) return {};
+    const tokenDecision = readNativeAuthTokenDecision(
+      this.config.readNativeAuthTokenDecision,
+    );
+    return {
+      hold_deadline_snapshot_version: 1,
+      hold_deadline_frontend_state: readNativeAuthFrontendState(() => fenced),
+      hold_deadline_provider_state: readClosedConvexAuthProviderState(
+        this.config.readNativeAuthProviderState,
+      ),
+      hold_deadline_token_mode: tokenDecision.mode,
+      hold_deadline_token_outcome: tokenDecision.outcome,
+      hold_deadline_token_result: tokenDecision.result,
+      hold_deadline_token_age: tokenDecision.age,
+      hold_deadline_token_context: tokenDecision.context,
+    };
+  }
+
   private async sendHeartbeat(): Promise<void> {
     const connectionId = this.connectionId;
     const generation = this.startupGeneration;
@@ -852,8 +1006,196 @@ export class DesktopSandboxBridge {
       return;
 
     // Convex queues unresolved mutations across disconnects. Keep the timer from
-    // building a heartbeat backlog while the current request is still pending.
+    // building a heartbeat backlog while the current request is still pending
+    // or held for auth.
     this.heartbeatInFlightGeneration = generation;
+    try {
+      const gate = this.config.heartbeatAuthGate;
+      if (!gate) {
+        await this.invokeHeartbeat(connectionId, generation, "none");
+        return;
+      }
+      await this.holdHeartbeatForAuth(
+        gate,
+        new AbortController(),
+        connectionId,
+        generation,
+        undefined,
+        (held) =>
+          this.invokeHeartbeat(
+            connectionId,
+            generation,
+            held ? "pre_send" : "none",
+          ),
+        (holdEnd) => this.stopHeldHeartbeat(holdEnd),
+      );
+    } finally {
+      if (this.heartbeatInFlightGeneration === generation) {
+        this.heartbeatInFlightGeneration = null;
+      }
+    }
+  }
+
+  /**
+   * Asks the gate (or awaits `initialWake`, an answer it already gave) until
+   * it permits this connection's heartbeat, holding at most one heartbeat
+   * interval from the first deferral. `send` runs synchronously with the
+   * gate's permitting answer, with no await between them, so a stale
+   * continuation cannot heartbeat under a newer auth state. Stop/restart end
+   * the hold silently; a deadline or ended auth calls `stopUnsent` instead.
+   */
+  private async holdHeartbeatForAuth(
+    gate: HeartbeatAuthGate,
+    hold: AbortController,
+    connectionId: string,
+    generation: number,
+    initialWake: Promise<void> | undefined,
+    send: (held: boolean) => Promise<void>,
+    stopUnsent: (holdEnd: HeartbeatAuthHoldEnd) => void,
+  ): Promise<void> {
+    this.heartbeatAuthHold = hold;
+    let wake = initialWake;
+    let held = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timerExpired = false;
+    hold.signal.addEventListener("abort", () => clearTimeout(timer), {
+      once: true,
+    });
+    try {
+      let deadline: number | undefined;
+      for (;;) {
+        // Wall time keeps advancing while the computer sleeps, so a late
+        // wake past the deadline never sends.
+        if (deadline !== undefined && !(Date.now() < deadline)) {
+          stopUnsent("deadline");
+          return;
+        }
+        let answer: boolean | Promise<void>;
+        if (wake) {
+          answer = wake;
+          wake = undefined;
+        } else {
+          try {
+            answer = gate(hold.signal, held);
+          } catch {
+            // A gate fault can never create a hold, only end one.
+            answer = !held;
+          }
+        }
+        if (answer === true) break;
+        if (answer === false) {
+          stopUnsent("auth_ended");
+          return;
+        }
+        held = true;
+        if (deadline === undefined) {
+          deadline = Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
+          // Keep the original timer across wakes, even if the wall clock
+          // moves backward.
+          timer = setTimeout(() => {
+            timerExpired = true;
+            hold.abort();
+          }, LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+        }
+        const result = await waitForHeartbeatAuth(answer, hold.signal);
+        if (
+          this.heartbeatAuthHold !== hold ||
+          this.isStoppingOrStopped ||
+          this.connectionId !== connectionId ||
+          this.startupGeneration !== generation
+        )
+          return;
+        if (timerExpired) {
+          stopUnsent("deadline");
+          return;
+        }
+        if (result === "aborted" || hold.signal.aborted) return;
+        if (result === "auth_ended") {
+          stopUnsent(result);
+          return;
+        }
+      }
+    } finally {
+      // Detach any pending auth waiter and deadline timer.
+      hold.abort();
+      if (this.heartbeatAuthHold === hold) this.heartbeatAuthHold = null;
+    }
+    // Reached synchronously from the gate's permitting answer.
+    await send(held);
+  }
+
+  /** A held heartbeat is never sent: it stops as an auth failure would. */
+  private stopHeldHeartbeat(holdEnd: HeartbeatAuthHoldEnd): void {
+    this.logRelayState("disconnected", {
+      source: "heartbeat_auth_hold",
+      reason: "heartbeat_auth_hold_exhausted",
+      holdEnd,
+      ...(holdEnd === "deadline" && this.heartbeatAuthHoldDeadlineSnapshot()),
+    });
+    this.terminateClient("unauthenticated");
+  }
+
+  /**
+   * The one recovery for a heartbeat auth rejection that raced our token
+   * recovery: invoked directly while Convex was committed authenticated with
+   * the provider ready, not after any auth hold, and caught while our token
+   * recovery holds Convex in loading. The SDK can clear auth for a missing
+   * token in that window, so this rejection alone does not prove the session
+   * ended; the backend rejects it before any read or write. Only the existing
+   * gate's initial wait for this owner and generation defers the stop: any
+   * other answer, a missing gate or a gate fault keeps it terminal now.
+   * Synchronous, so a declined recovery stops exactly as before.
+   */
+  private rejectedHeartbeatRecovery(
+    invocation: NativeAuthInvocation,
+    diagnostics: Record<string, string | number>,
+  ):
+    | { gate: HeartbeatAuthGate; hold: AbortController; wake: Promise<void> }
+    | undefined {
+    const gate = this.config.heartbeatAuthGate;
+    if (
+      !gate ||
+      invocation.convexFunction !== "localSandbox:heartbeatDesktop" ||
+      invocation.frontendState !== "owner_present_convex_authenticated" ||
+      invocation.providerState !== "ready" ||
+      diagnostics.native_auth_frontend_state !==
+        "owner_present_convex_loading" ||
+      diagnostics.native_auth_provider_state !== "token_recovery"
+    )
+      return undefined;
+    const hold = new AbortController();
+    let answer: boolean | Promise<void>;
+    try {
+      answer = gate(hold.signal, false);
+    } catch {
+      answer = true;
+    }
+    if (typeof answer === "boolean") {
+      hold.abort();
+      return undefined;
+    }
+    return { gate, hold, wake: answer };
+  }
+
+  /** A deferred rejection that never recovered stops as it would have. */
+  private stopRejectedHeartbeat(
+    diagnostics: Record<string, string | number>,
+    holdEnd: HeartbeatAuthHoldEnd,
+  ): void {
+    this.logRelayState("disconnected", {
+      reason: "heartbeat_unauthenticated",
+      ...diagnostics,
+      source: "heartbeat_auth_retry",
+      holdEnd,
+    });
+    this.terminateClient("unauthenticated");
+  }
+
+  private async invokeHeartbeat(
+    connectionId: string,
+    generation: number,
+    holdOrigin: HeartbeatAuthHoldOrigin,
+  ): Promise<void> {
     let invocation = this.nativeAuthInvocation("localSandbox:heartbeatDesktop");
     try {
       const result = await this.config.heartbeatDesktop({ connectionId });
@@ -889,6 +1231,17 @@ export class DesktopSandboxBridge {
         this.terminateClient(reason);
         return;
       }
+      // Success proves the live backend authenticated the owner of this
+      // connection. A frontend auth wake alone never reopens the relay.
+      this.relayAwaitingAuthenticatedHeartbeat = false;
+      if (holdOrigin !== "none") {
+        this.logRelayState("connected", {
+          source:
+            holdOrigin === "post_rejection"
+              ? "heartbeat_auth_retry"
+              : "heartbeat_auth_hold",
+        });
+      }
       if (this.consecutiveHeartbeatFailures > 0) {
         this.logRelayState("connected", {
           source: "heartbeat",
@@ -904,11 +1257,50 @@ export class DesktopSandboxBridge {
       )
         return;
       if (isUnauthenticatedConvexError(error)) {
+        const diagnostics = nativeAuthDiagnostics(
+          error,
+          invocation,
+          this.config,
+        );
+        // One reissue per tick: never after a pre-send hold or a reissue.
+        const recovery =
+          holdOrigin === "none"
+            ? this.rejectedHeartbeatRecovery(invocation, diagnostics)
+            : undefined;
+        if (recovery) {
+          this.relayAwaitingAuthenticatedHeartbeat = true;
+          await this.holdHeartbeatForAuth(
+            recovery.gate,
+            recovery.hold,
+            connectionId,
+            generation,
+            recovery.wake,
+            () =>
+              this.invokeHeartbeat(connectionId, generation, "post_rejection"),
+            (holdEnd) => this.stopRejectedHeartbeat(diagnostics, holdEnd),
+          );
+          return;
+        }
         this.logRelayState("disconnected", {
           reason: "heartbeat_unauthenticated",
-          ...nativeAuthDiagnostics(error, invocation, this.config),
+          ...diagnostics,
+          ...(holdOrigin === "post_rejection" && {
+            source: "heartbeat_auth_retry",
+          }),
         });
+        const settlement = this.heartbeatAuthSettlementReport(
+          connectionId,
+          invocation,
+          diagnostics,
+        );
         this.terminateClient("unauthenticated");
+        if (settlement) {
+          try {
+            this.config.observeHeartbeatAuthSettlement?.(settlement);
+          } catch {
+            // Diagnostics only.
+          }
+        }
         return;
       }
       this.consecutiveHeartbeatFailures += 1;
@@ -923,10 +1315,67 @@ export class DesktopSandboxBridge {
             error instanceof Error ? error.message : String(error ?? "unknown"),
         });
       }
-    } finally {
-      if (this.heartbeatInFlightGeneration === generation) {
-        this.heartbeatInFlightGeneration = null;
-      }
+    }
+  }
+
+  /**
+   * The one-shot report for an exact heartbeat auth stop that the stop's own
+   * fields cannot settle: invoked during our token recovery and still loading
+   * at the stop. Carries only the stop's existing correlation fields and is
+   * bound to the analytics owner read at the stop.
+   */
+  private heartbeatAuthSettlementReport(
+    connectionId: string,
+    invocation: NativeAuthInvocation,
+    diagnostics: Record<string, string | number>,
+  ): ((outcome: HeartbeatAuthSettlementOutcome) => void) | undefined {
+    try {
+      const owner = readAnalyticsOwner();
+      if (
+        !this.config.observeHeartbeatAuthSettlement ||
+        invocation.convexFunction !== "localSandbox:heartbeatDesktop" ||
+        !HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES.has(
+          invocation.providerState,
+        ) ||
+        diagnostics.native_auth_frontend_state !==
+          "owner_present_convex_loading" ||
+        !owner
+      )
+        return undefined;
+      const startedAt = readDiagnosticClock();
+      const { native_launch_id, native_page_generation } = this.nativeLifecycle;
+      const requestId = diagnostics.convex_request_id;
+      let open = true;
+      return (outcome) => {
+        if (!open) return;
+        open = false;
+        try {
+          if (readAnalyticsOwner() !== owner) return;
+          captureQueuedAuthenticatedEvent({
+            event: HEARTBEAT_AUTH_SETTLEMENT_EVENT,
+            properties: {
+              connectionId,
+              version: 1,
+              outcome,
+              ...(outcome !== "unsettled" && {
+                latency: heartbeatAuthSettlementLatency(startedAt),
+              }),
+              ...(typeof requestId === "string" && {
+                convex_request_id: requestId,
+              }),
+              ...(native_launch_id !== undefined && {
+                native_launch_id,
+                native_page_generation,
+              }),
+            },
+            dedupeKey: connectionId,
+          });
+        } catch {
+          // Diagnostics only.
+        }
+      };
+    } catch {
+      return undefined;
     }
   }
 
@@ -939,6 +1388,8 @@ export class DesktopSandboxBridge {
   }
 
   private stopHeartbeat(): void {
+    this.heartbeatAuthHold?.abort();
+    this.heartbeatAuthHold = null;
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
@@ -1046,6 +1497,9 @@ export class DesktopSandboxBridge {
     const wasStopped = () =>
       this.isStoppingOrStopped || generation !== this.startupGeneration;
     this.registrationAuthWait?.abort();
+    this.heartbeatAuthHold?.abort();
+    this.heartbeatAuthHold = null;
+    this.relayAwaitingAuthenticatedHeartbeat = false;
     this.isStoppingOrStopped = false;
     this.commandOutputStopSource = "command_cleanup";
     this.nativeFileIpcAvailable = null;
@@ -1083,10 +1537,18 @@ export class DesktopSandboxBridge {
       generation,
       analyticsOwner,
     );
-    this.nativeAppVersion = nativeVersion.version;
-    this.nativeVersionLookup = nativeVersion.lookup;
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
-    // Only a start that is still current may publish its late observation.
+    // Every adapter choice below reads this version, so a timed-out lookup
+    // gets the rest of its existing late window on that same IPC first.
+    const version = nativeVersion.pending
+      ? ((await this.settleTimedOutNativeVersion(nativeVersion.pending)) ??
+        nativeVersion.version)
+      : nativeVersion.version;
+    if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
+    // Only a start that is still current may commit its version or publish
+    // its late observation. The lookup class still records the 500ms result.
+    this.nativeAppVersion = version;
+    this.nativeVersionLookup = nativeVersion.lookup;
     this.nativeVersionLate = nativeVersion.late;
     const osInfo = await this.getOsInfo();
     if (wasStopped()) throw new Error("Desktop bridge stopped during startup");
@@ -1364,12 +1826,25 @@ export class DesktopSandboxBridge {
       });
     });
 
-    const handleIncoming = (message: unknown) => {
+    const handleIncoming = (
+      message: unknown,
+      receivedDuringAuthRecovery = false,
+    ) => {
       if (!isTargetedIncomingMessage(message)) {
         return;
       }
 
       if (message.targetConnectionId !== this.connectionId) {
+        return;
+      }
+      if (
+        (receivedDuringAuthRecovery ||
+          this.relayAwaitingAuthenticatedHeartbeat) &&
+        !canReceiveDuringHeartbeatRecovery(message.type)
+      ) {
+        void this.rejectUnauthenticatedRelayOperation(message).catch(() => {
+          console.error("[DesktopSandboxBridge] Auth recovery reply failed");
+        });
         return;
       }
       // Any targeted operation or session challenge comes from a run.
@@ -1535,12 +2010,28 @@ export class DesktopSandboxBridge {
         this.operationRouter !== operationRouter
       )
         return;
-      void operationRouter.dispatch(message, handleIncoming).catch((error) => {
-        console.error(
-          "[DesktopSandboxBridge] Operation subscription failed:",
-          error,
-        );
-      });
+      // An isolated route can become ready after the heartbeat succeeds.
+      // Carry the admission decision for its initial publication across that wait.
+      const receivedDuringAuthRecovery =
+        this.relayAwaitingAuthenticatedHeartbeat;
+      void operationRouter
+        .dispatch(
+          message,
+          (incoming) =>
+            handleIncoming(
+              incoming,
+              incoming === message && receivedDuringAuthRecovery,
+            ),
+          (control) =>
+            !this.relayAwaitingAuthenticatedHeartbeat ||
+            canReceiveDuringHeartbeatRecovery(control.type),
+        )
+        .catch((error) => {
+          console.error(
+            "[DesktopSandboxBridge] Operation subscription failed:",
+            error,
+          );
+        });
     });
 
     this.subscription.subscribe();
@@ -1581,9 +2072,54 @@ export class DesktopSandboxBridge {
     return payload.sub;
   }
 
+  private async rejectUnauthenticatedRelayOperation(
+    operation: TargetedIncomingMessage,
+  ): Promise<void> {
+    const message = HEARTBEAT_AUTH_OPERATION_REJECTED;
+    switch (operation.type) {
+      case "command":
+        await this.publishResult({
+          type: "error",
+          commandId: operation.commandId,
+          message,
+        });
+        return;
+      case "file_stat":
+      case "file_read":
+      case "file_write":
+      case "file_append":
+      case "file_remove":
+      case "file_list":
+        await this.publishResult({
+          type: "file_error",
+          requestId: operation.requestId,
+          message,
+        });
+        return;
+      case "pty_create":
+      case "pty_input":
+        await this.publishResult({
+          type: "pty_error",
+          sessionId: operation.sessionId,
+          message,
+        });
+        return;
+    }
+  }
+
+  private assertRelayOperationAllowed(type: string, generation: number): void {
+    if (this.isStoppingOrStopped || this.startupGeneration !== generation)
+      throw new Error("Desktop connection ended before the operation started.");
+    if (
+      this.relayAwaitingAuthenticatedHeartbeat &&
+      !canReceiveDuringHeartbeatRecovery(type)
+    )
+      throw new Error(HEARTBEAT_AUTH_OPERATION_REJECTED);
+  }
+
   /** Select the installed binary's command set; a native denial never downgrades it. */
   private async invokeAuthorizedDesktopOperation<T>(
-    message: { authorizationId?: string },
+    message: { type: string; authorizationId?: string },
     authorizedCommand: string,
     legacyCommand: string,
     legacyArgs: Record<string, unknown>,
@@ -1592,8 +2128,10 @@ export class DesktopSandboxBridge {
     authorizedOnlyArgs: Record<string, unknown> = {},
     trace: FileStatReceiverTrace = {},
   ): Promise<T> {
+    const generation = this.startupGeneration;
     trace.stage = "module_load";
     const { invoke } = await import("@tauri-apps/api/core");
+    this.assertRelayOperationAllowed(message.type, generation);
     trace.stage = "native_invoke";
     trace.nativeVersionLookup = this.nativeVersionLookup;
     trace.nativeVersionLate = this.nativeVersionLate;
@@ -1611,50 +2149,35 @@ export class DesktopSandboxBridge {
       });
     } catch (error) {
       if (!nativeCommandMissing(error, authorizedCommand)) throw error;
+      this.assertRelayOperationAllowed(message.type, generation);
       trace.adapter = "compatibility_native";
       return invoke<T>(legacyCommand, { ...legacyArgs, ...channelArgs });
     }
   }
 
   /**
-   * Observation only, of the same timed-out IPC: no new IPC, timer or wait,
-   * and selection never reads it. A settlement after the window or after a
-   * newer start records nothing; only the closed class is kept. Any failure
-   * here omits the observation and never reaches the lookup or a rejection.
+   * Keep the closed classification from the same in-window settlement used
+   * for adapter selection. A superseded start records nothing.
    */
   private observeLateNativeVersion(
-    call: Promise<unknown>,
+    settlement: Promise<NativeVersionSettlement | undefined>,
     startedAt: number | undefined,
     generation: number,
     owner: string | undefined,
   ): NativeVersionLateObservation | undefined {
     if (startedAt === undefined) return undefined;
-    try {
-      const late: NativeVersionLateObservation = { startedAt, owner };
-      const record = (settled: NativeVersionLateObservation["settled"]) => {
-        try {
-          const elapsed = diagnosticElapsedSince(startedAt);
-          if (
-            generation === this.startupGeneration &&
-            elapsed !== undefined &&
-            elapsed <= DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS &&
-            settled
-          ) {
-            late.settled = settled;
-            late.report?.(settled);
-          }
-        } catch {
-          // Diagnostics only.
+    const late: NativeVersionLateObservation = { startedAt, owner };
+    void settlement.then((result) => {
+      try {
+        if (result && generation === this.startupGeneration) {
+          late.settled = result.lookup;
+          late.report?.(result.lookup);
         }
-      };
-      void Promise.resolve(call).then(
-        (value) => record(classifyNativeVersion(value).lookup),
-        () => record("rejected"),
-      );
-      return late;
-    } catch {
-      return undefined;
-    }
+      } catch {
+        // Diagnostics only.
+      }
+    });
+    return late;
   }
 
   /**
@@ -1737,6 +2260,34 @@ export class DesktopSandboxBridge {
     this.nativeVersionLateTimer = undefined;
   }
 
+  /** Wait only for the remainder of the original lookup's window. */
+  private async settleTimedOutNativeVersion({
+    call,
+    startedAt,
+  }: {
+    call: Promise<NativeVersionSettlement | undefined>;
+    startedAt: number;
+  }): Promise<string | undefined> {
+    const elapsed = diagnosticElapsedSince(startedAt);
+    const remaining =
+      elapsed === undefined
+        ? 0
+        : Math.max(0, DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS - elapsed);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // A settled in-window result wins even if startup resumes at the deadline.
+      const result = await Promise.race([
+        call,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), remaining);
+        }),
+      ]);
+      return result?.version;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async lookupNativeAppVersion(
     generation: number,
     owner: string | undefined,
@@ -1744,38 +2295,71 @@ export class DesktopSandboxBridge {
     version: string;
     lookup: DesktopNativeVersionLookup;
     late?: NativeVersionLateObservation;
+    pending?: {
+      call: Promise<NativeVersionSettlement | undefined>;
+      startedAt: number;
+    };
   }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       const startedAt = readDiagnosticClock();
-      const call = invoke<unknown>("plugin:app|version");
-      const version = await Promise.race([
+      const settle = (
+        value: unknown,
+        rejected = false,
+      ): NativeVersionSettlement | undefined => {
+        const elapsedMs =
+          startedAt === undefined
+            ? undefined
+            : diagnosticElapsedSince(startedAt);
+        // A delayed timer callback cannot make an expired result eligible.
+        if (
+          elapsedMs === undefined ||
+          elapsedMs > DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS
+        )
+          return undefined;
+        return {
+          ...(rejected
+            ? { version: "unknown", lookup: "rejected" }
+            : classifyNativeVersion(value)),
+          elapsedMs,
+        };
+      };
+      const call = invoke<unknown>("plugin:app|version").then(
+        (value) => settle(value),
+        () => settle(undefined, true),
+      );
+      const initial = await Promise.race([
         call,
         new Promise<typeof NATIVE_VERSION_LOOKUP_TIMED_OUT>((resolve) => {
           timer = setTimeout(
             () => resolve(NATIVE_VERSION_LOOKUP_TIMED_OUT),
-            500,
+            NATIVE_VERSION_LOOKUP_DEADLINE_MS,
           );
         }),
       ]);
-      if (version === NATIVE_VERSION_LOOKUP_TIMED_OUT)
-        return {
-          version: "unknown",
-          lookup: "timeout",
-          late: this.observeLateNativeVersion(
-            call,
-            startedAt,
-            generation,
-            owner,
-          ),
-        };
-      // Diagnostics must not delay or prevent recovery.
-      return classifyNativeVersion(version);
+      if (
+        initial &&
+        initial !== NATIVE_VERSION_LOOKUP_TIMED_OUT &&
+        initial.elapsedMs <= NATIVE_VERSION_LOOKUP_DEADLINE_MS
+      )
+        return initial;
+      return {
+        version:
+          initial === NATIVE_VERSION_LOOKUP_TIMED_OUT
+            ? "unknown"
+            : (initial?.version ?? "unknown"),
+        lookup: "timeout",
+        late: this.observeLateNativeVersion(call, startedAt, generation, owner),
+        ...(initial === NATIVE_VERSION_LOOKUP_TIMED_OUT &&
+          startedAt !== undefined && {
+            pending: { call, startedAt },
+          }),
+      };
     } catch {
       return { version: "unknown", lookup: "rejected" };
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
 
@@ -2292,7 +2876,10 @@ export class DesktopSandboxBridge {
               if (!connectorOpen) return;
               connectorOpen = false;
               if (receiptFenced()) return;
-              sendConnector = parseNativeAuthorizationSendConnector(value);
+              sendConnector = parseNativeAuthorizationSendConnector(
+                value,
+                this.nativePlatform,
+              );
             };
             connectorChannel = channel;
           } catch {
@@ -2416,6 +3003,10 @@ export class DesktopSandboxBridge {
               ...(ioChannel && { onAuthorizationIoDiagnostic: ioChannel }),
               ...(connectorChannel && {
                 onAuthorizationConnectorDiagnostic: connectorChannel,
+                // Older Windows builds ignore the opt-in and keep v1.
+                ...(this.nativePlatform === "windows" && {
+                  includeConnectorTcpProgress: true,
+                }),
               }),
               ...(responseReadChannel && {
                 onAuthorizationResponseReadDiagnostic: responseReadChannel,
@@ -3006,7 +3597,8 @@ export class DesktopSandboxBridge {
   private async callLegacyLocalFileServer<T>(
     route: string,
     body: Record<string, unknown>,
-    trace: FileStatReceiverTrace = {},
+    trace: FileStatReceiverTrace,
+    assertAllowed: () => void,
   ): Promise<T> {
     trace.adapter = "legacy_loopback";
     trace.stage = "module_load";
@@ -3023,6 +3615,7 @@ export class DesktopSandboxBridge {
       );
     }
 
+    assertAllowed();
     trace.stage = "loopback_request";
     const response = await fetch(`http://127.0.0.1:${info.port}${route}`, {
       method: "POST",
@@ -3124,9 +3717,14 @@ export class DesktopSandboxBridge {
       | "file_list",
     legacyRoute: string,
     body: Record<string, unknown>,
-    message?: { authorizationId?: string },
+    message?: FileRequestMessage,
     trace: FileStatReceiverTrace = {},
   ): Promise<T> {
+    const generation = this.startupGeneration;
+    const assertAllowed = () => {
+      if (message) this.assertRelayOperationAllowed(message.type, generation);
+    };
+    assertAllowed();
     if (this.nativeFileIpcAvailable !== false) {
       // A module failure here precedes the authorized helper's own selection.
       trace.stage = "module_load";
@@ -3135,6 +3733,7 @@ export class DesktopSandboxBridge {
         ? "published_legacy_native"
         : "authorized_native";
       const { invoke } = await import("@tauri-apps/api/core");
+      assertAllowed();
       try {
         const request = { ...body, type: requestType };
         let payload: T;
@@ -3198,7 +3797,12 @@ export class DesktopSandboxBridge {
       );
     }
     try {
-      return await this.callLegacyLocalFileServer<T>(legacyRoute, body, trace);
+      return await this.callLegacyLocalFileServer<T>(
+        legacyRoute,
+        body,
+        trace,
+        assertAllowed,
+      );
     } catch (error) {
       if (isFileTransportError(error)) {
         throw this.fileTransportFailure(requestType, "legacy_http");

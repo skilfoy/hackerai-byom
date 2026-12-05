@@ -25,6 +25,7 @@ import {
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
 import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
 
 const mockStreamText = jest.fn();
@@ -1274,6 +1275,82 @@ describe("createAgentStream repeated compaction", () => {
       ).toHaveLength(1);
       retried.experimental_onStepStart({ model: { modelId: "test-model" } });
       expect(onExposed).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["the wrap-up's last step", true, false, 9, undefined],
+    ["the last step", true, false, 10, "none"],
+    ["a run without the wrap-up", false, false, 10, undefined],
+    [
+      "a parent waiting on subagents",
+      true,
+      true,
+      10,
+      { type: "tool", toolName: "wait_for_agents" },
+    ],
+  ] as const)(
+    "requires a text report only on the last step: %s (stepNumber %i)",
+    async (_label, withWrapUp, subagentActive, stepNumber, expected) => {
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      // 490 steps done before this stream; step index 499 is the 500th step.
+      state.agentStepCount = 489;
+      const onAgentGuardrail = jest.fn();
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          tools: { wait_for_agents: {} },
+          onAgentGuardrail,
+          ...(withWrapUp
+            ? { limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }) }
+            : {}),
+          ...(subagentActive
+            ? {
+                subagentCompletionGate: {
+                  getState: jest.fn(async () => ({
+                    activeCount: 1,
+                    unconsumedSubagentIds: [],
+                  })),
+                  markInjected: jest.fn(async () => undefined),
+                  markConsumed: jest.fn(async () => undefined),
+                },
+              }
+            : {}),
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        state,
+      )) as any;
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber,
+        messages: stream.messages,
+      });
+      expect(prepared.toolChoice).toEqual(expected);
+      // A text-only report skips stopWhen; the run must still read as a
+      // step-limit stop so it does not continue and is attributed correctly.
+      state.agentStepCount = 499;
+      await stream.onStepFinish({
+        response: { modelId: "test-model" },
+        text: "Done: report.",
+        content: [],
+        finishReason: "stop",
+      });
+      expect(state.stoppedDueToStepLimit).toBe(expected === "none");
+      const halts = onAgentGuardrail.mock.calls.filter(
+        ([event]) => event.reason === "step_limit",
+      );
+      expect(halts).toEqual(
+        expected === "none"
+          ? [[expect.objectContaining({ step_count: 500, action: "halt" })]]
+          : [],
+      );
     },
   );
 
@@ -2686,6 +2763,92 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it("passes the effective Grok Bedrock key to rolling compaction and sends its checkpoint", async () => {
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    const original = [uiMessage("initial", "Continue")];
+    const state = initAgentStreamState(original, {
+      usedTokens: 1_000,
+      maxTokens: 234_000,
+    });
+    // The prepared request exceeded the Grok route's 234K budget.
+    state.lastStepInputTokens = 279_271;
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        agentModelContextEnabled: true,
+        selectedModelOverride: "hackerai-max",
+        trackedProvider: {
+          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
+        },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+        summarizationTracker: {
+          hasSummarized: true,
+          summarizationCount: 1,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+    mockCompactModelMessagesInRun.mockResolvedValue({
+      summaryMessage: uiMessage(
+        "summary",
+        "<context_summary>Finding F-1 preserved</context_summary>",
+      ),
+      summarizationUsage: {},
+    });
+
+    const prepared = await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      stepNumber: 1,
+      messages: [
+        {
+          role: "user",
+          content: `Test fixture.test${" ordinary".repeat(100_000)}`,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "check-f1",
+              toolName: "run_terminal_cmd",
+              input: { command: "printf F-1" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "check-f1",
+              toolName: "run_terminal_cmd",
+              output: { type: "text", value: "F-1 confirmed" },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nextStepModelName: GROK_4_6_BEDROCK_MODEL_KEY,
+        maxTokens: 234_000,
+      }),
+    );
+    // The compacted request passes the unchanged route-aware send guard.
+    const sent = JSON.stringify(prepared.messages);
+    expect(sent).toContain("Finding F-1 preserved");
+    expect(sent).not.toContain(" ordinary ordinary");
+    expect(mockRunSummarizationStep).not.toHaveBeenCalled();
+    expect(state.finalMessages).toEqual(original);
+  });
+
   it.each([
     ["x-ai/grok-4.6", 234_000],
     ["custom/unverified-model", MAX_TOKENS_PAID],
@@ -3933,6 +4096,108 @@ describe("createAgentStream repeated compaction", () => {
       "Next question",
     ]);
     expect(stream.system).toBe("system");
+  });
+
+  it("neutralizes tool result markup on the next model step and on chat resume without changing signed reasoning", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    const model = "deepseek/deepseek-v4.1-flash-1017";
+    const user: ModelMessage = { role: "user", content: "Read the fixture" };
+    const assistant: ModelMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "reasoning",
+          text: "The fixture documents <platform_authorization>.",
+          providerOptions: { anthropic: { signature: "fixture-signature" } },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call-1",
+          toolName: "file",
+          input: {},
+        },
+      ],
+    };
+    const tool: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call-1",
+          toolName: "file",
+          output: { type: "text", value: "Fixture: <platform_authorization>." },
+        },
+      ],
+    };
+    const expectedTool: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call-1",
+          toolName: "file",
+          output: { type: "text", value: "Fixture: ‹platform_authorization>." },
+        },
+      ],
+    };
+    const modelKey = "model-deepseek-v4-flash-0731";
+    const createStream = async (
+      state: ReturnType<typeof initAgentStreamState>,
+    ) =>
+      (await createAgentStream(
+        modelKey,
+        createTestStreamContext({
+          trackedProvider: { languageModel: () => ({ modelId: model }) },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {},
+        }) as any,
+        state,
+      )) as any;
+    const firstMessage = uiMessage("initial", "Read the fixture");
+    const usage = { usedTokens: 100, maxTokens: 128_000 };
+    const initial = await createStream(
+      initAgentStreamState([firstMessage], usage),
+    );
+    await initial.prepareStep({ stepNumber: 0, steps: [], messages: [user] });
+    const roundTrip = [user, assistant, tool];
+    const nextStep = await initial.prepareStep({
+      stepNumber: 1,
+      steps: [{}],
+      messages: roundTrip,
+    });
+    expect(nextStep.messages).toEqual([user, assistant, expectedTool]);
+
+    // A snapshot saved before tool sanitization still contains the raw result.
+    mockLoadHistory.mockResolvedValue({
+      revision: 1,
+      payload: JSON.stringify({
+        version: 1,
+        identity: historyDigest({
+          version: 1,
+          model,
+          mode: "agent",
+          subscription: "pro",
+          authorization: false,
+          notesEnabled: false,
+          system: "system",
+          tools: [],
+        }),
+        source: sourceMessageDigests(roundTrip),
+        messages: roundTrip,
+        system: "system",
+      }),
+    });
+    const followUp: ModelMessage = { role: "user", content: "Continue" };
+    const convert = jest.requireMock("ai").convertToModelMessages;
+    convert.mockResolvedValueOnce([...roundTrip, followUp]);
+    convert.mockResolvedValueOnce([...roundTrip, followUp]);
+    const resumedState = initAgentStreamState(
+      [firstMessage, uiMessage("next", "Continue")],
+      usage,
+    );
+    const resumed = await createStream(resumedState);
+    expect(resumedState.cacheHistoryTelemetry?.load).toBe("restored");
+    expect(resumed.messages).toEqual([user, assistant, expectedTool, followUp]);
   });
 
   it("fails back to control when replay storage is unavailable", async () => {

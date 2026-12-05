@@ -45,13 +45,19 @@ explicitly saves this setting.
 ## Managed egress
 
 Server-managed SOCKS5 egress routes cloud workspace TCP traffic through an
-owned proxy with a static public IP in the workspace's region. It is disabled
-by default. It can be enabled for every account, or for exact pilot accounts.
+owned proxy with a static public IP. Only the E2B EU cluster can use it, and
+only while `E2B_MANAGED_EGRESS_CLUSTERS` lists it; E2B US workspaces use E2B's
+direct egress (see [Direct US egress](#direct-us-egress)).
+It is disabled by default. It can be enabled for every account, or for exact pilot accounts.
 Set the same values in the web server and the Agent worker for the
 environment, so network settings and sandbox acquisition agree. The values are
 fixed for each process lifetime. Cloud plan authorization is unchanged: the
 setting only affects accounts that can already use cloud workspaces.
 
+- `E2B_MANAGED_EGRESS_CLUSTERS`: comma-separated clusters whose proxy is in
+  use; `eu` is the only accepted entry. Unset or empty pauses managed egress
+  for every account (see [Pausing a proxy](#pausing-a-proxy)). An unknown
+  entry fails every account closed.
 - `E2B_MANAGED_EGRESS_ENABLED`: exactly `true` enrolls every account and
   ignores the pilot list. Unset, empty or `false` keeps the pilot list below.
   Any other value, including `TRUE`, `1` or surrounding whitespace, fails every
@@ -59,28 +65,29 @@ setting only affects accounts that can already use cloud workspaces.
 - `E2B_MANAGED_EGRESS_USERS`: comma-separated exact WorkOS user IDs for the
   pilot. Empty or unset enrolls nobody. Accounts that are not enrolled keep the
   mapping above unchanged and never read the other variables.
-- `E2B_MANAGED_EGRESS_US_PROXY` and `E2B_MANAGED_EGRESS_EU_PROXY`: server-only
-  JSON for each region's proxy, with exactly `address` (`host:port`), a
-  dedicated nonempty `username` and `password`, each at most 255 UTF-8 bytes.
-  The two proxies must be on different hosts.
+- `E2B_MANAGED_EGRESS_EU_PROXY`: server-only JSON for the EU proxy, with
+  exactly `address` (`host:port`), a dedicated nonempty `username` and
+  `password`, each at most 255 UTF-8 bytes. `E2B_MANAGED_EGRESS_US_PROXY` is
+  no longer read.
 - `E2B_MANAGED_EGRESS_DESTINATIONS`: either `*` alone, for general egress, or
-  comma-separated exact, lowercase DNS names shared by both regions, for a
+  comma-separated exact, lowercase DNS names, for a
   hostname allowlist. `*` combined with any other entry, wildcards, IP
   addresses, single labels, URLs, paths and ports are rejected.
 
-The standing configuration for general egress is `E2B_MANAGED_EGRESS_ENABLED=true`,
-`E2B_MANAGED_EGRESS_DESTINATIONS=*` and both regional proxies.
+General egress through the EU proxy is `E2B_MANAGED_EGRESS_CLUSTERS=eu`,
+`E2B_MANAGED_EGRESS_ENABLED=true`, `E2B_MANAGED_EGRESS_DESTINATIONS=*` and the
+EU proxy.
 
-A workspace uses the proxy of the E2B cluster that hosts it. That cluster comes
+A workspace's egress follows the E2B cluster that hosts it. That cluster comes
 from the existing Trigger region routing: `us-east-1` and `us-west-2` select
-E2B US and the US proxy, and `eu-central-1` selects E2B EU and the EU proxy.
+E2B US and direct egress, and `eu-central-1` selects E2B EU and the EU proxy.
 Acquisition passes the cluster it routed through; Settings and acquisition
 reconciliation select the proxy for each cluster whose inventory they are
 listing. The region is never derived from the user's IP or plan, provider
 metadata, or where a proxy is hosted, and there is no cross-region fallback.
 
-For an enrolled account, both regional proxies and the destinations must be
-valid whichever region it uses. Missing or malformed configuration fails
+For an enrolled account, the EU proxy and the destinations must be valid
+whichever region it uses. Missing or malformed configuration fails
 sandbox creation, acquisition and Settings saves with a generic error before
 the writer lease or any provider call; it never falls back to direct egress.
 Every create and update includes the proxy, including offline, because an E2B
@@ -117,6 +124,40 @@ normal writer and read back; a mismatch after writing fails acquisition. A
 different proxy, including the other region's, a credential transform, or a
 managed proxy on an account that is not enrolled is rejected, never overwritten
 or cleared.
+
+### Direct US egress
+
+E2B US workspaces no longer use a managed proxy, for any account. New US
+workspaces are created with the saved policy only. A running or resumed US
+workspace that still carries the retired US proxy, with the shared or its
+attributed credential, has it cleared in place the next time it is acquired
+or its owner saves Settings: the writer sends the saved policy without a
+proxy and reads back that none remains. Files are preserved and nothing is
+recreated. A credential transform is still rejected rather than cleared.
+Until that acquisition, an unused US workspace keeps tunneling through the
+retired proxy, so it loses TCP if that proxy is shut down first, and regains
+it when its next acquisition clears the proxy.
+
+The US proxy host, its collector, `E2B_MANAGED_EGRESS_US_PROXY`,
+`E2B_EGRESS_ATTRIBUTION_US_KEY` and `E2B_EGRESS_MONITOR_US_IP` are no longer
+used and can be retired. UDP and direct TCP from US workspaces use E2B's own
+shared addresses, so destinations that allowlisted the US static IP no longer
+see US traffic from it.
+
+### Pausing a proxy
+
+Removing `eu` from `E2B_MANAGED_EGRESS_CLUSTERS` in both processes moves EU
+workspaces to E2B's direct egress the same way: new workspaces get no proxy,
+and an existing one has the EU proxy cleared in place on its next acquisition
+or Settings save, with its files preserved. The proxy, destination and
+attribution variables are not read while paused, the EU health monitor reports
+`disabled`, and burst alerts skip EU, so a stopped EU collector raises no
+failure. An unused EU workspace keeps tunneling until its next acquisition, so
+keep the proxy running until paused workspaces have been acquired.
+
+Adding `eu` back resumes the proxy: each EU workspace regains it through the
+in-place update described in [Migration](#migration). If the two processes
+disagree, one clears the proxy that the other sets, so change both together.
 
 ### Migration
 
@@ -155,17 +196,17 @@ To preserve customer workspaces:
   enrollment.
 - To undo a configuration change that made workspaces unavailable, restore the
   previous values in both processes.
-- Returning existing workspaces to direct egress, or moving them to a new proxy
-  identity, is not supported by configuration alone and needs a deliberate,
-  reviewed migration.
+- Moving existing workspaces to a new proxy identity is not supported by
+  configuration alone and needs a deliberate, reviewed migration. To return
+  them to direct egress, [pause the proxy](#pausing-a-proxy).
 
 For pilot accounts, which use disposable workspaces, delete the account's
 workspaces through the normal controls first, then remove its enrollment.
 
 ### Acceptance
 
-Before enabling for every account, check in each region that an owned HTTPS
-endpoint observes that region's proxy IP for Internet access, an allowed IP or
+Before enabling for every account, check in EU that an owned HTTPS endpoint
+observes the EU proxy IP for Internet access, an allowed IP or
 CIDR destination, and an allowed hostname; that a destination outside a
 restricted policy is denied; and that No internet stays offline. Test uploads
 and downloads in the Agent. Repeat a request after pause and resume, and after
@@ -174,12 +215,16 @@ proxy unavailable, the request should fail without reaching the endpoint over
 E2B's shared IP. Record transfer volume and peak concurrent connections before
 deciding proxy capacity.
 
+In US, check that the same endpoint observes an E2B address rather than the
+retired US static IP, that a US workspace that carried the retired proxy keeps
+its files and has none after its next acquisition, and that restricted and No
+internet policies are still enforced.
+
 ### Egress health monitor
 
-The `egress-health-us` and `egress-health-eu` Trigger tasks check each region's
-proxy every five minutes, scheduled in Production only. Each run creates one
-short-lived disposable sandbox on that region's E2B cluster and current
-template, with no account metadata, a network policy that allows only
+The `egress-health-eu` Trigger task checks the EU proxy every five minutes,
+scheduled in Production only. Each run creates one short-lived disposable
+sandbox on the EU E2B cluster and current template, with no account metadata, a network policy that allows only
 `convex.haiusercontent.com` behind deny-all, and the region's managed proxy. It
 makes one HTTPS request, without redirects or retries, to that host's
 `/cdn-cgi/trace`, compares the reported `ip` with the expected static IP, and
@@ -190,12 +235,13 @@ or changed.
 The monitor is off until the Agent worker sets
 `E2B_EGRESS_MONITOR_ENABLED=true`, and needs:
 
-- general managed egress (`E2B_MANAGED_EGRESS_ENABLED=true`) with both
-  regional proxies; a hostname list must include the probe host;
-- the region's E2B credentials used for customer sandboxes;
-- `E2B_EGRESS_MONITOR_US_IP` and `E2B_EGRESS_MONITOR_EU_IP`: each region's
-  expected static public IPv4 address, set independently of the proxy
-  configuration;
+- general managed egress (`E2B_MANAGED_EGRESS_ENABLED=true`) with EU listed in
+  `E2B_MANAGED_EGRESS_CLUSTERS` and the EU proxy; a hostname list must include
+  the probe host. While EU is paused the run reports `disabled` without
+  creating a sandbox;
+- the EU E2B credentials used for customer sandboxes;
+- `E2B_EGRESS_MONITOR_EU_IP`: the expected static public IPv4 address, set
+  independently of the proxy configuration;
 - the worker's existing Redis connection.
 
 Missing or invalid values fail the run with a generic configuration error
@@ -268,15 +314,13 @@ accept attributed credentials:
   other value fails closed for every managed-egress account.
 - `E2B_EGRESS_ATTRIBUTION_USERS`: comma-separated exact WorkOS user IDs for
   the pilot.
-- `E2B_EGRESS_ATTRIBUTION_US_KEY` and `E2B_EGRESS_ATTRIBUTION_EU_KEY`: each
-  region's 64-character lowercase hex signing key, installed on that region's
-  proxy as well. Without enrollment, keys alone keep existing attributed
-  workspaces recognized. Set both valid keys before enabling anything: once
-  either key variable is set, a single key, a malformed key, one key for both
-  regions, a key equal to a telemetry key in the same process, enrollment
-  without keys or a shared username in the reserved namespace fails every
-  managed-egress account closed with the generic error, like other invalid
-  configuration.
+- `E2B_EGRESS_ATTRIBUTION_EU_KEY`: the EU proxy's 64-character lowercase hex
+  signing key, installed on that proxy as well. Without enrollment, the key
+  alone keeps existing attributed workspaces recognized. Once it is set, a
+  malformed key, a key equal to a telemetry key in the same process,
+  enrollment without the key or a shared username in the reserved namespace
+  fails every managed-egress account closed with the generic error, like other
+  invalid configuration. `E2B_EGRESS_ATTRIBUTION_US_KEY` is no longer read.
 
 The collector on each proxy uploads to `/api/internal/egress-telemetry` on
 the web server, which needs:
@@ -311,8 +355,10 @@ region and minute that counts as high volume. There is no default threshold.
 Choose it from observed telemetry before enabling. An invalid toggle or a
 missing, zero or fractional threshold fails the run.
 
-Each run reads the five most recent settled minutes for both regions, so a
-briefly late upload is still evaluated. The run logs a `High connection volume`
+Each run reads the five most recent settled minutes for each region listed in
+`E2B_MANAGED_EGRESS_CLUSTERS`, so a briefly late upload is still evaluated. A
+paused or direct-egress region is not read. US
+telemetry is no longer evaluated, so a stopped US collector raises no failure. The run logs a `High connection volume`
 warning in Trigger when an owner's total across its workspaces, or the
 connections beyond the collector's identity bound, reaches the threshold. The
 warning includes the region, minute, observed count and threshold. For
@@ -328,7 +374,6 @@ A run fails and reaches the environment's existing Trigger error alerts when:
 - telemetry or the registry cannot be read, or a warning cannot be written or
   recorded
 - more warnings reach their final scan than the run can log
-- an abuse review cannot be queued or dispatched, or expires before dispatch
 
 Warnings are deduplicated per region, minute and owner. Each run logs up to
 20 new warnings. It gives the oldest minute priority on its final scan, then
@@ -388,7 +433,7 @@ collector's service state before inferring a stop. The SOCKS health monitor
 probes the traffic path independently of telemetry collection.
 These logs carry no keys, payloads, identities, addresses or destinations.
 
-To verify the monitor in Preview, upload complete telemetry for both regions
+To verify the monitor in Preview, upload complete EU telemetry
 for a test minute and its four preceding minutes. Use quiet batches apart
 from synthetic traffic above the Preview threshold in the test minute.
 Trigger `egress-burst-alerts` manually in Preview with a `timestamp` two
@@ -398,48 +443,6 @@ expected warning.
 Counts are accepted authenticated SOCKS connections, not HTTP requests: one
 connection can carry many requests, and exact request counts are not
 available.
-
-With `E2B_EGRESS_ABUSE_REVIEW_ENABLED=true` in the web server, Agent worker
-and Convex, each burst from a complete minute is also handed to the read-only
-`egress-abuse-review` task, once per owner reference, region and 30-minute UTC
-window, after a short delay so the active run can persist its messages.
-Overflow and incomplete minutes are never reviewed. The payload carries only
-the region, owner reference and minute. Unset or `false` disables review. An
-invalid value warns and disables review while original alerts continue. See
-[Automated egress burst review](abuse-response.md#automated-egress-burst-review).
-
-The Redis queue keeps deferred reviews beyond the five-minute alert window.
-The worker replays retained telemetry up to 30 minutes old to recover failed
-queue writes. The queue holds up to 2,000 entries. Each run attempts up to
-10 dispatches, prioritizing untried entries within its batch. Retries use the
-same idempotency key. Entries over 30 minutes old are removed and reported as
-expired when no dispatch mark exists. Queue and dispatch failures surface as
-errors. Disabling review pauses the queue. Entries still eligible can resume
-when review is enabled again. An idle queue expires two hours after its last
-addition. Before queuing a new case, the monitor skips a routine spike from an
-account under a review cooldown; see
-[Account cooldown](abuse-response.md#automated-egress-burst-review).
-
-While the toggle is on, every successful cloud acquisition with a server chat
-and Trigger run also records a short-lived link from the verified workspace to
-that chat, run and time, after ownership and network verification. The write is
-best effort and not awaited, so a store outage cannot delay or fail an
-acquisition. The review selects each run's latest acquisition before the
-burst ended and checks the run's persisted timing for overlap. It uses up to
-48 records per workspace from the six hours before the burst and up to 16
-distinct runs. Records evicted past that bound make any review whose window
-reaches them incomplete and route the case to manual review. A
-run's repeated reconnects are coalesced atomically without losing the record
-that places it before a burst; see
-[Acquisition links](abuse-response.md#automated-egress-burst-review). The
-older per-run format expires on its original six-hour schedule. These links
-are separate from attribution credentials.
-`E2B_EGRESS_RUN_TIMELINE_SHADOW_ENABLED=true` adds a diagnostic-only run
-timeline at the same boundary; see
-[Run timeline shadow](abuse-response.md#run-timeline-shadow).
-`E2B_EGRESS_TERMINAL_START_SHADOW_ENABLED=true` separately records verified
-foreground terminal starts on that client; see
-[Terminal start shadow](abuse-response.md#terminal-start-shadow).
 
 ### Coverage and delivery
 
@@ -490,8 +493,3 @@ it was given:
   deliberate, reviewed migration.
 - To stop alerts, set `E2B_EGRESS_BURST_ALERTS_ENABLED=false`. Stopping the
   collector does not affect traffic.
-- To stop burst reviews and acquisition links, set
-  `E2B_EGRESS_ABUSE_REVIEW_ENABLED=false` in the web server, Agent worker and
-  Convex. This is separate from alerts, which continue unchanged under their
-  own toggle. Existing links and queued reviews expire on their own, and
-  existing cases stay available to operators.

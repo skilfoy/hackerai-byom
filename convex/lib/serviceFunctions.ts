@@ -9,6 +9,10 @@ import {
 import { ConvexError } from "convex/values";
 import { redactSensitiveErrorMessage } from "../../lib/utils/error-redaction";
 import { convexLogger } from "./logger";
+import {
+  NEW_PAYER_REPORT_FUNCTION,
+  newPayerReportKey,
+} from "./newPayerReportAuth";
 export type {
   QueryCtx,
   MutationCtx,
@@ -86,21 +90,14 @@ function wrapBuilder<T>(builder: T): T {
         const deployment = process.env.CONVEX_CLOUD_URL;
         if (!deployment || metadata.componentPath)
           throw new Error("Invalid service deployment identity");
-        // Narrow workers get their own key, valid only for their module. The
-        // review key also authorizes exactly two advisory reassessment actions.
-        const secret = metadata.name.startsWith("userResearch:")
-          ? process.env.CONVEX_USER_RESEARCH_SERVICE_KEY
-          : metadata.name.startsWith("egressAbuseReview:") ||
-              metadata.name ===
-                "egressAbuseReassessmentActions:readCaseEvidence" ||
-              metadata.name ===
-                "egressAbuseReassessmentActions:readBurstActivityEvidence"
-            ? process.env.CONVEX_EGRESS_ABUSE_REVIEW_SERVICE_KEY
-            : metadata.name.startsWith("egressAbuseEnforcement:")
-              ? process.env.CONVEX_EGRESS_ABUSE_ENFORCEMENT_SERVICE_KEY
-              : metadata.name.startsWith("abuseBlockNotices:")
-                ? process.env.CONVEX_ABUSE_NOTICE_DISPATCH_SERVICE_KEY
-                : process.env.CONVEX_SERVICE_ROLE_KEY;
+        // Narrow workers get their own key, valid only for their module.
+        // The new-payer report key signs exactly one read-only query.
+        const reportOnly = metadata.name === NEW_PAYER_REPORT_FUNCTION;
+        const secret = reportOnly
+          ? newPayerReportKey()
+          : metadata.name.startsWith("userResearch:")
+            ? process.env.CONVEX_USER_RESEARCH_SERVICE_KEY
+            : process.env.CONVEX_SERVICE_ROLE_KEY;
         const scope: ServiceScope = {
           deployment,
           name: metadata.name,
@@ -113,6 +110,7 @@ function wrapBuilder<T>(builder: T): T {
           process.env.CONVEX_SERVICE_AUTH_LEGACY_UNTIL,
         );
         const legacyAllowed =
+          !reportOnly &&
           secret &&
           args.serviceKey === secret &&
           Number.isFinite(legacyUntil) &&
@@ -146,9 +144,7 @@ function wrapBuilder<T>(builder: T): T {
             for (const secret of [
               process.env.CONVEX_SERVICE_ROLE_KEY,
               process.env.CONVEX_USER_RESEARCH_SERVICE_KEY,
-              process.env.CONVEX_EGRESS_ABUSE_REVIEW_SERVICE_KEY,
-              process.env.CONVEX_EGRESS_ABUSE_ENFORCEMENT_SERVICE_KEY,
-              process.env.CONVEX_ABUSE_NOTICE_DISPATCH_SERVICE_KEY,
+              process.env.CONVEX_NEW_PAYER_REPORT_KEY,
             ]) {
               if (secret) clean = clean.split(secret).join("[Redacted]");
             }

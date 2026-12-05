@@ -65,12 +65,17 @@ import {
   PAUSE_RESUME_CHECKOUT_TYPE,
   subscriptionPauseFromMetadata,
 } from "@/lib/billing/retention-offers";
+import { reconcilePaidPauseResume } from "@/lib/billing/pause-resume";
 import { proPlusEntryPropertiesFromMetadata } from "@/lib/experiments/pro-plus-entry";
 import {
   proMonthlyPricingAssignmentFromMetadata,
   proMonthlyPricingExperimentProperties,
 } from "@/lib/experiments/pro-monthly-pricing";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
+import {
+  newPayerRiskScoringEnabled,
+  queueNewPayerRiskScore,
+} from "@/lib/billing/new-payer-risk-intake";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -1320,6 +1325,32 @@ async function handleInvoicePaid(
     subscription.status,
   );
   const isCurrentInvoice = latestInvoiceId === invoice.id;
+  // The first invoice settles the pause even when a later billing period has
+  // started. Entitlements and credits below still require the current invoice.
+  if (
+    invoice.billing_reason === "subscription_create" &&
+    !paidAfterCancellation &&
+    metadataString(subscription.metadata, "checkoutType") ===
+      PAUSE_RESUME_CHECKOUT_TYPE
+  ) {
+    const pauseResume = await reconcilePaidPauseResume({
+      subscription,
+      customerId,
+      userIds,
+      paidPlan: { priceId: invoicePriceId, quantity: invoiceQuantity ?? 1 },
+      now: Date.now(),
+    });
+    if (pauseResume !== "resumed") {
+      phLogger.info("subscription_pause_resume_paid_invoice_skipped", {
+        event: "subscription_pause_resume_paid_invoice_skipped",
+        stripe_invoice_id: invoice.id,
+        stripe_subscription_id: subscription.id,
+        stripe_customer_id: customerId,
+        reconciliation: pauseResume,
+      });
+    }
+  }
+
   if (!isEntitledSubscription || !isCurrentInvoice) {
     await recordInvoluntaryChurnEvent({
       stripeEventId,
@@ -1695,6 +1726,30 @@ async function handleInvoicePaid(
             orgId,
             tier,
           },
+        );
+      }
+
+      // Shadow fraud measurement for single-user paid starts. It runs after
+      // the response and never changes this webhook's outcome.
+      const [riskUserId] = userIds;
+      if (
+        userIds.length === 1 &&
+        riskUserId &&
+        invoice.id &&
+        newPayerRiskScoringEnabled()
+      ) {
+        const invoiceId = invoice.id;
+        after(() =>
+          queueNewPayerRiskScore({
+            invoiceId,
+            customerId,
+            userId: riskUserId,
+          }).catch((error) => {
+            console.warn("[Subscription Webhook] New payer risk not queued:", {
+              invoiceId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }),
         );
       }
     }

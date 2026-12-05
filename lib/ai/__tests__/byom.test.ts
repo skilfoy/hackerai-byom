@@ -190,10 +190,6 @@ describe("BYOM routing", () => {
   it("keeps delegated agent calls on the parent BYOM route", () => {
     expect(
       resolveInitialSubagentModel({
-        capabilities: ["browser_qa"],
-        complexity: "high",
-        expectedDurationMinutes: 20,
-        outputKind: "qa_report",
         subscription: "pro",
         parentModel: "byom-hermes",
       }),

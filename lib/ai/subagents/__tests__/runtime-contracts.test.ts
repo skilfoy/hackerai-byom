@@ -42,7 +42,8 @@ describe("security validation subagent runtime contracts", () => {
     expect(source).toContain(
       "resolveSubagentAllowedToolNamesForPermissionMode",
     );
-    expect(source).toContain("buildAgentToolApprovalRequester");
+    expect(source).toContain("buildAgentApprovalRequesters");
+    expect(source).toContain("requestHostCommandApproval");
     expect(source).toContain("requestToolApproval");
     expect(source).toContain("sourceAgentId");
     expect(source).toContain("activeRuntimeBudget");
@@ -161,15 +162,13 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
-  it("routes by task requirements and promotes one-way for image results", () => {
+  it("inherits the parent's model and promotes one-way for image results", () => {
     const tools = read("lib/ai/tools/subagent-tools.ts");
     const child = read("trigger/subagent.ts");
     expect(tools).toContain("selectedModel: resolveInitialSubagentModel");
-    expect(read("lib/ai/subagents/model-routing.ts")).toContain(
-      'input.capabilities.includes("browser_qa")',
-    );
-    expect(tools).not.toContain(
-      "selectedModel: context.getCurrentModelName?.() ?? context.modelName",
+    expect(tools).toContain("parentModel: config.parentModel");
+    expect(read("trigger/agent-long.ts")).toContain(
+      "parentModel: selectedModel,",
     );
     expect(child).toContain("toolResultsContainImageViewResult");
     expect(child).toContain("resolveSubagentModelForImageToolResults");
@@ -361,6 +360,28 @@ describe("security validation subagent runtime contracts", () => {
     );
     expect(read("trigger/subagent.ts")).toContain(
       'finishOutcome !== "updated"',
+    );
+  });
+
+  it("arms the cap diagnostic before subagent setup with the platform attempt clock", () => {
+    const source = read("trigger/subagent.ts");
+    expectMarkerOrder(
+      source,
+      "const hardCapMarker = createSubagentHardCapMarker({",
+      "await assertUserCanMakeCostIncurringRequest(row.user_id);",
+    );
+    const markerContext = source.slice(
+      source.indexOf("const hardCapMarker = createSubagentHardCapMarker({"),
+      source.indexOf(
+        "await assertUserCanMakeCostIncurringRequest(row.user_id);",
+      ),
+    );
+    expect(markerContext).toContain(
+      "hardCapMs: SUBAGENT_MAX_DURATION_SECONDS * 1_000",
+    );
+    expect(markerContext).not.toMatch(/user_id|userId/);
+    expect(markerContext).toContain(
+      "triggerUsage.getCurrent().compute.attempt.durationMs",
     );
   });
 

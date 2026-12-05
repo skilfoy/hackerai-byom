@@ -1,3 +1,8 @@
+import {
+  messagesNeedMaxVisionModel,
+  resolveMaxAgentTextModel,
+} from "@/lib/ai/max-text-model";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
@@ -6,6 +11,7 @@ import {
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
+import { canAgentUseSchedules } from "@/lib/schedules/access";
 import { captureGoalLifecycle } from "@/lib/goals/analytics";
 import { goalExecutionInstructions } from "@/lib/goals/commands";
 import { judgeGoalCompletion, retainGoalRunMessages } from "@/lib/goals/judge";
@@ -110,7 +116,11 @@ import {
 } from "@/lib/ai/byom";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
-import { getSameCallGrokBedrockPromptContextLimit } from "@/lib/utils/openrouter-stream-error-context";
+import {
+  getSameCallDeepSeekImageDownloadPriorParts,
+  getSameCallGrokBedrockPromptContextLimit,
+  getSameCallGrokBedrockWireObservation,
+} from "@/lib/utils/openrouter-stream-error-context";
 import {
   AGENT_PROVIDER_IDLE_TIMEOUT_MS,
   AGENT_PROVIDER_TOTAL_TIMEOUT_MS,
@@ -360,6 +370,7 @@ import {
   getNextProviderDisconnectRetryModel,
   prepareGrokBedrockContextRecovery,
   prepareProviderDisconnectContinuation,
+  prepareProviderRequestRejectionContinuation,
   type ProviderDisconnectContinuationRejection,
   PROVIDER_DISCONNECT_CONTINUATION_PROMPT,
   getProviderRetryUsageOptions,
@@ -432,8 +443,9 @@ import {
 import { createAgentApprovalSessionWaits } from "@/lib/chat/agent-approval-session-waits";
 import {
   AgentAutoReviewEntitlementRevalidationUnavailableError,
-  buildAgentToolApprovalRequester,
+  buildAgentApprovalRequesters,
 } from "@/lib/chat/agent-tool-approval-requester";
+import { reacquireFreeRunLockAfterDecision } from "@/lib/chat/free-run-approval-lock";
 
 /** Turn-start background inventory budget; a slower sandbox resume skips it. */
 const CLOUD_BACKGROUND_INVENTORY_TIMEOUT_MS = 4_000;
@@ -2381,6 +2393,17 @@ export const agentLongTask = task({
         );
       }
 
+      // Max text runs on Ergo; media and recovery stay on Grok 4.6.
+      selectedModel = resolveMaxAgentTextModel({
+        subscription,
+        mode,
+        selectedModelOverride,
+        selectedModel,
+        hasProviderMedia:
+          messagesNeedMaxVisionModel(messagesForProcessing) ||
+          messagesNeedMaxVisionModel(processedMessages),
+        limitRescue: Boolean(limitRescue),
+      });
       const contextTaskOutcomeSurvey = await selectContextTaskOutcomeSurvey({
         posthog,
         userId,
@@ -2475,6 +2498,7 @@ export const agentLongTask = task({
         selectedModel = flashRoutingAssignment.modelKey;
       const findingRetestAssignment = isFindingRetestsEnabled(userId);
       const findingHuntAssignment = isFindingHuntsEnabled(userId);
+      const scheduleToolAssignment = canAgentUseSchedules(userId, subscription);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
       const notesRecallAssignment = notesEnabled
@@ -3216,7 +3240,7 @@ export const agentLongTask = task({
               const { sandbox } = await approvalSandboxManager.getSandbox();
               return getAgentApprovalSandboxIdentity(sandbox);
             };
-            const requestToolApproval = buildAgentToolApprovalRequester({
+            const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode,
               approvalSessionId,
               approvalSessionWaits,
@@ -3270,6 +3294,34 @@ export const agentLongTask = task({
               onApprovalExpired: () => stopSignal.abort("approval_timeout"),
               onApprovalWait: runTimingTracker.recordApprovalWait,
             });
+            // A free run releases its concurrency lock while it waits for
+            // approval; an approval reacquires it while revalidating. Any
+            // other outcome reacquires it here, or stops the run.
+            const keepFreeRunLock = (
+              requester: typeof approvalRequesters.requestToolApproval,
+            ) =>
+              reacquireFreeRunLockAfterDecision(requester, {
+                lockReleased: () =>
+                  subscription === "free" && !releaseFreeRunLock,
+                reacquire: async () => {
+                  const lock = await acquireFreeRunConcurrencyLock(
+                    freeUsageSubject,
+                    FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
+                  );
+                  releaseFreeRunLock = lock.release;
+                  // Another free run may have spent the rest of the monthly
+                  // allowance during the wait.
+                  await checkFreeMonthlyCostLimit(freeUsageSubject);
+                },
+                stopRun: () =>
+                  stopSignal.abort("post_wait_authorization_denied"),
+              });
+            const requestToolApproval = keepFreeRunLock(
+              approvalRequesters.requestToolApproval,
+            );
+            const requestHostCommandApproval = keepFreeRunLock(
+              approvalRequesters.requestHostCommandApproval,
+            );
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3327,7 +3379,11 @@ export const agentLongTask = task({
                 findingRetestToolsEnabled: await findingRetestAssignment,
                 notesRelevantRecallEnabled: await notesRecallAssignment,
                 findingHuntToolsEnabled: await findingHuntAssignment,
+                ...((await scheduleToolAssignment) && {
+                  scheduleTools: { organizationId },
+                }),
                 signal: userStopSignal.signal,
+                requestHostCommandApproval,
                 onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage),
                 keepE2BLeaseAliveForRun: true,
                 renewFileViewPreviewUrls: true,
@@ -3363,6 +3419,7 @@ export const agentLongTask = task({
                           sandboxPreference,
                           permissionMode: agentPermissionMode,
                           subscription,
+                          parentModel: selectedModel,
                           freeQuotaSubject,
                           triggerRegion,
                           approvalSessionId,
@@ -3756,7 +3813,7 @@ export const agentLongTask = task({
               selectedModel: retrySelectionModel,
               selectedModelOverride,
             });
-            const fallbackModel =
+            let fallbackModel =
               !(mode === "agent" && selectedModelOverride === "hackerai-max") &&
               abliteratedExperiment &&
               isInferenceCyberModel(abliteratedExperiment.modelKey)
@@ -4378,6 +4435,7 @@ export const agentLongTask = task({
                   subscription,
                   steerCount: steers.length,
                   dedupeKey: steers.map((steer) => steer.id).join(","),
+                  followUpIds: steers.map((steer) => steer.id),
                 }),
             });
             // Shared runner context — immutable deps + platform hook.
@@ -4439,6 +4497,14 @@ export const agentLongTask = task({
               onProviderRequestStart: (configuredModel, hasImageInputs) => {
                 recordFlashRoutingExposure(configuredModel);
                 requestHasImages ||= Boolean(hasImageInputs);
+                // Once images move an Ergo run to Grok, Grok's own recovery
+                // applies; retrying the same Grok route would be redundant.
+                if (hasImageInputs && maxBaselineModel === MAX_ERGO_MODEL_KEY)
+                  fallbackModel = getRetryFallbackModel(
+                    GROK_4_6_BEDROCK_MODEL_KEY,
+                    mode,
+                    selectedModelOverride,
+                  );
               },
               trackedProvider,
               currentSystemPrompt,
@@ -4965,7 +5031,6 @@ export const agentLongTask = task({
                   chatId,
                   userId,
                   triggerRunId: ctx.run.id,
-                  attestTerminalEvidence: true,
                   message: processed,
                   extraFileIds: newFileIds,
                   usage: state.streamUsage,
@@ -5367,10 +5432,32 @@ export const agentLongTask = task({
                       let continuationRejection:
                         | ProviderDisconnectContinuationRejection
                         | "not_evaluated" = "not_evaluated";
+                      // Another recovery or stop owns these failures, so a
+                      // prompt rejection cannot start its own continuation.
+                      const competingPromptRejectionRecovery =
+                        uncertainToolOutcome ||
+                        agentLongDurationExceeded ||
+                        state.stoppedDueToStepLimit ||
+                        state.stoppedDueToElapsedTimeout ||
+                        state.stoppedDueToBudgetExhaustion ||
+                        state.stoppedDueToAgentRunSpendCap ||
+                        state.stoppedDueToPostSummarizationIncomplete ||
+                        providerContentBlocked ||
+                        loopTriggeredRetry ||
+                        confirmedFailureLoop ||
+                        terminalEmptyResponse ||
+                        shouldRecoverAbliterationStreamError ||
+                        shouldRetryWithVisionSummary ||
+                        shouldRetryWithoutImageToolResults ||
+                        state.providerRejectedMultimodalToolResults ||
+                        Boolean(finishContinuation) ||
+                        isTrustedBrowserHandoffReadFailure(
+                          streamError,
+                          state.providerError,
+                        );
                       // Grok 4.6 on Bedrock rejected this step's prompt as
                       // over its window after the stream opened. One
-                      // context-checked DeepSeek continuation may follow;
-                      // other rejections keep the existing handling.
+                      // context-checked DeepSeek continuation may follow.
                       const grokContextRejection =
                         getSameCallGrokBedrockPromptContextLimit(
                           state.providerError,
@@ -5384,27 +5471,7 @@ export const agentLongTask = task({
                             cancelled:
                               isAborted || userStopSignal.signal.aborted,
                             alreadyRetried: isRetryWithFallback,
-                            competingRecovery:
-                              uncertainToolOutcome ||
-                              agentLongDurationExceeded ||
-                              state.stoppedDueToStepLimit ||
-                              state.stoppedDueToElapsedTimeout ||
-                              state.stoppedDueToBudgetExhaustion ||
-                              state.stoppedDueToAgentRunSpendCap ||
-                              state.stoppedDueToPostSummarizationIncomplete ||
-                              providerContentBlocked ||
-                              loopTriggeredRetry ||
-                              confirmedFailureLoop ||
-                              terminalEmptyResponse ||
-                              shouldRecoverAbliterationStreamError ||
-                              shouldRetryWithVisionSummary ||
-                              shouldRetryWithoutImageToolResults ||
-                              state.providerRejectedMultimodalToolResults ||
-                              Boolean(finishContinuation) ||
-                              isTrustedBrowserHandoffReadFailure(
-                                streamError,
-                                state.providerError,
-                              ),
+                            competingRecovery: competingPromptRejectionRecovery,
                             messages: normalizedFinishedMessages,
                             buildRecoveryMessages:
                               withProviderDisconnectContinuationPrompt,
@@ -5426,8 +5493,29 @@ export const agentLongTask = task({
                           : undefined;
                       const grokContextContinuation =
                         grokContextPlan?.continuation;
+                      // A provider that refused the request itself (not its
+                      // size or content) continues once on the fallback model.
+                      // Where Auto's full retry already applies (nothing to
+                      // preserve yet), that retry keeps the failure.
+                      const requestRejectionContinuation =
+                        hasTerminalProviderStreamError
+                          ? prepareProviderRequestRejectionContinuation({
+                              error: state.providerError,
+                              failedModel: activeModelName,
+                              retryModel: fallbackModel,
+                              messages: normalizedFinishedMessages,
+                              cancelled:
+                                isAborted || userStopSignal.signal.aborted,
+                              alreadyRetried: isRetryWithFallback,
+                              competingRecovery:
+                                competingPromptRejectionRecovery ||
+                                Boolean(plannedGrokContextRecovery) ||
+                                (isAutoModel && shouldRetryWithFallback),
+                            })
+                          : undefined;
                       const providerDisconnectContinuation =
                         grokContextContinuation ??
+                        requestRejectionContinuation ??
                         (!uncertainToolOutcome &&
                         (hasTerminalProviderStreamError ||
                           terminalEmptyResponse) &&
@@ -5575,6 +5663,14 @@ export const agentLongTask = task({
                             openRouterMetadata: state.providerErrorMetadata,
                           },
                         );
+                        const grokContextWire =
+                          getSameCallGrokBedrockWireObservation(
+                            state.providerError,
+                          );
+                        const deepSeekImageDownloadPriorParts =
+                          getSameCallDeepSeekImageDownloadPriorParts(
+                            state.providerError,
+                          );
                         triggerLogger.info("Provider recovery decision", {
                           event: "provider_recovery_decision",
                           service: "agent-long",
@@ -5620,6 +5716,13 @@ export const agentLongTask = task({
                             grok_bedrock_context_recovery:
                               plannedGrokContextRecovery.reason,
                           }),
+                          ...(grokContextWire && {
+                            grok_bedrock_wire: grokContextWire,
+                          }),
+                          ...(deepSeekImageDownloadPriorParts && {
+                            deepseek_image_download_prior_parts:
+                              deepSeekImageDownloadPriorParts,
+                          }),
                           ...getProviderOutputDiagnostics(
                             lastAssistantMessageParts,
                           ),
@@ -5655,21 +5758,23 @@ export const agentLongTask = task({
                                   ? "image_tool_result_rejection"
                                   : grokContextContinuation
                                     ? "grok_bedrock_context_continuation"
-                                    : shouldContinueAfterProviderDisconnect
-                                      ? "provider_disconnect_continuation"
-                                      : providerContentBlocked
-                                        ? "content_filter"
-                                        : stoppedDueToAssistantContentLoop
-                                          ? "assistant_content_loop"
-                                          : state.stoppedDueToDoomLoop
-                                            ? "doom_loop"
-                                            : shouldRetryInterruptedToolInput
-                                              ? "interrupted_tool_input"
-                                              : shouldRetryNonDurableOutputLimit
-                                                ? "non_durable_output_limit"
-                                                : shouldRetryReasoningOnlyProviderError
-                                                  ? "reasoning_only_provider_error"
-                                                  : "incomplete_stream";
+                                    : requestRejectionContinuation
+                                      ? "provider_request_rejection_continuation"
+                                      : shouldContinueAfterProviderDisconnect
+                                        ? "provider_disconnect_continuation"
+                                        : providerContentBlocked
+                                          ? "content_filter"
+                                          : stoppedDueToAssistantContentLoop
+                                            ? "assistant_content_loop"
+                                            : state.stoppedDueToDoomLoop
+                                              ? "doom_loop"
+                                              : shouldRetryInterruptedToolInput
+                                                ? "interrupted_tool_input"
+                                                : shouldRetryNonDurableOutputLimit
+                                                  ? "non_durable_output_limit"
+                                                  : shouldRetryReasoningOnlyProviderError
+                                                    ? "reasoning_only_provider_error"
+                                                    : "incomplete_stream";
                         const blockedProviderModel = providerContentBlocked
                           ? state.responseModel
                           : undefined;
@@ -5752,10 +5857,12 @@ export const agentLongTask = task({
                           !shouldRetryWithVisionSummary
                         ) {
                           recordProviderDisconnectRecoveryAttempt({
-                            // The rejection is attributed to its own step.
-                            failedModel: grokContextContinuation
-                              ? activeModelName
-                              : selectedModel,
+                            // A rejection is attributed to its own step.
+                            failedModel:
+                              grokContextContinuation ||
+                              requestRejectionContinuation
+                                ? activeModelName
+                                : selectedModel,
                             retryModel,
                             continuation: providerDisconnectContinuation,
                           });
@@ -5892,7 +5999,6 @@ export const agentLongTask = task({
                               chatId,
                               userId,
                               triggerRunId: ctx.run.id,
-                              attestTerminalEvidence: true,
                               message: summarizationTracker.withSteerParts(
                                 loopContinuation &&
                                   message.id === loopRecoverySourceMessageId
@@ -6105,7 +6211,6 @@ export const agentLongTask = task({
                                         chatId,
                                         userId,
                                         triggerRunId: ctx.run.id,
-                                        attestTerminalEvidence: true,
                                         message:
                                           summarizationTracker.withSteerParts(
                                             message,
@@ -6524,7 +6629,6 @@ export const agentLongTask = task({
                               processed.role === "assistant"
                                 ? ctx.run.id
                                 : undefined,
-                            attestTerminalEvidence: true,
                             message: processed,
                             extraFileIds: newFileIds,
                             model: state.responseModel || configuredModelId,

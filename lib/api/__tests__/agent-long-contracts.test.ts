@@ -528,6 +528,22 @@ describe("agent-long-transport — direct UI stream reader", () => {
   });
 });
 
+describe("agent-long free-run lock after an approval decision", () => {
+  test("wraps both approval requesters so a denial retakes the lock", () => {
+    const agentLongSrc = fs.readFileSync(
+      path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+      "utf8",
+    );
+    expect(agentLongSrc).toMatch(/reacquireFreeRunLockAfterDecision\(/);
+    expect(agentLongSrc).toMatch(
+      /const requestToolApproval = keepFreeRunLock\(\s*approvalRequesters\.requestToolApproval/,
+    );
+    expect(agentLongSrc).toMatch(
+      /const requestHostCommandApproval = keepFreeRunLock\(\s*approvalRequesters\.requestHostCommandApproval/,
+    );
+  });
+});
+
 describe("agent stream runner — empty tool-input recovery", () => {
   test("temporarily excludes tools when the doom-loop detector requests it", () => {
     expect(agentStreamRunnerSrc).toMatch(/activeToolExclusions/);
@@ -703,7 +719,7 @@ describe("agent-long chat UI — completion reconciliation", () => {
     );
     expect(agentPartialSaveRouteSrc).toMatch(/getUserID\(req\)/);
     expect(agentPartialSaveRouteSrc).toMatch(
-      /await assertUserCanAccessChatHistory\(userId,\s*\{\s*retryNetworkFailure:\s*true,\s*signal:\s*req\.signal,?\s*\}\)/,
+      /await assertUserCanAccessChatHistory\(userId,\s*\{\s*retryNetworkFailure:\s*true,\s*retryServiceUnavailable:\s*true,\s*signal:\s*req\.signal,\s*attemptTimeoutMs:\s*PARTIAL_SAVE_HISTORY_READ_ATTEMPT_TIMEOUT_MS,?\s*\}\)/,
     );
     expect(agentPartialSaveRouteSrc).toMatch(
       /getChatById\(\{\s*id:\s*body\.chatId\s*\}\)/,
@@ -996,7 +1012,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /tags:\s*getAgentApprovalTriggerTags\(triggerTags\)/,
     );
     expect(routeSrc).toMatch(
-      /const permissionSnapshot\s*=\s*buildAgentPermissionRunSnapshot\(agentPermissionMode\)/,
+      /const permissionSnapshot\s*=\s*buildAgentPermissionRunSnapshot\(\s*agentPermissionMode,\s*sandboxPreference,?\s*\)/,
     );
     expect(routeSrc).toMatch(
       /triggerTags\.push\(permissionSnapshot\.triggerTag\)/,
@@ -1818,7 +1834,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /const uncertainToolOutcome\s*=\s*hasUncertainProviderToolOutcome\(\s*lastAssistantMessageParts/,
     );
     expect(taskSrc).toMatch(
-      /const providerDisconnectContinuation\s*=\s*grokContextContinuation\s*\?\?\s*\(!uncertainToolOutcome &&/,
+      /const providerDisconnectContinuation\s*=\s*grokContextContinuation\s*\?\?\s*requestRejectionContinuation\s*\?\?\s*\(!uncertainToolOutcome &&/,
+    );
+    // A refused request is judged against the refused step's model; after a
+    // Cyber handoff the run's initial model is a different route.
+    expect(taskSrc).toMatch(
+      /prepareProviderRequestRejectionContinuation\(\{\s*error: state\.providerError,\s*failedModel: activeModelName,\s*retryModel: fallbackModel,/,
     );
     expect(taskSrc).toMatch(
       /hasCandidate:[\s\S]{0,550}Boolean\(grokContextPlan\)\) &&\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*!confirmedFailureLoop &&\s*!uncertainToolOutcome &&/,
@@ -2676,7 +2697,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
     expect(
       taskSrc.match(/checkFreeMonthlyCostLimit\(\s*freeUsageSubject\s*\)/g),
-    ).toHaveLength(5); // Includes revalidation after wait_for_user resumes.
+    ).toHaveLength(6); // Includes revalidation after wait_for_user resumes and after an approval wait that ends without an approval.
 
     expect(taskSrc).not.toMatch(
       /checkFreeMonthlyCostLimit\(freeUsageSubject,\s*userId/,

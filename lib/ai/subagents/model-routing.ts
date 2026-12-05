@@ -1,3 +1,4 @@
+import { supportsMultimodalToolResults } from "@/lib/ai/providers";
 import type { SubscriptionTier } from "@/types";
 import { isByomSelectedModel } from "@/types";
 
@@ -10,25 +11,12 @@ export const resolveSubagentTextModel = (
 ): string =>
   subscription === "free" ? SUBAGENT_FREE_TEXT_MODEL : SUBAGENT_PAID_TEXT_MODEL;
 
+// Children run on the parent's resolved model so delegation honors the user's
+// model choice. Rows reserved without one fall back to the subscription route.
 export const resolveInitialSubagentModel = (input: {
-  capabilities: readonly string[];
-  complexity: "low" | "medium" | "high";
-  expectedDurationMinutes: number;
-  outputKind: string;
-  subscription: SubscriptionTier;
   parentModel?: string;
-}): string => {
-  if (isByomSelectedModel(input.parentModel)) return input.parentModel;
-  const needsRichInspection =
-    input.capabilities.includes("browser_qa") ||
-    input.outputKind === "qa_report" ||
-    input.outputKind === "artifact";
-  const needsDeepReasoning =
-    input.complexity === "high" && input.expectedDurationMinutes >= 8;
-  return needsRichInspection || needsDeepReasoning
-    ? SUBAGENT_VISION_MODEL
-    : resolveSubagentTextModel(input.subscription);
-};
+  subscription: SubscriptionTier;
+}): string => input.parentModel ?? resolveSubagentTextModel(input.subscription);
 
 export const resolveSubagentTriggerPriority = (input: {
   capabilities: readonly string[];
@@ -48,15 +36,14 @@ export const resolveSubagentTriggerPriority = (input: {
   return 0;
 };
 
+// Promote one-way to the vision route only when the current model cannot read
+// image tool results.
 export const resolveSubagentModelForImageToolResults = (
   currentModel: string,
   hasImageToolResults: boolean,
 ): string => {
   if (isByomSelectedModel(currentModel)) return currentModel;
-  if (
-    currentModel === SUBAGENT_VISION_MODEL ||
-    currentModel === SUBAGENT_PAID_TEXT_MODEL
-  )
-    return currentModel;
-  return hasImageToolResults ? SUBAGENT_VISION_MODEL : currentModel;
+  return hasImageToolResults && !supportsMultimodalToolResults(currentModel)
+    ? SUBAGENT_VISION_MODEL
+    : currentModel;
 };

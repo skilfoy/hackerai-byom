@@ -1,3 +1,4 @@
+import { reportRun, reportTiming } from "./findingReportValidators";
 import { userInputQuestionsValidator } from "./lib/userInputQuestions";
 import { queuedMessageSettingsValidator } from "./lib/queuedMessageSettings";
 import {
@@ -28,11 +29,24 @@ import {
 } from "./influencerValidators";
 import { v } from "convex/values";
 import {
+  newPayerEnforcementCategoryValidator,
+  newPayerEnforcementHoldValidator,
+  newPayerEnforcementRequestLabelValidator,
+  newPayerRequestDetailValidator,
+  newPayerEnforcementTargetValidator,
+  newPayerModelCostStatusValidator,
+  newPayerAbuseCategoryValidator,
+  newPayerReviewCoverageValidator,
+  newPayerReviewRequestValidator,
+  newPayerReviewStatusValidator,
+  newPayerReviewVerdictValidator,
+  newPayerStatedAuthorizationValidator,
+} from "./lib/newPayerEnforcementValidators";
+import {
   abuseCaseFields,
   abuseEventFields,
   abuseResponseFields,
-  blockNoticeFields,
-  egressReviewReceiptFields,
+  legacyEgressReviewReceiptFields,
 } from "./lib/abuseValidators";
 import { taskOutcomeFields } from "./taskOutcomeValidators";
 import { retainedTailValidator } from "./lib/retainedTail";
@@ -82,6 +96,7 @@ const activeAgentApprovalRequestValidator = v.object({
       v.literal("terminal_interact"),
       v.literal("file_write"),
       v.literal("file_append"),
+      v.literal("file_read"),
       v.literal("file_edit"),
     ),
   ),
@@ -267,15 +282,9 @@ export default defineSchema({
   abuse_responses: defineTable(abuseResponseFields).index("by_caseId", [
     "caseId",
   ]),
-  // One fixed account notice per automated block; never a recipient address.
-  abuse_block_notices: defineTable(blockNoticeFields)
-    .index("by_caseId", ["caseId"])
-    .index("by_status_and_nextAttemptAt", ["status", "nextAttemptAt"])
-    .index("by_userId_and_status", ["userId", "status"])
-    .index("by_status_and_updatedAt", ["status", "updatedAt"])
-    .index("by_createdAt", ["createdAt"]),
-  // Sanitized enums per automated egress review, for owner summaries.
-  egress_review_receipts: defineTable(egressReviewReceiptFields)
+  // Sanitized enums from the retired automated egress review. Read-only:
+  // nothing writes or purges these rows.
+  egress_review_receipts: defineTable(legacyEgressReviewReceiptFields)
     .index("by_digest", ["digest"])
     .index("by_createdAt", ["createdAt"])
     .index("by_decision_and_createdAt", ["decision", "createdAt"])
@@ -586,11 +595,7 @@ export default defineSchema({
     generation_time_ms: v.optional(v.number()),
     finish_reason: v.optional(v.string()),
     trigger_run_id: v.optional(v.string()),
-    // Private provenance of an assistant row's current parts for the egress
-    // review: the Agent worker attested them (`complete`, or `incomplete`
-    // when storage compaction lost terminal evidence), or a browser snapshot
-    // or crash recovery wrote them (`unverified`). Absent on older rows and
-    // other writers; never copied to another chat.
+    // Legacy provenance from the retired egress review; no longer written.
     terminal_evidence_state: v.optional(
       v.union(
         v.literal("complete"),
@@ -614,6 +619,26 @@ export default defineSchema({
       searchField: "content",
       filterFields: ["user_id"],
     }),
+
+  finding_report_schedules: defineTable({
+    user_id: v.string(),
+    organization_id: v.optional(v.string()),
+    name: v.string(),
+    timing: reportTiming,
+    state: v.union(
+      v.literal("active"),
+      v.literal("paused"),
+      v.literal("archived"),
+    ),
+    next_at: v.union(v.number(), v.null()),
+    revision: v.number(),
+    runs: v.array(reportRun),
+    // The chat that receives this schedule's reports, and when it last did.
+    chat_id: v.optional(v.string()),
+    posted_at: v.optional(v.number()),
+  })
+    .index("by_user_and_state", ["user_id", "state"])
+    .index("by_state_and_next_at", ["state", "next_at"]),
 
   findings: defineTable({
     project_id: v.optional(v.id("projects")),
@@ -663,6 +688,10 @@ export default defineSchema({
     cvss_score: v.number(),
     cvss_vector: v.string(),
     severity: findingSeverityValidator,
+    // Numeric copy of severity for the Severity sort. Absent on findings saved
+    // before it existed until backfillFindingSeverityRank has run; an absent
+    // rank sorts after every ranked finding.
+    severity_rank: v.optional(v.number()),
     // Optional only for findings created before lifecycle/category support.
     // Every new finding persists both fields, and reads derive safe defaults.
     category: v.optional(findingCategoryValidator),
@@ -828,6 +857,19 @@ export default defineSchema({
       "status",
       "category",
       "severity",
+      "created_at",
+    ])
+    // The Severity sort reads one of these two and filters the other facets,
+    // rather than adding a rank index per filter combination.
+    .index("by_user_severity_rank_created", [
+      "user_id",
+      "severity_rank",
+      "created_at",
+    ])
+    .index("by_user_project_severity_rank_created", [
+      "user_id",
+      "project_id",
+      "severity_rank",
       "created_at",
     ])
     .searchIndex("search_findings", {
@@ -1158,6 +1200,25 @@ export default defineSchema({
     resume_claimed_at: v.optional(v.number()),
     resume_claim_version: v.optional(v.number()),
     resume_side_effect_authorized_at: v.optional(v.number()),
+    // Status the current claim started from, retained across stale reclaims.
+    // Missing on claims taken before this field existed (treated as paused).
+    resume_claim_origin_status: v.optional(
+      v.union(
+        v.literal("scheduled"),
+        v.literal("paused"),
+        v.literal("resume_failed"),
+      ),
+    ),
+    // Saved-card charge attempts; claims alone no longer consume the budget.
+    // Missing on older rows, whose resume_attempt_count counted charges.
+    resume_charge_attempt_count: v.optional(v.number()),
+    // Unresolved manual or saved-card create, persisted before contacting Stripe.
+    resume_create_key: v.optional(v.string()),
+    resume_create_requested_at: v.optional(v.number()),
+    // A saved-card create's exact card and counted charge, so its original
+    // request can be reissued under the same key without another charge.
+    resume_create_payment_method_id: v.optional(v.string()),
+    resume_create_charge_attempt_count: v.optional(v.number()),
     last_resume_attempt_at: v.optional(v.number()),
     last_resume_error: v.optional(v.string()),
     resumed_at: v.optional(v.number()),
@@ -1169,6 +1230,10 @@ export default defineSchema({
     .index("by_user_status", ["user_id", "status"])
     .index("by_organization_requested", ["organization_id", "requested_at"])
     .index("by_stripe_subscription_id", ["stripe_subscription_id"])
+    .index("by_stripe_customer_requested", [
+      "stripe_customer_id",
+      "requested_at",
+    ])
     .index("by_status_resume_at", ["status", "resume_at"]),
 
   // Privacy-safe Stripe lifecycle facts for involuntary churn and recovery.
@@ -1620,6 +1685,35 @@ export default defineSchema({
     source_created_at: v.optional(v.number()),
     resolved_at: v.optional(v.number()),
     resolved_reason: v.optional(v.string()),
+    // Ban notice email, at most one per suspension row. See suspensionNotices.ts.
+    notice_status: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("sending"),
+        v.literal("sent"),
+        v.literal("failed"),
+        v.literal("uncertain"),
+        v.literal("canceled"),
+      ),
+    ),
+    notice_attempts: v.optional(v.number()),
+    notice_error: v.optional(v.string()),
+    notice_updated_at: v.optional(v.number()),
+    // "Account restored" email, queued when lifting this ban leaves the account
+    // with no chat-blocking ban. Same states as the ban notice.
+    restore_notice_status: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("sending"),
+        v.literal("sent"),
+        v.literal("failed"),
+        v.literal("uncertain"),
+        v.literal("canceled"),
+      ),
+    ),
+    restore_notice_attempts: v.optional(v.number()),
+    restore_notice_error: v.optional(v.string()),
+    restore_notice_updated_at: v.optional(v.number()),
   })
     .index("by_user_id", ["user_id"])
     .index("by_user_and_status", ["user_id", "status"])
@@ -1636,6 +1730,74 @@ export default defineSchema({
     ])
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
+
+  // One row per verified first paid start registered by the Stripe webhook
+  // while automatic new-payer enforcement is configured; also its receipt.
+  // Closed values and identifiers only. See convex/newPayerEnforcement.ts.
+  new_payer_enforcements: defineTable({
+    user_id: v.string(),
+    stripe_invoice_id: v.string(),
+    stripe_customer_id: v.string(),
+    paid_at: v.number(),
+    target: newPayerEnforcementTargetValidator,
+    state: v.union(
+      v.literal("not_admitted"),
+      v.literal("enrolled"),
+      v.literal("qualified"),
+      v.literal("held"),
+      v.literal("applied"),
+    ),
+    enrolled_at: v.number(),
+    trigger_run_id: v.optional(v.string()),
+    nominated_categories: v.optional(
+      v.array(newPayerEnforcementCategoryValidator),
+    ),
+    qualified_at: v.optional(v.number()),
+    decided_at: v.optional(v.number()),
+    held_reason: v.optional(newPayerEnforcementHoldValidator),
+    category: v.optional(newPayerEnforcementCategoryValidator),
+    request_label: v.optional(newPayerEnforcementRequestLabelValidator),
+    request_details: v.optional(v.array(newPayerRequestDetailValidator)),
+    model_cost_status: v.optional(newPayerModelCostStatusValidator),
+    model_cost_usd: v.optional(v.number()),
+    suspension_id: v.optional(v.id("user_suspensions")),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_user", ["user_id"])
+    .index("by_decided_at", ["decided_at"])
+    .index("by_state_qualified_at", ["state", "qualified_at"]),
+
+  // One private receipt per scheduled new-payer review, for the daily
+  // report. Closed labels, grounded closed facts and counts only; never
+  // message text, citations or model prose. Expired by `crons.ts`.
+  new_payer_reviews: defineTable({
+    user_id: v.string(),
+    stripe_invoice_id: v.string(),
+    paid_at: v.number(),
+    reviewed_at: v.number(),
+    trigger_run_id: v.string(),
+    version: v.string(),
+    status: newPayerReviewStatusValidator,
+    verdict: newPayerReviewVerdictValidator,
+    categories: v.array(newPayerAbuseCategoryValidator),
+    coverage: newPayerReviewCoverageValidator,
+    // Absent when nothing was labeled.
+    requests: v.optional(v.array(newPayerReviewRequestValidator)),
+    authorization: v.optional(v.array(newPayerStatedAuthorizationValidator)),
+    // Absent when the usage read predates these counts.
+    observed_usage: v.optional(
+      v.object({
+        ask_records: v.number(),
+        agent_records: v.number(),
+        unknown_records: v.number(),
+        distinct_chats: v.number(),
+        truncated: v.boolean(),
+      }),
+    ),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_user", ["user_id"])
+    .index("by_reviewed_at", ["reviewed_at"]),
 
   notes: defineTable({
     user_id: v.string(),
@@ -2458,6 +2620,7 @@ export default defineSchema({
     sandbox_preference: v.optional(v.string()),
     agent_permission_mode: v.optional(v.string()),
     selected_model: v.optional(v.string()),
+    /** Legacy: set only on rows from the HAC-275 experiment. */
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
     returned_at: v.optional(v.number()),
     claimed_at: v.optional(v.number()),

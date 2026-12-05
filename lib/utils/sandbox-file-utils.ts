@@ -1001,6 +1001,7 @@ type ObservedCurlFailure = Parameters<
  * process result. Only a confirmed E2B command exit is evidence, and only SDK
  * stderr is evidence of what curl printed. Its own SDK stdout carries only the
  * command's static progress marker, read by the diagnostic for exit 28 or 35.
+ * The confirmed-exit flag scopes cloud-only exit 60 wording to this caller.
  */
 const observedCloudCurlFailure = (
   sandbox: any,
@@ -1032,6 +1033,7 @@ const observedCloudCurlFailure = (
         ...(!result.stdoutUnreported && {
           cloudCurlProgressStdout: result.stdout,
         }),
+        cloudCurlExitObserved: true,
       };
     }
   } catch {
@@ -1151,9 +1153,10 @@ const downloadFileToSandbox = async (
           sandbox,
           url,
           signal,
-          (decision, networkReason) => {
+          (decision, networkReason, egressListShape) => {
             fallback.decision = decision;
             fallback.networkReason = networkReason;
+            fallback.egressListShape = egressListShape;
           },
         );
       } catch (error) {
@@ -2026,7 +2029,33 @@ export const getSandboxUploadUserMessage = (
     return "Desktop could not confirm an earlier command stopped. Quit and reopen HackerAI Desktop, then try the attachment again.";
   }
 
-  const reason = result.failureDetails?.[0]?.reason;
+  const primaryFailure = result.failureDetails?.[0];
+  const downloadFailure = primaryFailure?.downloadFailureContext;
+  if (
+    primaryFailure?.kind === "url" &&
+    primaryFailure.phase === "transfer" &&
+    downloadFailure &&
+    "attachment_download_runner_spawn_error" in downloadFailure &&
+    downloadFailure.attachment_download_runner_spawn_error === "spawn_enoent"
+  ) {
+    return "The local connector could not start the attachment command. Check that its shell is installed, restart the connector from an existing folder, and try the attachment again.";
+  }
+  // Only a few E2B URL failures can probe disk space. Another file in the
+  // same batch can confirm disk exhaustion even when the first write could not.
+  const reason =
+    primaryFailure?.reason === "attachment_write_failed" &&
+    primaryFailure.kind === "url" &&
+    primaryFailure.phase === "transfer" &&
+    primaryFailure.sandboxProvider === "e2b" &&
+    result.failureDetails?.some(
+      (failure) =>
+        failure.reason === "attachment_disk_full" &&
+        failure.kind === "url" &&
+        failure.phase === "transfer" &&
+        failure.sandboxProvider === "e2b",
+    )
+      ? "attachment_disk_full"
+      : primaryFailure?.reason;
   switch (reason) {
     case "local_command_no_response":
       return "The selected computer stopped responding while preparing the attachment. Reconnect it in Remote Control, then try again.";

@@ -2094,6 +2094,249 @@ describe("native auth frontend state on authentication stops", () => {
     }
   });
 
+  describe("heartbeat auth settlement offer", () => {
+    const SETTLEMENT_EVENT = "desktop_bridge_heartbeat_auth_settlement";
+    const LIFECYCLE = {
+      launchId: "0123456789abcdef0123456789abcdef",
+      previousExit: "clean",
+      previousWebProcessTermination: "none",
+      pageGeneration: 3,
+      webProcessTermination: "none",
+    };
+    const heartbeatError = () =>
+      Object.assign(
+        new Error(
+          "[CONVEX M(localSandbox:heartbeatDesktop)] [Request ID: 0123456789abcdef] Server Error: private-token-canary",
+        ),
+        UNAUTHORIZED,
+      );
+    const settlementCaptures = () =>
+      jest
+        .mocked(captureQueuedAuthenticatedEvent)
+        .mock.calls.map(([capture]) => capture)
+        .filter(({ event }) => event === SETTLEMENT_EVENT);
+
+    // One exact heartbeat auth stop; returns the offered report, if any.
+    async function heartbeatAuthStop({
+      requestProvider = "token_recovery",
+      stopFrontend = "owner_present_convex_loading",
+    }: { requestProvider?: string; stopFrontend?: string } = {}) {
+      let provider = "ready";
+      let frontend = "owner_present_convex_authenticated";
+      const onTerminated = jest.fn();
+      const observeHeartbeatAuthSettlement = jest.fn();
+      const config = buildConfig({
+        onTerminated,
+        observeHeartbeatAuthSettlement,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      provider = requestProvider;
+      frontend = "owner_present_convex_loading";
+      const rejectCallback = await invokePendingCallback("heartbeat", config);
+      frontend = stopFrontend;
+      await rejectCallback(heartbeatError());
+      return { bridge, config, onTerminated, observeHeartbeatAuthSettlement };
+    }
+
+    let original: typeof mockInvokeHandler;
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      original = mockInvokeHandler;
+      mockInvokeHandler = async (cmd, args) => {
+        if (cmd === "plugin:app|version") return "0.0.81";
+        if (cmd === "get_desktop_os_info")
+          return {
+            platform: "linux",
+            arch: "x64",
+            release: "6.8.0",
+            hostname: "qa-host",
+            lifecycle: LIFECYCLE,
+          };
+        return original(cmd, args);
+      };
+    });
+    afterEach(() => {
+      mockInvokeHandler = original;
+      jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-456");
+      jest.useRealTimers();
+      jest.mocked(console.warn).mockRestore();
+    });
+
+    it.each(["token_recovery", "authkit_loading_and_token_recovery"])(
+      "offers once after the unchanged stop and reports one settlement with existing correlation only (%s)",
+      async (requestProvider) => {
+        const { bridge, config, onTerminated, observeHeartbeatAuthSettlement } =
+          await heartbeatAuthStop({ requestProvider });
+        try {
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(authStopCapture("heartbeat")).toMatchObject({
+            reason: "heartbeat_unauthenticated",
+            convex_function: "localSandbox:heartbeatDesktop",
+            convex_request_id: "0123456789abcdef",
+            native_auth_request_provider_state: requestProvider,
+            native_auth_frontend_state: "owner_present_convex_loading",
+          });
+          // Offered only after the existing stop completed.
+          expect(observeHeartbeatAuthSettlement).toHaveBeenCalledTimes(1);
+          expect(
+            observeHeartbeatAuthSettlement.mock.invocationCallOrder[0],
+          ).toBeGreaterThan(onTerminated.mock.invocationCallOrder[0]);
+          expect(settlementCaptures()).toEqual([]);
+
+          const report = observeHeartbeatAuthSettlement.mock.calls[0][0];
+          await jest.advanceTimersByTimeAsync(4_000);
+          report("authenticated");
+          report("unauthenticated");
+          expect(settlementCaptures()).toEqual([
+            {
+              event: SETTLEMENT_EVENT,
+              dedupeKey: "conn-123",
+              properties: {
+                connectionId: "conn-123",
+                version: 1,
+                outcome: "authenticated",
+                latency: "1s_5s",
+                convex_request_id: "0123456789abcdef",
+                native_launch_id: LIFECYCLE.launchId,
+                native_page_generation: 3,
+              },
+            },
+          ]);
+          expect(JSON.stringify(settlementCaptures())).not.toContain("canary");
+          // The stop itself is unchanged: no restart, heartbeat or second stop.
+          const heartbeats = config.heartbeatDesktop.mock.calls.length;
+          await jest.advanceTimersByTimeAsync(
+            LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS * 4,
+          );
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(heartbeats);
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(bridge.getConnectionId()).toBeNull();
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("omits latency when the owner's window closed unsettled", async () => {
+      const { bridge, observeHeartbeatAuthSettlement } =
+        await heartbeatAuthStop();
+      try {
+        observeHeartbeatAuthSettlement.mock.calls[0][0]("unsettled");
+        expect(settlementCaptures()).toEqual([
+          expect.objectContaining({
+            properties: expect.not.objectContaining({
+              latency: expect.anything(),
+            }),
+          }),
+        ]);
+        expect(settlementCaptures()[0].properties).toMatchObject({
+          outcome: "unsettled",
+        });
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("reports nothing once the analytics owner changed after the stop", async () => {
+      const { bridge, observeHeartbeatAuthSettlement } =
+        await heartbeatAuthStop();
+      try {
+        jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-789");
+        observeHeartbeatAuthSettlement.mock.calls[0][0]("authenticated");
+        expect(settlementCaptures()).toEqual([]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each([
+      ["invoked outside token recovery", { requestProvider: "ready" }],
+      [
+        "invoked during AuthKit loading only",
+        { requestProvider: "authkit_loading" },
+      ],
+      [
+        "already authenticated at the stop",
+        { stopFrontend: "owner_present_convex_authenticated" },
+      ],
+      [
+        "already unauthenticated at the stop",
+        { stopFrontend: "owner_present_convex_unauthenticated" },
+      ],
+      ["signed out at the stop", { stopFrontend: "owner_absent" }],
+    ])(
+      "does not offer when %s, leaving the stop unchanged",
+      async (_label, options) => {
+        const { bridge, onTerminated, observeHeartbeatAuthSettlement } =
+          await heartbeatAuthStop(options);
+        try {
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(authStopCapture("heartbeat")).toMatchObject({
+            reason: "heartbeat_unauthenticated",
+          });
+          expect(observeHeartbeatAuthSettlement).not.toHaveBeenCalled();
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("does not offer without a permitted analytics owner", async () => {
+      jest.mocked(getPermittedAnalyticsUserId).mockReturnValue(null);
+      const { bridge, onTerminated, observeHeartbeatAuthSettlement } =
+        await heartbeatAuthStop();
+      try {
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(observeHeartbeatAuthSettlement).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("does not offer for the heartbeat's follow-up token callback or a token refresh stop", async () => {
+      const observeHeartbeatAuthSettlement = jest.fn();
+      const onTerminated = jest.fn();
+      const config = buildConfig({
+        onTerminated,
+        observeHeartbeatAuthSettlement,
+        readNativeAuthFrontendState: () => "owner_present_convex_loading",
+        readNativeAuthProviderState: () => "token_recovery",
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        config.heartbeatDesktop.mockResolvedValueOnce({ success: false });
+        (
+          config.refreshCentrifugoTokenDesktop as jest.Mock
+        ).mockRejectedValueOnce(UNAUTHORIZED);
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(authStopCapture("heartbeat")).toMatchObject({
+          convex_function: "localSandbox:refreshCentrifugoTokenDesktop",
+        });
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+
+        await bridge.start();
+        const rejectToken = await invokePendingCallback(
+          "token refresh",
+          config,
+        );
+        await rejectToken(UNAUTHORIZED);
+        expect(authStopCapture("token refresh")).toBeDefined();
+        expect(observeHeartbeatAuthSettlement).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
+
   describe("provider provenance", () => {
     const PROVIDER_STATES = [
       "owner_absent",
@@ -2873,6 +3116,1214 @@ describe("heartbeat backpressure", () => {
       }
     },
   );
+});
+
+describe("heartbeat auth hold", () => {
+  const UNAUTHORIZED = { data: { code: "UNAUTHORIZED" } };
+  type Answer = boolean | "hold";
+  // A gate that answers from `answers` (the last answer repeats). Each "hold"
+  // returns a wake the test resolves, as the owner's auth commit would.
+  function heartbeatGate(...answers: Answer[]) {
+    const wakes: Array<() => void> = [];
+    const asks: Array<{ signal: AbortSignal; previouslyDeferred: boolean }> =
+      [];
+    const gate = jest.fn((signal: AbortSignal, previouslyDeferred: boolean) => {
+      asks.push({ signal, previouslyDeferred });
+      const answer = answers.length > 1 ? answers.shift()! : answers[0];
+      if (answer !== "hold") return answer;
+      return new Promise<void>((resolve) => wakes.push(resolve));
+    });
+    const wakeLatest = () => wakes.at(-1)!();
+    return { gate, asks, wakeLatest };
+  }
+  const holdEvents = () =>
+    jest
+      .mocked(captureAuthenticatedEvent)
+      .mock.calls.filter(
+        ([, properties]) => properties?.source === "heartbeat_auth_hold",
+      )
+      .map(([event, properties]) => ({
+        event,
+        state: properties?.state,
+        holdEnd: properties?.holdEnd,
+      }));
+  const flushAsync = () => jest.advanceTimersByTimeAsync(0);
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  describe("deadline snapshot", () => {
+    const holdStop = () =>
+      jest
+        .mocked(captureAuthenticatedEvent)
+        .mock.calls.find(
+          ([, properties]) => properties?.source === "heartbeat_auth_hold",
+        )?.[1] as Record<string, unknown> | undefined;
+    const snapshotKeys = (properties: Record<string, unknown> | undefined) =>
+      Object.keys(properties ?? {}).filter((key) =>
+        key.startsWith("hold_deadline_"),
+      );
+
+    it("reads the owner-fenced state once at the deadline stop, without sending the held heartbeat", async () => {
+      const onTerminated = jest.fn();
+      const { gate } = heartbeatGate(true, "hold");
+      const attempt = { private: "private-attempt-canary" };
+      // State at hold entry: our token recovery holds Convex in loading.
+      const frontend = "owner_present_convex_loading";
+      let provider: unknown = "token_recovery";
+      let decision: unknown = {
+        mode: "recovery",
+        outcome: "pending",
+        result: "pending",
+        age: "lt_1s",
+        context: "same",
+        attempt,
+      };
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => frontend);
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readHeartbeatAuthHoldFrontendState,
+        readNativeAuthProviderState: () => provider,
+        readNativeAuthTokenDecision: () => decision,
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(gate).toHaveBeenCalledTimes(2);
+        // State near the deadline differs from entry.
+        provider = "ready";
+        decision = {
+          mode: "recovery",
+          outcome: "null",
+          result: "no_result",
+          age: "lt_1m",
+          context: "superseded",
+          attempt: {},
+        };
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+        );
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(readHeartbeatAuthHoldFrontendState).toHaveBeenCalledTimes(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        const properties = holdStop();
+        expect(properties).toEqual(
+          expect.objectContaining({
+            state: "disconnected",
+            reason: "heartbeat_auth_hold_exhausted",
+            holdEnd: "deadline",
+            hold_deadline_snapshot_version: 1,
+            hold_deadline_frontend_state: "owner_present_convex_loading",
+            hold_deadline_provider_state: "ready",
+            hold_deadline_token_mode: "recovery",
+            hold_deadline_token_outcome: "null",
+            hold_deadline_token_result: "no_result",
+            hold_deadline_token_age: "lt_1m",
+            hold_deadline_token_context: "superseded",
+          }),
+        );
+        expect(snapshotKeys(properties)).toHaveLength(8);
+        // Never attributed to a backend call: none was invoked.
+        expect(
+          Object.keys(properties ?? {}).filter(
+            (key) =>
+              key.startsWith("native_auth_") ||
+              key === "convex_function" ||
+              key === "convex_request_id",
+          ),
+        ).toEqual([]);
+        expect(JSON.stringify(properties)).not.toContain("private-attempt");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        expect(config.refreshCentrifugoTokenDesktop).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("keeps closed values only, reporting a malformed read as unavailable", async () => {
+      const { gate } = heartbeatGate(true, "hold");
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        readHeartbeatAuthHoldFrontendState: () => "user-a@example.com",
+        readNativeAuthProviderState: () => {
+          throw new Error("provider read failed");
+        },
+        readNativeAuthTokenDecision: () => ({ mode: "secret" }),
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(holdStop()).toEqual(
+          expect.objectContaining({
+            holdEnd: "deadline",
+            hold_deadline_snapshot_version: 1,
+            hold_deadline_frontend_state: "unavailable",
+            hold_deadline_provider_state: "unavailable",
+            hold_deadline_token_mode: "unavailable",
+            hold_deadline_token_outcome: "unavailable",
+            hold_deadline_token_result: "unavailable",
+            hold_deadline_token_age: "unavailable",
+            hold_deadline_token_context: "unavailable",
+          }),
+        );
+        expect(JSON.stringify(holdStop())).not.toMatch(/example|secret/);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each<[string, () => unknown]>([
+      [
+        "the hold no longer belongs to its owner and generation",
+        () => undefined,
+      ],
+      [
+        "the fenced read fails",
+        () => {
+          throw new Error("fence failed");
+        },
+      ],
+    ])(
+      "omits the snapshot and still stops at the deadline when %s",
+      async (_label, readHeartbeatAuthHoldFrontendState) => {
+        const onTerminated = jest.fn();
+        const { gate } = heartbeatGate(true, "hold");
+        const readTokenDecision = jest.fn(() => undefined);
+        const config = buildConfig({
+          heartbeatAuthGate: gate,
+          onTerminated,
+          readHeartbeatAuthHoldFrontendState,
+          readNativeAuthTokenDecision: readTokenDecision,
+        });
+        const bridge = new DesktopSandboxBridge(config);
+        try {
+          await bridge.start();
+          readTokenDecision.mockClear();
+          await jest.advanceTimersByTimeAsync(
+            2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(holdStop()).toEqual(
+            expect.objectContaining({ holdEnd: "deadline" }),
+          );
+          expect(snapshotKeys(holdStop())).toEqual([]);
+          // No unfenced provider or token read is attributed to the stop.
+          expect(readTokenDecision).not.toHaveBeenCalled();
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it.each<[string, boolean]>([
+      ["a healthy resume", true],
+      ["an auth-ended stop", false],
+    ])("never reads or reports a snapshot for %s", async (_label, answer) => {
+      const readHeartbeatAuthHoldFrontendState = jest.fn(
+        () => "owner_present_convex_loading",
+      );
+      const { gate, wakeLatest } = heartbeatGate(true, "hold", answer);
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        readHeartbeatAuthHoldFrontendState,
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        wakeLatest();
+        await flushAsync();
+        const event = holdStop();
+        expect([event?.state, event?.holdEnd]).toEqual(
+          answer ? ["connected", undefined] : ["disconnected", "auth_ended"],
+        );
+        expect(
+          jest
+            .mocked(captureAuthenticatedEvent)
+            .mock.calls.flatMap(([, properties]) =>
+              snapshotKeys(properties as Record<string, unknown>),
+            ),
+        ).toEqual([]);
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
+
+  it("sends every interval when the gate allows, without holding", async () => {
+    const { gate, asks } = heartbeatGate(true);
+    const config = buildConfig({ heartbeatAuthGate: gate });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(
+        3 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(4);
+      expect(asks.every((ask) => !ask.previouslyDeferred)).toBe(true);
+      expect(holdEvents()).toEqual([]);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("resumes the held heartbeat on the same connection as soon as auth recovers, without a backlog", async () => {
+    const onTerminated = jest.fn();
+    // Startup heartbeat sends; the next one is held across a still-loading
+    // wake (provider ready, Convex awaiting the token acknowledgement).
+    const { gate, asks, wakeLatest } = heartbeatGate(
+      true,
+      "hold",
+      "hold",
+      true,
+    );
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+
+      wakeLatest();
+      await flushAsync();
+      expect(asks.map((ask) => ask.previouslyDeferred)).toEqual([
+        false,
+        false,
+        true,
+      ]);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+
+      // An interval tick while held neither sends nor asks again.
+      await jest.advanceTimersByTimeAsync(
+        LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1_000,
+      );
+      expect(gate).toHaveBeenCalledTimes(3);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+
+      wakeLatest();
+      await flushAsync();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      expect(config.heartbeatDesktop).toHaveBeenLastCalledWith({
+        connectionId: "conn-123",
+      });
+      expect(bridge.getConnectionId()).toBe("conn-123");
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(holdEvents()).toEqual([
+        {
+          event: "desktop_bridge_relay_state_changed",
+          state: "connected",
+          holdEnd: undefined,
+        },
+      ]);
+
+      // The next tick is an ordinary heartbeat, not a drained backlog.
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+      expect(asks.at(-1)?.previouslyDeferred).toBe(false);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("stops unsent as unauthenticated one interval after the first deferral", async () => {
+    const onTerminated = jest.fn();
+    const { gate, asks } = heartbeatGate(true, "hold");
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(asks).toHaveLength(2);
+      await jest.advanceTimersByTimeAsync(
+        LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+      );
+      expect(onTerminated).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(onTerminated).toHaveBeenCalledTimes(1);
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(bridge.getConnectionId()).toBeNull();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      // The owner's pending waiter is detached.
+      expect(asks[1].signal.aborted).toBe(true);
+      expect(holdEvents()).toEqual([
+        {
+          event: "desktop_bridge_relay_state_changed",
+          state: "disconnected",
+          holdEnd: "deadline",
+        },
+      ]);
+      // No auth response is reported for a request that was never sent.
+      expect(
+        jest
+          .mocked(captureAuthenticatedEvent)
+          .mock.calls.some(
+            ([, properties]) =>
+              properties?.reason === "heartbeat_unauthenticated" ||
+              properties?.convex_request_id !== undefined,
+          ),
+      ).toBe(false);
+      await jest.advanceTimersByTimeAsync(
+        5 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      expect(onTerminated).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("does not send a recovered heartbeat whose wake arrives after the deadline", async () => {
+    const onTerminated = jest.fn();
+    const { gate, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      // A suspended webview: wall time passed, but the timer has not run.
+      jest.setSystemTime(Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      wakeLatest();
+      await flushAsync();
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+      expect(gate).toHaveBeenCalledTimes(2);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it.each([false, true])(
+    "stops unsent when the held session's auth ends (waiter rejected: %s)",
+    async (rejectWaiter) => {
+      const onTerminated = jest.fn();
+      const { gate, wakeLatest } = heartbeatGate(true, "hold", false);
+      if (rejectWaiter) {
+        gate.mockReturnValueOnce(true).mockImplementationOnce(async () => {
+          throw new Error("Auth waiter failed");
+        });
+      }
+      const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        if (!rejectWaiter) wakeLatest();
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        expect(holdEvents()).toEqual([
+          expect.objectContaining({
+            state: "disconnected",
+            holdEnd: "auth_ended",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    },
+  );
+
+  it("keeps a real UNAUTHORIZED rejection after resuming terminal, without retrying", async () => {
+    const onTerminated = jest.fn();
+    const { gate, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      config.heartbeatDesktop.mockRejectedValueOnce(UNAUTHORIZED);
+      wakeLatest();
+      await flushAsync();
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      expect(onTerminated).toHaveBeenCalledTimes(1);
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(
+        jest
+          .mocked(captureAuthenticatedEvent)
+          .mock.calls.some(
+            ([, properties]) =>
+              properties?.reason === "heartbeat_unauthenticated",
+          ),
+      ).toBe(true);
+      await jest.advanceTimersByTimeAsync(
+        3 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      expect(gate).toHaveBeenCalledTimes(3);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("aborts the hold synchronously at stop, and a late wake cannot send", async () => {
+    const onTerminated = jest.fn();
+    const { gate, asks, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    await bridge.start();
+    await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+    const stopped = bridge.stop();
+    expect(asks[1].signal.aborted).toBe(true);
+    await stopped;
+    wakeLatest();
+    await jest.advanceTimersByTimeAsync(
+      2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+    );
+    expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+    expect(gate).toHaveBeenCalledTimes(2);
+    expect(onTerminated).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("does not let a stale hold send, stop or block a restarted connection", async () => {
+    const onTerminated = jest.fn();
+    const { gate, asks, wakeLatest } = heartbeatGate(true, "hold", true);
+    const config = buildConfig({ heartbeatAuthGate: gate, onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      const staleWake = wakeLatest;
+      const staleSignal = asks[1].signal;
+      await bridge.stop();
+      config.connectDesktop.mockResolvedValueOnce({
+        connectionId: "conn-new",
+        centrifugoToken: createTestJwt("user-456"),
+        centrifugoWsUrl: "ws://localhost:8000/connection/websocket",
+      });
+      await bridge.start();
+      expect(staleSignal.aborted).toBe(true);
+      expect(config.heartbeatDesktop).toHaveBeenLastCalledWith({
+        connectionId: "conn-new",
+      });
+      staleWake();
+      // The full old deadline passes without stopping the replacement.
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-new");
+      expect(
+        config.heartbeatDesktop.mock.calls.map(([args]) => args.connectionId),
+      ).toEqual(["conn-123", "conn-new", "conn-new"]);
+    } finally {
+      await bridge.stop();
+    }
+  });
+  describe("after a heartbeat auth rejection during token recovery", () => {
+    const AUTHENTICATED = "owner_present_convex_authenticated";
+    const LOADING = "owner_present_convex_loading";
+    const UNAUTHENTICATED = "owner_present_convex_unauthenticated";
+    const rejection = () =>
+      Object.assign(
+        new Error(
+          "[CONVEX M(localSandbox:heartbeatDesktop)] [Request ID: 0123456789abcdef] Server Error",
+        ),
+        UNAUTHORIZED,
+      );
+    let frontend: string;
+    let provider: string;
+    let owner: string;
+    let probeAnswer: (() => boolean) | undefined;
+
+    // The owner's gate contract, driven by the committed state: hold first
+    // asks only during our token recovery; once held, resume only for the same
+    // owner committed authenticated, and end on unauthenticated or a new owner.
+    function stateGate() {
+      const waiters: Array<() => void> = [];
+      const asks: Array<{ signal: AbortSignal; previouslyDeferred: boolean }> =
+        [];
+      const gate = jest.fn(
+        (
+          signal: AbortSignal,
+          previouslyDeferred: boolean,
+        ): boolean | Promise<void> => {
+          asks.push({ signal, previouslyDeferred });
+          if (!previouslyDeferred) {
+            if (frontend !== LOADING || provider !== "token_recovery")
+              return true;
+            if (probeAnswer) return probeAnswer();
+          } else {
+            if (owner !== "user-1" || frontend === UNAUTHENTICATED)
+              return false;
+            if (frontend === AUTHENTICATED) return true;
+          }
+          return new Promise<void>((resolve) => waiters.push(resolve));
+        },
+      );
+      // A committed auth/owner change wakes every pending waiter.
+      const commit = (nextFrontend: string, nextProvider = "ready") => {
+        frontend = nextFrontend;
+        provider = nextProvider;
+        for (const wake of waiters.splice(0)) wake();
+      };
+      return { gate, asks, commit };
+    }
+
+    // Invokes the second heartbeat while committed authenticated with the
+    // provider ready; our token recovery then holds Convex in loading before
+    // the backend's UNAUTHORIZED reaches the catch.
+    async function rejectedDuringRecovery(
+      overrides: Record<string, unknown> = {},
+      {
+        requestFrontend = AUTHENTICATED,
+        requestProvider = "ready",
+        stopFrontend = LOADING,
+        stopProvider = "token_recovery",
+      } = {},
+    ) {
+      frontend = requestFrontend;
+      provider = requestProvider;
+      const onTerminated = jest.fn();
+      const { gate, asks, commit } = stateGate();
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+        ...overrides,
+      });
+      let rejectPending!: (reason: unknown) => void;
+      config.heartbeatDesktop
+        .mockResolvedValueOnce({ success: true })
+        .mockReturnValueOnce(
+          new Promise((_resolve, reject) => {
+            rejectPending = reject;
+          }),
+        );
+      const bridge = new DesktopSandboxBridge(config);
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1_000);
+      frontend = stopFrontend;
+      provider = stopProvider;
+      rejectPending(rejection());
+      await flushAsync();
+      return { bridge, config, onTerminated, gate, asks, commit };
+    }
+
+    const heartbeatStops = () =>
+      jest
+        .mocked(captureAuthenticatedEvent)
+        .mock.calls.filter(
+          ([event, properties]) =>
+            event === "desktop_bridge_relay_state_changed" &&
+            properties?.reason === "heartbeat_unauthenticated",
+        )
+        .map(([, properties]) => properties);
+    const connectionIds = (config: ReturnType<typeof buildConfig>) =>
+      config.heartbeatDesktop.mock.calls.map(([args]) => args.connectionId);
+
+    beforeEach(() => {
+      owner = "user-1";
+      probeAnswer = undefined;
+    });
+
+    it("defers the stop unsent and reissues once on the same connection after Convex settles authenticated", async () => {
+      const { bridge, config, onTerminated, gate, asks, commit } =
+        await rejectedDuringRecovery();
+      try {
+        // The rejection probed the gate's initial wait and did not stop.
+        expect(asks.map((ask) => ask.previouslyDeferred)).toEqual([
+          false,
+          false,
+          false,
+        ]);
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(bridge.getConnectionId()).toBe("conn-123");
+        expect(heartbeatStops()).toEqual([]);
+
+        // Still recovering: a wake neither sends nor stops.
+        commit(LOADING, "token_recovery");
+        await flushAsync();
+        expect(asks.at(-1)?.previouslyDeferred).toBe(true);
+        // An interval tick while held neither sends nor asks again.
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1_000,
+        );
+        expect(gate).toHaveBeenCalledTimes(4);
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(connectionIds(config)).toEqual([
+          "conn-123",
+          "conn-123",
+          "conn-123",
+        ]);
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(bridge.getConnectionId()).toBe("conn-123");
+        expect(heartbeatStops()).toEqual([]);
+        const recovered = jest
+          .mocked(captureAuthenticatedEvent)
+          .mock.calls.filter(
+            ([, properties]) => properties?.source === "heartbeat_auth_retry",
+          );
+        expect(recovered).toHaveLength(1);
+        expect(recovered[0][1]).toMatchObject({
+          state: "connected",
+        });
+        expect(recovered[0][1]).not.toHaveProperty("convex_request_id");
+
+        // The next tick is one ordinary heartbeat, not a drained backlog.
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(4);
+        expect(asks.at(-1)?.previouslyDeferred).toBe(false);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("rejects new host work until Convex accepts the recovery heartbeat", async () => {
+      const { bridge, config, commit } = await rejectedDuringRecovery();
+      try {
+        const original = mockInvokeHandler;
+        const nativeWork = jest.fn();
+        mockInvokeHandler = async (cmd, args) => {
+          if (
+            cmd === "execute_stream_command" ||
+            cmd === "desktop_file_request"
+          ) {
+            nativeWork(cmd);
+          }
+          return original(cmd, args);
+        };
+        const deliver = (data: Record<string, unknown>) =>
+          getPublicationHandler()({
+            data: { ...data, targetConnectionId: "conn-123" },
+          });
+        const command = (commandId: string) =>
+          deliver({ type: "command", commandId, command: "printf QA" });
+
+        command("while-loading");
+        deliver({
+          type: "file_stat",
+          requestId: "while-loading-file",
+          path: ".",
+        });
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "error",
+            commandId: "while-loading",
+          }),
+        );
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "file_error",
+            requestId: "while-loading-file",
+          }),
+        );
+
+        let accept!: (value: { success: boolean }) => void;
+        config.heartbeatDesktop.mockReturnValueOnce(
+          new Promise((resolve) => {
+            accept = resolve;
+          }),
+        );
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+        command("while-retry-pending");
+        deliver({ type: "command_cancel", commandId: "already-finished" });
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "command_cancel_result",
+            commandId: "already-finished",
+            canceled: true,
+          }),
+        );
+
+        accept({ success: true });
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        command("after-retry");
+        await flushAsync();
+        expect(nativeWork.mock.calls).toEqual([["execute_stream_command"]]);
+        expect(bridge.getConnectionId()).toBe("conn-123");
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("rejects a command received during recovery even if its reply subscription becomes ready later", async () => {
+      const { bridge, commit } = await rejectedDuringRecovery();
+      try {
+        const original = mockInvokeHandler;
+        const nativeWork = jest.fn();
+        mockInvokeHandler = async (cmd, args) => {
+          if (cmd === "execute_stream_command") nativeWork();
+          return original(cmd, args);
+        };
+        let ready!: () => void;
+        const operation = {
+          ...mockSubscription,
+          on: jest.fn(),
+          publish: jest.fn().mockResolvedValue(undefined),
+          ready: jest.fn().mockReturnValue(
+            new Promise<void>((resolve) => {
+              ready = resolve;
+            }),
+          ),
+        };
+        mockClient.newSubscription.mockReturnValueOnce(operation);
+        getPublicationHandler()({
+          data: {
+            type: "command",
+            commandId: "late-reply-channel",
+            command: "printf QA",
+            operationChannel: true,
+            targetConnectionId: "conn-123",
+          },
+        });
+        commit(AUTHENTICATED);
+        await flushAsync();
+        ready();
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(operation.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "error",
+            commandId: "late-reply-channel",
+          }),
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("never replays PTY input buffered while awaiting authenticated heartbeat", async () => {
+      const { bridge, commit } = await rejectedDuringRecovery();
+      try {
+        const original = mockInvokeHandler;
+        const nativeWork = jest.fn();
+        mockInvokeHandler = async (cmd, args) => {
+          if (cmd === "execute_pty_create" || cmd === "execute_pty_input") {
+            nativeWork(cmd);
+            return { pid: 123, session_id: "late-pty" };
+          }
+          return original(cmd, args);
+        };
+        let ready!: () => void;
+        const operation = {
+          ...mockSubscription,
+          on: jest.fn(),
+          publish: jest.fn().mockResolvedValue(undefined),
+          ready: jest.fn().mockReturnValue(
+            new Promise<void>((resolve) => {
+              ready = resolve;
+            }),
+          ),
+        };
+        mockClient.newSubscription.mockReturnValueOnce(operation);
+        getPublicationHandler()({
+          data: {
+            type: "pty_create",
+            sessionId: "late-pty",
+            command: "printf QA",
+            operationChannel: true,
+            targetConnectionId: "conn-123",
+          },
+        });
+        const [, deliverControl] = operation.on.mock.calls.find(
+          ([event]) => event === "publication",
+        )!;
+        deliverControl({
+          data: {
+            type: "pty_input",
+            sessionId: "late-pty",
+            data: "QA",
+            targetConnectionId: "conn-123",
+          },
+        });
+        commit(AUTHENTICATED);
+        await flushAsync();
+        ready();
+        await flushAsync();
+        expect(nativeWork).not.toHaveBeenCalled();
+        expect(operation.publish).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "pty_error", sessionId: "late-pty" }),
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each(["UNAUTHORIZED again", "success: false"])(
+      "never reissues twice: a reissue answered %s stays terminal",
+      async (outcome) => {
+        const { bridge, config, onTerminated, gate, commit } =
+          await rejectedDuringRecovery();
+        try {
+          let settleReissue!: (outcome: "reject" | "resolve") => void;
+          config.heartbeatDesktop.mockReturnValueOnce(
+            new Promise((resolve, reject) => {
+              settleReissue = (how) =>
+                how === "reject"
+                  ? reject(rejection())
+                  : resolve({ success: false });
+            }),
+          );
+          commit(AUTHENTICATED);
+          await flushAsync();
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+          const asked = gate.mock.calls.length;
+          // The same recovery race again: it must not open another hold.
+          frontend = LOADING;
+          provider = "token_recovery";
+          settleReissue(
+            outcome === "UNAUTHORIZED again" ? "reject" : "resolve",
+          );
+          await flushAsync();
+
+          if (outcome === "UNAUTHORIZED again") {
+            expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+            expect(heartbeatStops()).toEqual([
+              expect.objectContaining({
+                source: "heartbeat_auth_retry",
+                native_auth_request_frontend_state: AUTHENTICATED,
+                native_auth_frontend_state: LOADING,
+                native_auth_provider_state: "token_recovery",
+              }),
+            ]);
+            expect(heartbeatStops()[0]).not.toHaveProperty("holdEnd");
+          } else {
+            expect(onTerminated).toHaveBeenCalledWith("connection_inactive");
+          }
+          expect(onTerminated).toHaveBeenCalledTimes(1);
+          expect(gate).toHaveBeenCalledTimes(asked);
+          expect(bridge.getConnectionId()).toBeNull();
+          await jest.advanceTimersByTimeAsync(
+            3 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(3);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("stops unsent as the original rejection one interval after it arrived", async () => {
+      const { bridge, config, onTerminated, asks } =
+        await rejectedDuringRecovery();
+      try {
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(onTerminated).toHaveBeenCalledTimes(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(asks.at(-1)?.signal.aborted).toBe(true);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({
+            convex_function: "localSandbox:heartbeatDesktop",
+            convex_request_id: "0123456789abcdef",
+            native_auth_request_frontend_state: AUTHENTICATED,
+            native_auth_request_provider_state: "ready",
+            native_auth_frontend_state: LOADING,
+            native_auth_provider_state: "token_recovery",
+            source: "heartbeat_auth_retry",
+            holdEnd: "deadline",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("keeps the original timeout when a clock rollback wakes a pending hold", async () => {
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery();
+      try {
+        const elapsed = 10_000;
+        await jest.advanceTimersByTimeAsync(elapsed);
+        jest.setSystemTime(Date.now() - 60 * 60 * 1_000);
+        commit(LOADING, "token_recovery");
+        await flushAsync();
+
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - elapsed - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({ holdEnd: "deadline" }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("does not reissue when the authenticated commit wakes it after the deadline", async () => {
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery();
+      try {
+        // A suspended webview: wall time passed, but the timer has not run.
+        jest.setSystemTime(Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({ holdEnd: "deadline" }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each([
+      ["Convex settles unauthenticated", () => UNAUTHENTICATED, "user-1"],
+      ["another account commits", () => AUTHENTICATED, "user-2"],
+    ])("stays terminal unsent when %s", async (_label, next, nextOwner) => {
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery();
+      try {
+        owner = nextOwner;
+        commit(next());
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({
+            source: "heartbeat_auth_retry",
+            holdEnd: "auth_ended",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("lets stop abort the deferral synchronously, and a restart is not sent to or stopped by it", async () => {
+      const { bridge, config, onTerminated, asks, commit } =
+        await rejectedDuringRecovery();
+      try {
+        const probe = asks.at(-1)!;
+        const stopped = bridge.stop();
+        expect(probe.signal.aborted).toBe(true);
+        await stopped;
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+
+        config.connectDesktop.mockResolvedValueOnce({
+          connectionId: "conn-new",
+          centrifugoToken: createTestJwt("user-456"),
+          centrifugoWsUrl: "ws://localhost:8000/connection/websocket",
+        });
+        await bridge.start();
+        // The full old deadline passes without stopping the replacement.
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(bridge.getConnectionId()).toBe("conn-new");
+        expect(connectionIds(config)).toEqual([
+          "conn-123",
+          "conn-123",
+          "conn-new",
+          "conn-new",
+        ]);
+        expect(heartbeatStops()).toEqual([]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each([
+      ["the gate answers true", { probe: () => true }, 3],
+      ["the gate answers false", { probe: () => false }, 3],
+      [
+        "the gate faults",
+        {
+          probe: () => {
+            throw new Error("gate fault");
+          },
+        },
+        3,
+      ],
+      ["there is no gate", { noGate: true }, 0],
+      [
+        "Convex was not committed authenticated at invocation",
+        {
+          request: {
+            requestFrontend: LOADING,
+            requestProvider: "authkit_loading",
+          },
+        },
+        2,
+      ],
+      [
+        "the provider was not ready at invocation",
+        { request: { requestProvider: "authkit_loading" } },
+        2,
+      ],
+      [
+        "Convex already settled unauthenticated (terminal evidence)",
+        { request: { stopFrontend: UNAUTHENTICATED, stopProvider: "ready" } },
+        2,
+      ],
+      [
+        "AuthKit is also loading at the rejection",
+        { request: { stopProvider: "authkit_loading_and_token_recovery" } },
+        2,
+      ],
+    ] as const)(
+      "keeps the existing immediate stop when %s",
+      async (_label, options, gateAsks) => {
+        if ("probe" in options) probeAnswer = options.probe;
+        const { bridge, config, onTerminated, gate } =
+          await rejectedDuringRecovery(
+            "noGate" in options ? { heartbeatAuthGate: undefined } : {},
+            "request" in options ? options.request : {},
+          );
+        try {
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          expect(bridge.getConnectionId()).toBeNull();
+          expect(gate).toHaveBeenCalledTimes(gateAsks);
+          expect(heartbeatStops()).toHaveLength(1);
+          expect(heartbeatStops()[0]).not.toHaveProperty(
+            "source",
+            "heartbeat_auth_retry",
+          );
+          await jest.advanceTimersByTimeAsync(
+            2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("does not hold again after a pre-send hold", async () => {
+      // The second heartbeat is held before sending, then sent once Convex
+      // commits authenticated, and is rejected during a new token recovery.
+      frontend = AUTHENTICATED;
+      provider = "ready";
+      const onTerminated = jest.fn();
+      const { gate, asks, commit } = stateGate();
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+      });
+      let rejectPending!: (reason: unknown) => void;
+      config.heartbeatDesktop
+        .mockResolvedValueOnce({ success: true })
+        .mockReturnValueOnce(
+          new Promise((_resolve, reject) => {
+            rejectPending = reject;
+          }),
+        );
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        frontend = LOADING;
+        provider = "token_recovery";
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
+        commit(AUTHENTICATED);
+        await flushAsync();
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        frontend = LOADING;
+        provider = "token_recovery";
+        rejectPending(rejection());
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(asks.map((ask) => ask.previouslyDeferred)).toEqual([
+          false,
+          false,
+          true,
+        ]);
+        expect(heartbeatStops()).toHaveLength(1);
+        expect(heartbeatStops()[0]).not.toHaveProperty(
+          "source",
+          "heartbeat_auth_retry",
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("keeps a follow-up token refresh rejection terminal", async () => {
+      frontend = AUTHENTICATED;
+      provider = "ready";
+      const onTerminated = jest.fn();
+      const { gate } = stateGate();
+      let rejectRefresh!: (reason: unknown) => void;
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        onTerminated,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+        refreshCentrifugoTokenDesktop: jest.fn(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectRefresh = reject;
+            }),
+        ),
+      });
+      config.heartbeatDesktop
+        .mockResolvedValueOnce({ success: true })
+        .mockResolvedValueOnce({ success: false });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        expect(config.refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(1);
+        frontend = LOADING;
+        provider = "token_recovery";
+        rejectRefresh(UNAUTHORIZED);
+        await flushAsync();
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(gate).toHaveBeenCalledTimes(2);
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(heartbeatStops()).toEqual([
+          expect.objectContaining({
+            convex_function: "localSandbox:refreshCentrifugoTokenDesktop",
+          }),
+        ]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
 });
 
 // ── targetConnectionId filtering ──────────────────────────────────────
@@ -4097,7 +5548,10 @@ describe("file_stat receiver diagnostics", () => {
   );
 
   /** Starts with a controlled version lookup; fake timers drive its deadline. */
-  async function startWithLookup(lookup: () => Promise<unknown>) {
+  async function startWithLookup(
+    lookup: () => Promise<unknown>,
+    { atWindowEnd = false } = {},
+  ) {
     mockUseAuthorizedNative = true;
     const original = mockInvokeHandler;
     mockInvokeHandler = (cmd, args) =>
@@ -4110,6 +5564,10 @@ describe("file_stat receiver diagnostics", () => {
     const registeredBeforeDeadline =
       config.connectDesktop.mock.calls.length > 0;
     await jest.advanceTimersByTimeAsync(1);
+    // A timed-out lookup holds startup only to its existing 3s late window;
+    // read past it so the late class is deterministic.
+    if (!registeredBeforeDeadline)
+      await jest.advanceTimersByTimeAsync(atWindowEnd ? 2_500 : 2_501);
     await started;
     // Neither adapter reports a missing command, so no fallback may occur.
     mockInvokeHandler = async (cmd, args) =>
@@ -4181,8 +5639,8 @@ describe("file_stat receiver diagnostics", () => {
       lookup: () => new Promise(() => {}),
       nativeVersionLookup: "timeout",
       deadline: true,
-      // Read inside the late window, before any settlement.
-      late: { nativeVersionLateLookup: "pending" },
+      // Startup already waited out the late window without a settlement.
+      late: { nativeVersionLateLookup: "unresolved" },
       ...authorizedDenial,
     },
   ])(
@@ -4228,45 +5686,62 @@ describe("file_stat receiver diagnostics", () => {
     },
   );
 
-  it("keeps a timeout when the lookup resolves a legacy version late", async () => {
+  it("commits a legacy version from the same late lookup before any selection", async () => {
     jest.useFakeTimers();
-    // Settles after startup, inside the bounded late window. waitFor advances
-    // fake timers while polling, so leave room before the first read.
-    const started = await startWithLookup(
+    mockUseAuthorizedNative = true;
+    const lookup = jest.fn(
       () =>
         new Promise((resolve) => setTimeout(() => resolve("0.0.72"), 2_500)),
     );
+    const original = mockInvokeHandler;
+    mockInvokeHandler = (cmd, args) =>
+      cmd === "plugin:app|version" ? lookup() : original(cmd, args);
+    const config = buildConfig();
+    const bridge = new DesktopSandboxBridge(config);
     try {
-      getPublicationHandler()({ data: statMessage("stat-before-late") });
-      await waitFor(() => expect(fileErrors()).toHaveLength(1));
-      // The late result settles after startup and must not change selection.
-      await jest.advanceTimersByTimeAsync(2_000);
-      getPublicationHandler()({ data: statMessage("stat-after-late") });
-      await waitFor(() => expect(fileErrors()).toHaveLength(2));
+      const started = bridge.start();
+      await jest.advanceTimersByTimeAsync(2_499);
+      // Startup prepares the version before any adapter choice or registration.
+      expect(config.connectDesktop).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await started;
+      expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+      const { invoke } = await import("@tauri-apps/api/core");
+      const startup = (invoke as jest.Mock).mock.calls.map(([cmd]) => cmd);
+      // The legacy probe and OS lookup, never an authorized or new-only one.
+      expect(startup).toContain("desktop_file_request");
+      expect(startup).not.toContain("probe_desktop_file_bridge");
+      expect(startup).not.toContain("get_desktop_os_info");
+      expect(
+        startup.filter((cmd) => String(cmd).startsWith("authorized_")),
+      ).toEqual([]);
+      expect(lookup).toHaveBeenCalledTimes(1);
 
-      // Only the separate late observation reflects the settlement.
-      expect(fileErrors().map((error) => error.receiverDiagnostic)).toEqual([
-        {
+      mockInvokeHandler = async (cmd, args) =>
+        cmd === "desktop_file_request"
+          ? reject("PRIVATE legacy native failure")
+          : original(cmd, args);
+      mockSubscription.publish.mockClear();
+      (invoke as jest.Mock).mockClear();
+      getPublicationHandler()({ data: statMessage("stat-late-legacy") });
+      await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+      // The class still records the 500ms deadline; selection uses the commit.
+      expect(fileErrors()[0]).toEqual({
+        type: "file_error",
+        requestId: "stat-late-legacy",
+        message: "PRIVATE legacy native failure",
+        receiverDiagnostic: {
           version: 1,
           stage: "native_invoke",
-          adapter: "authorized_native",
+          adapter: "published_legacy_native",
           nativeVersionLookup: "timeout",
-          nativeVersionLateLookup: "pending",
         },
-        {
-          version: 1,
-          stage: "native_invoke",
-          adapter: "authorized_native",
-          nativeVersionLookup: "timeout",
-          nativeVersionLateLookup: "resolved_published_legacy",
-        },
-      ]);
-      expect(fileIpc(started.invoke)).toEqual([
-        "authorized_desktop_file_request",
-        "authorized_desktop_file_request",
-      ]);
+      });
+      expect(fileIpc(invoke as jest.Mock)).toEqual(["desktop_file_request"]);
+      expect(lookup).toHaveBeenCalledTimes(1);
     } finally {
-      await started.bridge.stop();
+      await bridge.stop();
       jest.useRealTimers();
     }
   });
@@ -4325,54 +5800,65 @@ describe("file_stat receiver diagnostics", () => {
       name: string;
       settle?: Settle;
       settleAt?: number;
-      readAt: number;
-      late: string;
+      /** When startup registers: the settlement, else the window's end. */
+      registeredAt: number;
+      /** The committed legacy adapter, or the unchanged authorized denial. */
+      legacy?: true;
+      late?: string;
     }>([
       {
         name: "a delayed published 0.0.71",
         settle: resolveWith("0.0.71"),
         settleAt: 1_500,
-        readAt: 2_000,
-        late: "resolved_published_legacy",
+        registeredAt: 1_500,
+        legacy: true,
       },
       {
         name: "a late authorized-capable version",
         settle: resolveWith("0.0.74"),
         settleAt: 1_500,
-        readAt: 2_000,
+        registeredAt: 1_500,
         late: "resolved_other",
       },
       {
-        // Also proves the observer's rejection handler never leaks one.
+        // Also proves neither rejection handler leaks one.
         name: "a late rejection",
         settle: (_resolve, rejectLookup) =>
           rejectLookup(new Error("PRIVATE lookup failure 0.0.71")),
         settleAt: 1_500,
-        readAt: 2_000,
+        registeredAt: 1_500,
         late: "rejected",
+      },
+      {
+        // A malformed answer is not a version and never selects legacy.
+        name: "a late malformed version",
+        settle: resolveWith("0.0.71-PRIVATE"),
+        settleAt: 1_500,
+        registeredAt: 1_500,
+        late: "invalid",
       },
       {
         name: "0.0.71 exactly at the window's end",
         settle: resolveWith("0.0.71"),
         settleAt: 3_000,
-        readAt: 3_500,
-        late: "resolved_published_legacy",
+        registeredAt: 3_000,
+        legacy: true,
       },
       {
         name: "0.0.71 just after the window",
         settle: resolveWith("0.0.71"),
         settleAt: 3_001,
-        readAt: 3_500,
+        registeredAt: 3_000,
         late: "unresolved",
       },
       {
-        name: "a lookup still pending inside the window",
-        readAt: 500,
-        late: "pending",
+        name: "a lookup that never settles",
+        registeredAt: 3_000,
+        late: "unresolved",
       },
     ])(
-      "reports $late for $name without changing startup or selection",
-      async ({ settle, settleAt, readAt, late }) => {
+      "selects from $name within the existing window and never downgrades otherwise",
+      async ({ settle, settleAt, registeredAt, legacy, late }) => {
         jest.useFakeTimers();
         const lookup = jest.fn(
           () =>
@@ -4386,26 +5872,54 @@ describe("file_stat receiver diagnostics", () => {
         const bridge = new DesktopSandboxBridge(config);
         try {
           const started = bridge.start();
-          await jest.advanceTimersByTimeAsync(499);
-          // The original deadline still gates registration.
+          await jest.advanceTimersByTimeAsync(registeredAt - 1);
+          // Never registered before the version is settled or the window ends.
           expect(config.connectDesktop).not.toHaveBeenCalled();
           await jest.advanceTimersByTimeAsync(1);
           await started;
+          const { invoke: startupInvoke } =
+            await import("@tauri-apps/api/core");
+          const startup = (startupInvoke as jest.Mock).mock.calls.map(
+            ([cmd]) => cmd,
+          );
+          // Startup made exactly the IPC its committed adapter allows.
+          expect(startup.includes("probe_desktop_file_bridge")).toBe(!legacy);
+          expect(startup.includes("get_desktop_os_info")).toBe(!legacy);
           expect(config.connectDesktop).toHaveBeenCalledWith(
             expect.objectContaining({
-              capabilities: expect.objectContaining({ files: false }),
+              capabilities: expect.objectContaining({ files: !!legacy }),
+              ...(legacy && {
+                osInfo: expect.objectContaining({ platform: "darwin" }),
+              }),
             }),
           );
           const invoke = await resetObservedCalls();
-          await jest.advanceTimersByTimeAsync(readAt - 500);
+          // Read past the window so no late class can still be pending.
+          await jest.advanceTimersByTimeAsync(3_001 - registeredAt);
 
           getPublicationHandler()({ data: statMessage("stat-acl") });
-          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+          await waitFor(() =>
+            expect(mockSubscription.publish).toHaveBeenCalled(),
+          );
 
-          expect(fileErrors()).toEqual([aclStatError(late)]);
-          // One authorized operation: no downgrade, no re-selection from the
-          // late value, and no new version IPC.
-          expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
+          if (legacy) {
+            // The published binary's own command answers; nothing is denied.
+            expect(fileErrors()).toEqual([]);
+            expect(mockSubscription.publish).toHaveBeenCalledWith(
+              expect.objectContaining({
+                type: "file_stat_result",
+                requestId: "stat-acl",
+              }),
+            );
+            expect(fileIpc(invoke)).toEqual(["desktop_file_request"]);
+          } else {
+            expect(fileErrors()).toEqual([aclStatError(late!)]);
+            // One authorized operation: no downgrade and no repeat.
+            expect(fileIpc(invoke)).toEqual([
+              "authorized_desktop_file_request",
+            ]);
+          }
+          // No new version IPC.
           expect(lookup).toHaveBeenCalledTimes(1);
           expect(
             JSON.stringify(mockSubscription.publish.mock.calls),
@@ -4417,6 +5931,164 @@ describe("file_stat receiver diagnostics", () => {
         }
       },
     );
+
+    it.each([
+      { phase: "before the initial timer", elapsed: 100 },
+      { phase: "after the initial timer", elapsed: 1_500 },
+    ])(
+      "rejects an expired legacy result with delayed callbacks $phase",
+      async ({ elapsed }) => {
+        jest.useFakeTimers();
+        let resolveLookup!: (value: unknown) => void;
+        installAclDenied(
+          () =>
+            new Promise((resolve) => {
+              resolveLookup = resolve;
+            }),
+        );
+        const bridge = new DesktopSandboxBridge(buildConfig());
+        let clock: jest.SpyInstance | undefined;
+        try {
+          const started = bridge.start();
+          await jest.advanceTimersByTimeAsync(elapsed);
+          // Model an IPC completion delivered after the deadline while the
+          // WebView has not yet run the deadline timer callback.
+          clock = jest.spyOn(performance, "now").mockReturnValue(3_001);
+          resolveLookup("0.0.71");
+          await started;
+          const invoke = await resetObservedCalls();
+
+          getPublicationHandler()({ data: statMessage("stat-acl") });
+          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+          expect(fileErrors()).toEqual([aclStatError("unresolved")]);
+          expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
+        } finally {
+          clock?.mockRestore();
+          await bridge.stop();
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it("uses the in-window legacy result when the clock crosses the deadline after settlement", async () => {
+      jest.useFakeTimers();
+      let resolveLookup!: (value: unknown) => void;
+      installAclDenied(
+        () =>
+          new Promise((resolve) => {
+            resolveLookup = resolve;
+          }),
+      );
+      const bridge = new DesktopSandboxBridge(buildConfig());
+      let clock: jest.SpyInstance | undefined;
+      try {
+        const started = bridge.start();
+        await jest.advanceTimersByTimeAsync(1_500);
+        clock = jest
+          .spyOn(performance, "now")
+          .mockReturnValueOnce(2_999.95)
+          .mockReturnValue(3_000.05);
+        resolveLookup("0.0.71");
+        await started;
+        const invoke = await resetObservedCalls();
+
+        getPublicationHandler()({ data: statMessage("stat-acl") });
+        await waitFor(() =>
+          expect(mockSubscription.publish).toHaveBeenCalledWith(
+            expect.objectContaining({
+              type: "file_stat_result",
+              requestId: "stat-acl",
+            }),
+          ),
+        );
+        expect(fileIpc(invoke)).toEqual(["desktop_file_request"]);
+      } finally {
+        clock?.mockRestore();
+        await bridge.stop();
+        jest.useRealTimers();
+      }
+    });
+
+    it("sends the published binary's own terminal command after a late 0.0.71", async () => {
+      jest.useFakeTimers();
+      installAclDenied(
+        () =>
+          new Promise((resolve) => setTimeout(() => resolve("0.0.71"), 1_500)),
+      );
+      const bridge = new DesktopSandboxBridge(buildConfig());
+      try {
+        const started = bridge.start();
+        await jest.advanceTimersByTimeAsync(1_500);
+        await started;
+        const invoke = await resetObservedCalls();
+        mockInvokeHandler = async (cmd) => {
+          if (cmd !== "execute_stream_command")
+            throw new Error(`Command ${cmd} not allowed by ACL`);
+          capturedChannel?.onmessage?.({ type: "exit", exitCode: 0 });
+        };
+        getPublicationHandler()({
+          data: {
+            type: "command",
+            commandId: "late-legacy-command",
+            command: "printf safe",
+            authorizationId: "a".repeat(64),
+            targetConnectionId: "conn-123",
+          },
+        });
+        await waitFor(() =>
+          expect(invoke).toHaveBeenCalledWith(
+            "execute_stream_command",
+            expect.objectContaining({ command: "printf safe" }),
+          ),
+        );
+        expect(
+          invoke.mock.calls
+            .map(([cmd]) => cmd)
+            .filter((cmd) => String(cmd).startsWith("execute_")),
+        ).toEqual(["execute_stream_command"]);
+      } finally {
+        await bridge.stop();
+        jest.useRealTimers();
+      }
+    });
+
+    it("commits nothing when stopped while preparing a timed-out version", async () => {
+      jest.useFakeTimers();
+      let resolveLookup!: (value: unknown) => void;
+      installAclDenied(
+        () =>
+          new Promise((resolve) => {
+            resolveLookup = resolve;
+          }),
+      );
+      const config = buildConfig();
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        const started = bridge.start();
+        const failure = expect(started).rejects.toThrow(
+          "stopped during startup",
+        );
+        await jest.advanceTimersByTimeAsync(1_000);
+        await bridge.stop();
+        resolveLookup("0.0.71");
+        await jest.advanceTimersByTimeAsync(0);
+        await failure;
+        expect(config.connectDesktop).not.toHaveBeenCalled();
+        const { invoke } = await import("@tauri-apps/api/core");
+        // No startup IPC after the version: no OS info, probe or stdin probe.
+        expect(
+          (invoke as jest.Mock).mock.calls
+            .map(([cmd]) => cmd)
+            .filter(
+              (cmd) =>
+                cmd !== "plugin:app|version" && cmd !== "get_environment_id",
+            ),
+        ).toEqual([]);
+      } finally {
+        await bridge.stop();
+        jest.useRealTimers();
+      }
+    });
 
     it("never attributes a stopped start's late version to the next start", async () => {
       jest.useFakeTimers();
@@ -4443,17 +6115,23 @@ describe("file_stat receiver diagnostics", () => {
         await staleFailure;
 
         const current = bridge.start();
-        await jest.advanceTimersByTimeAsync(500);
-        await current;
-        const invoke = await resetObservedCalls();
-        // Inside both calls' windows, but it belongs to the stopped start.
+        await jest.advanceTimersByTimeAsync(1_000);
+        // Inside both calls' windows, while the current start is still
+        // preparing its version, but it belongs to the stopped start.
         resolveStale("0.0.71");
-        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(2_001);
+        await current;
+        const { invoke: startupInvoke } = await import("@tauri-apps/api/core");
+        // The stale answer selected nothing for the current start.
+        expect(
+          (startupInvoke as jest.Mock).mock.calls.map(([cmd]) => cmd),
+        ).toContain("probe_desktop_file_bridge");
+        const invoke = await resetObservedCalls();
 
         getPublicationHandler()({ data: statMessage("stat-acl") });
         await waitFor(() => expect(fileErrors()).toHaveLength(1));
 
-        expect(fileErrors()).toEqual([aclStatError("pending")]);
+        expect(fileErrors()).toEqual([aclStatError("unresolved")]);
         expect(fileIpc(invoke)).toEqual(["authorized_desktop_file_request"]);
         expect(lookup).toHaveBeenCalledTimes(2);
       } finally {
@@ -4469,7 +6147,7 @@ describe("file_stat receiver diagnostics", () => {
       let clock: jest.SpyInstance | undefined;
       try {
         const started = bridge.start();
-        await jest.advanceTimersByTimeAsync(500);
+        await jest.advanceTimersByTimeAsync(3_000);
         await started;
         const invoke = await resetObservedCalls();
         clock = jest.spyOn(performance, "now").mockImplementation(() => {
@@ -4528,7 +6206,9 @@ describe("file_stat receiver diagnostics", () => {
         const bridge = new DesktopSandboxBridge(buildConfig());
         const t0 = performance.now();
         const started = bridge.start();
-        await jest.advanceTimersByTimeAsync(500);
+        // An unsettled lookup returns from startup exactly at the window's
+        // inclusive end, the only point a stat can still read pending.
+        await jest.advanceTimersByTimeAsync(3_000);
         await started;
         const invoke = await resetObservedCalls();
         await beforeStat?.(t0);
@@ -4541,22 +6221,12 @@ describe("file_stat receiver diagnostics", () => {
       }
 
       it.each([
-        {
-          name: "a delayed published 0.0.71",
-          settleAt: 1_500 as number | undefined,
-          outcome: "resolved_published_legacy",
-        },
-        // Inclusive bound: this settlement reports before the expiry timer.
-        {
-          name: "0.0.71 exactly at the window's end",
-          settleAt: 3_000,
-          outcome: "resolved_published_legacy",
-        },
+        // In-window settlements commit at startup and never reach a denial.
         // The lookup's own settlement just past the bound does not qualify;
         // the window's timer reports instead.
         {
           name: "0.0.71 just after the window",
-          settleAt: 3_001,
+          settleAt: 3_001 as number | undefined,
           outcome: "unresolved",
         },
         {
@@ -4577,18 +6247,15 @@ describe("file_stat receiver diagnostics", () => {
           );
           const { bridge, invoke, t0 } = await failWhilePending(lookup);
           try {
+            // Still exactly at the window's end: expiry reports nothing
+            // before 3001ms, and no settlement qualified.
+            expect(performance.now() - t0).toBe(3_000);
             expect(lateEvents()).toEqual([]);
+            await jest.advanceTimersByTimeAsync(1);
+            expect(lateEvents()).toHaveLength(1);
             // A second exact denial in the same start does not arm again.
             getPublicationHandler()({ data: statMessage("stat-acl-2") });
             await waitFor(() => expect(fileErrors()).toHaveLength(2));
-            // At exactly 3000ms only an in-window settlement has reported;
-            // expiry reports nothing before 3001ms.
-            await jest.advanceTimersByTimeAsync(t0 + 3_000 - performance.now());
-            expect(lateEvents()).toHaveLength(
-              settleAt !== undefined && settleAt <= 3_000 ? 1 : 0,
-            );
-            await jest.advanceTimersByTimeAsync(1);
-            expect(lateEvents()).toHaveLength(1);
             await jest.advanceTimersByTimeAsync(5_000);
 
             expect(lateEvents()).toEqual([
@@ -4727,9 +6394,12 @@ describe("file_stat receiver diagnostics", () => {
 
       it("never arms for a pending lookup beside another authorized rejection", async () => {
         jest.useFakeTimers();
-        const started = await startWithLookup(() => new Promise(() => {}));
+        const started = await startWithLookup(() => new Promise(() => {}), {
+          atWindowEnd: true,
+        });
         try {
           getPublicationHandler()({ data: statMessage("stat-other") });
+          await jest.advanceTimersByTimeAsync(0);
           await waitFor(() => expect(fileErrors()).toHaveLength(1));
           expect(fileErrors()[0]).toMatchObject({
             message: "Desktop operation was not authorized",
@@ -9061,6 +10731,129 @@ describe("native authorization send receipt", () => {
       });
     });
 
+    it.each([
+      ["pending", "no_tcp_attempt_observed"],
+      ["failed", "tcp_attempt_observed"],
+      ["connected", "tcp_connected"],
+    ])(
+      "offers and records Windows TCP progress %s/%s",
+      async (phase, tcpProgress) => {
+        const { calls, replies } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!({
+              ...timedOut,
+              platform: "windows",
+            });
+            channels(call).connector.onmessage!({
+              ...connector,
+              version: 2,
+              phase,
+              tcpProgress,
+            });
+            return reject(unavailable);
+          },
+          { nativeOs: "windows" },
+        );
+        expect(calls[0].includeConnectorTcpProgress).toBe(true);
+        expect(sequencedFrames(replies[0])).toEqual([
+          expect.objectContaining({ type: "error", message: unavailable }),
+        ]);
+        const final = finals()[0];
+        const expected = {
+          ...connectorGroup,
+          native_authorization_connector_version: 2,
+          native_authorization_connector_phase: phase,
+          native_authorization_connector_tcp_progress: tcpProgress,
+        };
+        expect(final.properties).toMatchObject(expected);
+        expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(
+          expected,
+        );
+      },
+    );
+
+    it("accepts a legacy Windows snapshot after offering TCP progress", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!({
+            ...timedOut,
+            platform: "windows",
+          });
+          channels(call).connector.onmessage!(connector);
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0].includeConnectorTcpProgress).toBe(true);
+      expect(finals()[0].properties).toMatchObject(connectorGroup);
+      expect(connectorKeys(finals()[0].properties)).toHaveLength(4);
+    });
+
+    const tcpSnapshot = {
+      ...connector,
+      version: 2,
+      tcpProgress: "tcp_connected",
+    };
+    it.each<[string, string, () => unknown]>([
+      ["unsupported platform", "linux", () => tcpSnapshot],
+      ["v1 with progress", "windows", () => ({ ...tcpSnapshot, version: 1 })],
+      ["string version", "windows", () => ({ ...tcpSnapshot, version: "2" })],
+      [
+        "unknown progress",
+        "windows",
+        () => ({ ...tcpSnapshot, tcpProgress: "PRIVATE" }),
+      ],
+      [
+        "connection without a successful TCP mark",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          tcpProgress: "tcp_attempt_observed",
+        }),
+      ],
+      [
+        "multiple connector calls",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          phase: "multiple",
+          attempts: 2,
+          elapsedMs: null,
+        }),
+      ],
+      [
+        "without a connector call",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          phase: "not_started",
+          attempts: 0,
+          elapsedMs: null,
+        }),
+      ],
+      ["extra field", "windows", () => ({ ...tcpSnapshot, host: "PRIVATE" })],
+    ])(
+      "drops a TCP progress snapshot with %s",
+      async (_case, nativeOs, snapshot) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!({
+              ...timedOut,
+              platform: nativeOs,
+            });
+            channels(call).connector.onmessage!(snapshot());
+            return reject(unavailable);
+          },
+          { nativeOs },
+        );
+        expect(calls[0].includeConnectorTcpProgress).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(connectorKeys(finals()[0].properties)).toEqual([]);
+        expect(nativeKeys(finals()[0].properties)).toHaveLength(8);
+      },
+    );
+
     it("keeps the frozen groups unchanged when an older native app sends no snapshot", async () => {
       const { calls } = await run((call) => {
         sendLegacy(call);
@@ -9326,9 +11119,12 @@ describe("native authorization send receipt", () => {
       jest.mocked(Channel).mockImplementationOnce(() => {
         throw new Error("channel unavailable");
       });
-      const { calls } = await run(() => reject(unavailable));
+      const { calls } = await run(() => reject(unavailable), {
+        nativeOs: "windows",
+      });
       expect(calls[0]).not.toHaveProperty("onAuthorizationDiagnostic");
       expect(calls[0]).not.toHaveProperty("onAuthorizationConnectorDiagnostic");
+      expect(calls[0]).not.toHaveProperty("includeConnectorTcpProgress");
     });
   });
 
@@ -11154,6 +12950,14 @@ describe("native authorization send receipt", () => {
               withConnector({ ...connector, phase: "pending" }),
             ],
             ["a failed call", withConnector({ ...connector, phase: "failed" })],
+            [
+              "a send-only TCP progress snapshot",
+              withConnector({
+                ...connector,
+                version: 2,
+                tcpProgress: "tcp_connected",
+              }),
+            ],
             [
               "no connector call",
               withConnector({

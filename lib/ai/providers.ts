@@ -8,6 +8,10 @@ import {
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "@/lib/experiments/max-ergo-keys";
 import { customProvider } from "ai";
 import { withOpenRouterStreamErrorContext } from "./openrouter-stream-error-context";
 import {
@@ -15,7 +19,17 @@ import {
   GROK_4_6_BEDROCK_MODEL_KEY,
   OPENROUTER_US_BASE_URL,
 } from "./grok-bedrock";
-import { createOpenRouterCompletionObserver } from "./openrouter-stream-completion";
+import {
+  createOpenRouterCompletionObserver,
+  type OpenRouterWireObserverEvent,
+} from "./openrouter-stream-completion";
+import {
+  claimGrokBedrockWireAttempt,
+  describeGrokBedrockRequest,
+  grokBedrockWireHooks,
+  type GrokBedrockRequestShape,
+  type GrokBedrockWireRequest,
+} from "./grok-bedrock-prompt-cap-diagnostic";
 import {
   recordOpenRouterBodyFailureContext,
   type OpenRouterBodyFailurePhase,
@@ -988,14 +1002,23 @@ const createOpenRouterRequestTooLargeResponse = (
 
 const enforceOpenRouterRequestSizeLimit = (
   init: RequestInit,
-): { init: RequestInit; rejection?: Response } => {
+): {
+  init: RequestInit;
+  rejection?: Response;
+  /** UTF-8 length of the returned string body, when that is what is sent. */
+  bodyBytes?: number;
+  /** The object serialized into the returned body when it was rewritten. */
+  rewrittenBody?: unknown;
+} => {
   if (typeof init.body !== "string") return { init };
 
   const requestBytesBefore = getUtf8ByteLength(init.body);
-  if (requestBytesBefore <= OPENROUTER_REQUEST_MAX_BYTES) return { init };
+  if (requestBytesBefore <= OPENROUTER_REQUEST_MAX_BYTES)
+    return { init, bodyBytes: requestBytesBefore };
 
   const requestId = globalThis.crypto.randomUUID();
   let fallbackBody: string | undefined;
+  let fallbackObject: unknown;
   let requestContext: { model?: string; userId?: string } = {};
   let diagnostics: OpenRouterRequestSizeDiagnostics = {
     messageCount: 0,
@@ -1044,6 +1067,7 @@ const enforceOpenRouterRequestSizeLimit = (
 
     if (sandboxFallback.changed || removedToolMediaPartCount > 0) {
       fallbackBody = JSON.stringify(recoveryBody);
+      fallbackObject = recoveryBody;
     }
   } catch {
     // Only valid JSON request bodies can use the attachment fallback.
@@ -1071,7 +1095,11 @@ const enforceOpenRouterRequestSizeLimit = (
     });
     const headers = new Headers(init.headers);
     headers.delete("content-length");
-    return { init: { ...init, headers, body: fallbackBody } };
+    return {
+      init: { ...init, headers, body: fallbackBody },
+      bodyBytes: requestBytesAfter,
+      rewrittenBody: fallbackObject,
+    };
   }
 
   logOpenRouterRequestSizeGuard({
@@ -1118,10 +1146,26 @@ export const enrichOpenRouterStreamError = (
 /** Retain response IDs when the response body fails after headers arrived. */
 export const attachOpenRouterStreamErrorMetadata = (
   response: Response,
-  options: { expectChatCompletion?: boolean; signal?: AbortSignal | null } = {},
+  options: {
+    expectChatCompletion?: boolean;
+    signal?: AbortSignal | null;
+    /** Observes this response's wire error terminal unless it was cancelled. */
+    onErrorTerminal?: (error: unknown) => void;
+    /** Diagnostic only: this response's observer states, never its frames. */
+    onObserverEvent?: (event: OpenRouterWireObserverEvent) => void;
+  } = {},
 ): Response => {
   if (!response.ok || !response.body) return response;
 
+  const { onErrorTerminal, onObserverEvent } = options;
+  const notify = (event: OpenRouterWireObserverEvent) => {
+    try {
+      onObserverEvent?.(event);
+    } catch {
+      // Diagnostics must not change terminal detection or the stream.
+    }
+  };
+  let cancelled = false;
   const observer =
     options.expectChatCompletion &&
     response.headers
@@ -1129,9 +1173,19 @@ export const attachOpenRouterStreamErrorMetadata = (
       ?.split(";", 1)[0]
       .trim()
       .toLowerCase() === "text/event-stream"
-      ? createOpenRouterCompletionObserver()
+      ? createOpenRouterCompletionObserver(
+          (onErrorTerminal || onObserverEvent) && {
+            onErrorTerminal: (error) => {
+              if (cancelled || options.signal?.aborted)
+                return notify("error_suppressed");
+              onErrorTerminal?.(error);
+              notify("error");
+            },
+            onFinishTerminal: () => notify("finish"),
+          },
+        )
       : undefined;
-  let cancelled = false;
+  if (observer) notify("attached");
   const reader = response.body.getReader();
   const responseHeaders = Object.fromEntries(response.headers.entries());
   const responseStatus = response.status;
@@ -1202,6 +1256,8 @@ export const attachOpenRouterStreamErrorMetadata = (
 export const createOpenRouterPatchFetch =
   (fetchImplementation: typeof fetch = globalThis.fetch): typeof fetch =>
   async (url, init) => {
+    // Bind before any await: only the opted-in SDK call's own scope is visible.
+    const wireAttempt = claimGrokBedrockWireAttempt();
     let nextInit: RequestInit = {
       ...init,
       headers: withOpenRouterMetadataHeader(init?.headers),
@@ -1243,28 +1299,71 @@ export const createOpenRouterPatchFetch =
       }
     }
 
-    const fetchWithinRequestLimit = async (
-      requestInit: RequestInit,
-    ): Promise<Response> => {
-      const guarded = enforceOpenRouterRequestSizeLimit(requestInit);
-      if (guarded.rejection) return guarded.rejection;
-      return fetchImplementation(url, guarded.init);
-    };
-
     const requestUrl = new URL(
       typeof url === "string" ? url : url instanceof URL ? url.href : url.url,
     );
-    const wrapResponse = (response: Response) =>
+
+    /**
+     * One actual fetch and the numeric shape of the exact body it sent. A
+     * local size-guard rejection never reached the provider and has no shape.
+     */
+    type Attempt = {
+      response: Response;
+      request: GrokBedrockWireRequest;
+      shape?: GrokBedrockRequestShape;
+    };
+    const fetchWithinRequestLimit = async (
+      requestInit: RequestInit,
+      requestBody: unknown,
+    ): Promise<Attempt> => {
+      const guarded = enforceOpenRouterRequestSizeLimit(requestInit);
+      if (guarded.rejection)
+        return { response: guarded.rejection, request: "size_guard_rejection" };
+      const sentBody = guarded.rewrittenBody ?? requestBody;
+      const shape = describeGrokBedrockRequest(
+        requestUrl,
+        sentBody,
+        guarded.bodyBytes,
+      );
+      return {
+        response: await fetchImplementation(url, guarded.init),
+        shape,
+        request: shape
+          ? "described"
+          : guarded.bodyBytes === undefined
+            ? "unmeasured_body"
+            : sentBody === undefined
+              ? "unparsed_body"
+              : "not_matched",
+      };
+    };
+    const withAttemptHeader = (
+      attempt: Attempt,
+      name: string,
+      value: string,
+    ): Attempt => ({
+      ...attempt,
+      response: withPrivateResponseHeader(attempt.response, name, value),
+    });
+
+    /** Only the selected attempt is observed and bound to the claimed call. */
+    const wrapResponse = ({ response, request, shape }: Attempt) =>
       attachOpenRouterStreamErrorMetadata(response, {
         expectChatCompletion:
           requestUrl.pathname.endsWith("/chat/completions") &&
           isRecord(parsedRequestBody) &&
           parsedRequestBody.stream === true,
         signal: nextInit.signal,
+        ...grokBedrockWireHooks(wireAttempt, request, shape),
       });
 
-    const initialResponse = await fetchWithinRequestLimit(nextInit);
-    const parserFailure = await classifyPdfParserFailure(initialResponse);
+    const initialResponse = await fetchWithinRequestLimit(
+      nextInit,
+      parsedRequestBody,
+    );
+    const parserFailure = await classifyPdfParserFailure(
+      initialResponse.response,
+    );
     if (!parserFailure) {
       return wrapResponse(initialResponse);
     }
@@ -1289,12 +1388,12 @@ export const createOpenRouterPatchFetch =
       }
 
       logPdfParserRecovery("unknown", "sandbox", parserFailure);
-      const sandboxResponse = await fetchWithinRequestLimit({
-        ...nextInit,
-        body: JSON.stringify(sandboxBody.body),
-      });
+      const sandboxResponse = await fetchWithinRequestLimit(
+        { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+        sandboxBody.body,
+      );
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           sandboxResponse,
           PDF_PARSER_RECOVERY_HEADER,
           "sandbox",
@@ -1318,12 +1417,12 @@ export const createOpenRouterPatchFetch =
       }
 
       logPdfParserRecovery("cloudflare-ai", "sandbox", parserFailure);
-      const sandboxResponse = await fetchWithinRequestLimit({
-        ...nextInit,
-        body: JSON.stringify(sandboxBody.body),
-      });
+      const sandboxResponse = await fetchWithinRequestLimit(
+        { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+        sandboxBody.body,
+      );
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           sandboxResponse,
           PDF_PARSER_RECOVERY_HEADER,
           "sandbox",
@@ -1341,15 +1440,16 @@ export const createOpenRouterPatchFetch =
     }
 
     logPdfParserRecovery("mistral-ocr", "cloudflare-ai", parserFailure);
-    const cloudflareResponse = await fetchWithinRequestLimit({
-      ...nextInit,
-      body: JSON.stringify(cloudflareBody.body),
-    });
-    const cloudflareFailure =
-      await classifyPdfParserFailure(cloudflareResponse);
+    const cloudflareResponse = await fetchWithinRequestLimit(
+      { ...nextInit, body: JSON.stringify(cloudflareBody.body) },
+      cloudflareBody.body,
+    );
+    const cloudflareFailure = await classifyPdfParserFailure(
+      cloudflareResponse.response,
+    );
     if (!cloudflareFailure) {
       return wrapResponse(
-        withPrivateResponseHeader(
+        withAttemptHeader(
           cloudflareResponse,
           PDF_PARSER_ENGINE_HEADER,
           "cloudflare-ai",
@@ -1372,16 +1472,12 @@ export const createOpenRouterPatchFetch =
     }
 
     logPdfParserRecovery("cloudflare-ai", "sandbox", cloudflareFailure);
-    const sandboxResponse = await fetchWithinRequestLimit({
-      ...nextInit,
-      body: JSON.stringify(sandboxBody.body),
-    });
+    const sandboxResponse = await fetchWithinRequestLimit(
+      { ...nextInit, body: JSON.stringify(sandboxBody.body) },
+      sandboxBody.body,
+    );
     return wrapResponse(
-      withPrivateResponseHeader(
-        sandboxResponse,
-        PDF_PARSER_RECOVERY_HEADER,
-        "sandbox",
-      ),
+      withAttemptHeader(sandboxResponse, PDF_PARSER_RECOVERY_HEADER, "sandbox"),
     );
   };
 
@@ -1413,6 +1509,9 @@ export const MINIMAX_M3_SLUG = "minimax/minimax-m3";
 // Vision, so the lossy description hop is paid only when both direct routes fail.
 export const AUXILIARY_VISION_SLUG = MINIMAX_M3_SLUG;
 export const DEEPSEEK_V4_PRO_0813_SLUG = "deepseek/deepseek-v4-pro-0813";
+// Internal classifier for the shadow new-payer abuse review; never a chat model.
+export const AMAZON_ERGO_1_SLUG = "amazon/ergo-1.0";
+export const ABUSE_REVIEW_MODEL_KEY = "abuse-review-model";
 
 export const getOpenRouterProviderRoutingForModel = (
   modelSlug: string,
@@ -1421,7 +1520,11 @@ export const getOpenRouterProviderRoutingForModel = (
   | { sort: "latency"; data_collection: "deny" }
   | typeof AMAZON_BEDROCK_ONLY_ROUTING
   | undefined => {
-  if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) {
+  // Max pins both Grok and Ergo to Amazon Bedrock.
+  if (
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+    modelName === MAX_ERGO_MODEL_KEY
+  ) {
     return AMAZON_BEDROCK_ONLY_ROUTING;
   }
   if (modelSlug === GLM_5_3_FLASH_SLUG) {
@@ -1458,6 +1561,8 @@ const buildProviderMap = (
     "model-deepseek-v4-flash-vision": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-deepseek-v4-flash-vision-pro": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-kimi-k3": or(KIMI_K3_SLUG),
+    // Text-only Max experiment arm; Bedrock routing is keyed by this name.
+    [MAX_ERGO_MODEL_KEY]: or(ERGO_1_SLUG),
     "fallback-agent-model": or(GROK_4_6_SLUG),
     "fallback-ask-model": or(GROK_4_6_SLUG),
     // GLM supports the title schema and requires reasoning to stay enabled.
@@ -1465,6 +1570,7 @@ const buildProviderMap = (
     // Image understanding for text-only routes. The resulting description is
     // injected as untrusted text; this model never becomes the active agent.
     "auxiliary-vision-model": or(AUXILIARY_VISION_SLUG),
+    [ABUSE_REVIEW_MODEL_KEY]: or(AMAZON_ERGO_1_SLUG),
   } as Record<string, any>;
 };
 
@@ -1521,6 +1627,7 @@ export const modelDisplayNames: Record<ModelName, string> &
   "model-deepseek-v4-flash-vision": "DeepSeek V4.1 Flash",
   "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash",
   [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash 1017",
+  [MAX_ERGO_MODEL_KEY]: "Amazon Ergo",
   "model-kimi-k3": "Moonshot Kimi K3",
   "fallback-agent-model": "Auto, an intelligent model router built by HackerAI",
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",
@@ -1533,6 +1640,7 @@ export const modelDisplayNames: Record<ModelName, string> &
   "byom-hermes": "Hermes",
   "byom-hermes-local": "Hermes Local",
   "byom-unsloth": "Unsloth",
+  [ABUSE_REVIEW_MODEL_KEY]: "Amazon Ergo 1.0",
 };
 
 export const getModelDisplayName = (modelName: ModelName): string => {

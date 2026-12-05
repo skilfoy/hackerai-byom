@@ -20,6 +20,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "files",
     "feedback",
     "findings",
+    "finding_report_schedules",
     "finding_sources",
     "finding_agent_retest_runs",
     "finding_variant_hunts",
@@ -47,6 +48,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "subagent_events",
     "subagent_work_items",
     "subagent_runs",
+    "new_payer_enforcements",
+    "new_payer_reviews",
   ],
   anonymize: [
     "usage_logs",
@@ -470,6 +473,11 @@ async function cleanupUserDataForUser(
     "by_user_and_created",
     (q) => q.eq("user_id", userId),
   );
+  const findingReportSchedulesBatch = await collectByIndexBatch<
+    Doc<"finding_report_schedules">
+  >(ctx, budget, "finding_report_schedules", "by_user_and_state", (q) =>
+    q.eq("user_id", userId),
+  );
   const findingSourcesBatch = await collectByIndexBatch<Doc<"finding_sources">>(
     ctx,
     budget,
@@ -505,6 +513,16 @@ async function cleanupUserDataForUser(
   const customizationBatch = await collectByIndexBatch<
     Doc<"user_customization">
   >(ctx, budget, "user_customization", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
+  const newPayerEnforcementBatch = await collectByIndexBatch<
+    Doc<"new_payer_enforcements">
+  >(ctx, budget, "new_payer_enforcements", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
+  const newPayerReviewBatch = await collectByIndexBatch<
+    Doc<"new_payer_reviews">
+  >(ctx, budget, "new_payer_reviews", "by_user", (q) =>
     q.eq("user_id", userId),
   );
   const localSandboxTokensBatch = await collectByIndexBatch<
@@ -606,6 +624,7 @@ async function cleanupUserDataForUser(
     chatsBatch,
     filesBatch,
     findingsBatch,
+    findingReportSchedulesBatch,
     findingSourcesBatch,
     findingAgentRetestsBatch,
     findingVariantHuntsBatch,
@@ -631,6 +650,8 @@ async function cleanupUserDataForUser(
     subagentEventsBatch,
     subagentWorkItemsBatch,
     subagentRunsBatch,
+    newPayerEnforcementBatch,
+    newPayerReviewBatch,
   ];
   stats.hasMore ||= deletionBatches.some((batch) => batch.hasMore);
 
@@ -722,6 +743,20 @@ async function cleanupUserDataForUser(
   await deleteDocs(
     ctx,
     stats,
+    "new_payer_enforcements",
+    newPayerEnforcementBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "new_payer_reviews",
+    newPayerReviewBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
     "chat_history_access",
     chatsReadyToDelete.map((chat) => chatAccess.get(chat.id)),
     mode,
@@ -730,6 +765,13 @@ async function cleanupUserDataForUser(
   await deleteDocs(ctx, stats, "projects", projects, mode);
   await deleteFiles(ctx, stats, files, mode);
   await deleteDocs(ctx, stats, "findings", findings, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "finding_report_schedules",
+    findingReportSchedulesBatch.docs,
+    mode,
+  );
   await deleteDocs(ctx, stats, "finding_sources", findingSources, mode);
   await deleteDocs(
     ctx,

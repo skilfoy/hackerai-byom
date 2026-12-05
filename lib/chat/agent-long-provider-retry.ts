@@ -4,14 +4,17 @@ import {
   DEEPSEEK_1017_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
-import {
-  getAgentContextBudget,
-  getVerifiedModelInputCapacity,
-} from "@/lib/ai/agent-context-budget";
+import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
 import type { SubscriptionTier } from "@/types";
 import { OUTPUT_LIMIT_FINISH_REASON } from "@/lib/chat/stop-conditions";
+import {
+  extractErrorDetails,
+  getProviderErrorCategory,
+  isProviderRequestRejectionError,
+} from "@/lib/utils/error-utils";
 import {
   isStaticToolUIPart,
   type UIMessage,
@@ -185,8 +188,8 @@ const DEEPSEEK_PRO_RECOVERY_CHAIN = ["model-glm-5.3", "model-kimi-k3"] as const;
 
 /**
  * First recovery for a durable Max Agent run: Grok 4.6 on Amazon Bedrock
- * before DeepSeek 1017, since Bedrock can answer requests xAI refuses. The
- * inline chat handler has only one retry, so it keeps the DeepSeek fallback.
+ * before DeepSeek 1017. It serves legacy xAI-direct Grok runs, since Bedrock
+ * can answer requests xAI refuses, and text-only Max Ergo.
  */
 export const getMaxAgentFirstRecoveryModel = ({
   mode,
@@ -199,7 +202,7 @@ export const getMaxAgentFirstRecoveryModel = ({
 }): typeof GROK_4_6_BEDROCK_MODEL_KEY | undefined =>
   mode === "agent" &&
   selectedModelOverride === "hackerai-max" &&
-  baselineModel === "model-grok-4.6"
+  (baselineModel === "model-grok-4.6" || baselineModel === MAX_ERGO_MODEL_KEY)
     ? GROK_4_6_BEDROCK_MODEL_KEY
     : undefined;
 
@@ -434,6 +437,49 @@ export const prepareProviderPromptRejectionContinuation = (
     : undefined;
 };
 
+/**
+ * Ergo has its own limited Bedrock capacity. A rate limit on an Ergo step is
+ * not a reason to stop the run, because its Grok fallback has separate capacity.
+ */
+const isMaxErgoCapacityError = (failedModel: string, error: unknown) =>
+  failedModel === MAX_ERGO_MODEL_KEY &&
+  getProviderErrorCategory(extractErrorDetails(error)) === "rate_limited";
+
+/**
+ * Continue once on the run's fallback model after a provider refused the next
+ * request before generating anything, such as Amazon Bedrock rejecting a tool
+ * schema after earlier steps completed, or rate-limiting an Ergo step. The
+ * same model would be refused again, so a fallback equal to the refused step's
+ * model declines.
+ */
+export const prepareProviderRequestRejectionContinuation = ({
+  error,
+  failedModel,
+  retryModel,
+  messages,
+  cancelled,
+  alreadyRetried,
+  competingRecovery,
+}: {
+  error: unknown;
+  /** The model of the refused step, not the run's initial model. */
+  failedModel: string;
+  retryModel: string;
+  messages: UIMessage[];
+  cancelled: boolean;
+  alreadyRetried: boolean;
+  /** Another recovery or stop condition owns this failure. */
+  competingRecovery: boolean;
+}): ProviderDisconnectContinuation | undefined =>
+  !cancelled &&
+  !alreadyRetried &&
+  !competingRecovery &&
+  retryModel !== failedModel &&
+  (isProviderRequestRejectionError(error) ||
+    isMaxErgoCapacityError(failedModel, error))
+    ? prepareProviderPromptRejectionContinuation(messages)
+    : undefined;
+
 export type GrokBedrockContextRecoveryReason =
   | "eligible"
   | "not_max_bedrock_step"
@@ -441,7 +487,6 @@ export type GrokBedrockContextRecoveryReason =
   | "already_retried"
   | "competing_recovery"
   | "unsafe_checkpoint"
-  | "reported_oversize"
   | "size_unknown"
   | "oversize";
 
@@ -450,8 +495,10 @@ export type GrokBedrockContextRecoveryReason =
  * Agent step's prompt as over its window. DeepSeek 1017 has a larger window,
  * but the rejected prompt is replayed, not shrunk, so admission depends on
  * the actual continuation's size under DeepSeek's own compaction threshold.
- * A reported Grok count beyond DeepSeek's whole input capacity cannot fit
- * whatever the local estimate says, so it declines first.
+ * Grok's reported count is not a DeepSeek size: Bedrock counts an image as
+ * hundreds of thousands of prompt tokens, so a request of a few hundred
+ * kilobytes with one or two images can report millions. Only the
+ * continuation's own estimate decides admission.
  * Returns undefined when the error is not this rejection.
  */
 export const prepareGrokBedrockContextRecovery = async ({
@@ -508,9 +555,6 @@ export const prepareGrokBedrockContextRecovery = async ({
   if (competingRecovery) return decline("competing_recovery");
   const continuation = prepareProviderPromptRejectionContinuation(messages);
   if (!continuation) return decline("unsafe_checkpoint");
-  const inputCapacity = getVerifiedModelInputCapacity(DEEPSEEK_1017_SLUG);
-  if (inputCapacity === undefined || rejection.promptTokens > inputCapacity)
-    return decline("reported_oversize");
   let recoveryMessages: UIMessage[];
   let requiredContextTokens: number | undefined;
   try {

@@ -160,6 +160,13 @@ stores. Ordinary support membership grants no access.
 4. For an appeal, review the original decision and new facts. Resolve only the
    identified case restriction after the review; appeals never lift it automatically.
 
+The automated egress burst review, its automatic enforcement and its block
+notices have been retired. Cases it opened are historical cases: read them as
+above and close them through the
+[evidence lifecycle](#resolution-and-evidence-lifecycle). Its sanitized
+`egress_review_receipts` rows and the `terminal_evidence_state` field on older
+messages are kept read-only; no code writes, reads or expires them.
+
 ## Containment and recovery
 
 The operator's containment action requires the selected root to remain the chat's
@@ -174,7 +181,34 @@ Goal continuations through the shared suspension gates. It cancels the selected
 root and recorded children and closes that root's approval session. It does not
 change billing holds or restrictions from other sources. A second case cannot
 start competing containment for the same account; use the existing case and add
-cross-references as necessary.
+cross-references as necessary. A newly applied restriction queues the account
+suspension email with the in-app reason. Escalating an already active case to
+containment leaves its prior notice in place.
+
+An account gets one notice per suspension reason. When another active
+restriction of the same category has already sent its notice (or its outcome is
+uncertain), a new restriction's notice is canceled with `account_already_notified`.
+While that other notice is still sending, the new one waits for the send lease
+and checks again, so a failed send still leaves the account owed a notice.
+
+Notices come from `HackerAI <noreply@notify.hackerai.co>` as plain text plus a
+simple HTML version. Replies go to the team inbox set in the Convex variable
+`SUSPENSION_NOTICE_REPLY_TO`; without it the email has no Reply-To and does not
+invite replies. A security-abuse notice that falls back to Proton (below) comes
+from the abuse mailbox instead, and replies go there. Lifting a ban queues a separate "account restored" email
+(`restore_notice_*` fields on the lifted row) when the account was emailed
+about a ban and no chat-blocking ban remains. One restored email covers every
+ban email before it, and it is canceled if the account is banned again before
+it sends.
+
+Suspension notices use the account email from WorkOS. Security-abuse notices
+require a verified address. If Cloudflare definitively refuses the recipient
+because of the sending plan, the notice uses the configured Proton SMTP token.
+A bounce, suppression, or ambiguous Cloudflare outcome does not switch providers.
+A plan refusal is recorded as `http_403:10208` and is the only failure that is
+safe to resend. After a plan change, run `suspensionNotices:requeuePlanRefused`
+with `{"dryRun": true}` to count those notices for active bans, then with
+`{"dryRun": false}` to resend them.
 
 For cloud runs the server verifies the stored selected workspace and provider
 ownership, claims its existing cleanup fence, and terminates that exact sandbox.
@@ -287,7 +321,9 @@ corepack pnpm exec tsx scripts/abuse-response.ts <import|plan|apply|status|retry
    - disconnects connected local/Desktop sessions (100 per transaction, the
      remainder on retry). Any Desktop session left connected is refused a
      token refresh or heartbeat and is disconnected at its next attempt;
-   - sets the evidence hold and moves the case to `needs_followup`.
+   - sets the evidence hold and moves the case to `needs_followup`;
+   - queues the account suspension email only when it created the restriction.
+     An adopted restriction or a resumed response sends no new email.
 
    Other restrictions are untouched. If the case revision, status or
    restriction changed after planning, apply fails with `ABUSE_PLAN_CHANGED`. Plan
@@ -349,670 +385,200 @@ Limits:
   its containment is in progress. Resolving a case restriction any other way
   stops further leased steps; only `finish` can release the lease.
 
-## Automated egress burst review
+## New payer risk points
 
-With `E2B_EGRESS_ABUSE_REVIEW_ENABLED=true`, a verified attributed egress
-burst (see [Cloud network access](cloud-network-access.md#burst-alerts)) can
-open an operator case. The review itself is read-only triage. Only the
-separately switched [automatic enforcement](#automatic-enforcement) can
-restrict an account. The review never contains a run or contacts a sandbox,
-and its cases follow the review, hold and erasure rules in this runbook.
+New paying accounts can receive a shadow risk score 24 hours after their first
+payment, and the riskiest receive an AI review, so payment fraud can be studied
+without reviewing every account. The score and review are measurement only;
+the separately configured automatic suspension below is the only path from
+them to an account restriction.
 
-The monitor logs warnings as soon as it sees a threshold crossing. It
-dispatches one review per owner, region and 30-minute window. The review
-starts after the window is scheduled to settle and at least ten minutes
-after dispatch. It rechecks the triggering minute, then uses the strongest
-complete minute available in that same window. Incomplete minutes cannot
-provide a verified peak.
+Set `NEW_PAYER_RISK_SCORING_ENABLED=true` on the web deployment to turn both on;
+it is off by default. When a single-user subscription starts with a paid
+invoice, the Stripe webhook collects payment facts after responding (Radar risk
+level, wallet type, amount, distinct cards declined in the previous day and
+signup time) and schedules the `new-payer-risk-score` Trigger task for 24 hours
+after the charge. That task checks whether the user has any stored message in
+the week before paying (Free requests do not write `usage_logs`), reads
+first-day AI cost and distinct chats from `usage_logs`, computes points in
+`lib/abuse/new-payer-risk.ts` and records a `new_payer_risk_scored` PostHog
+event for every scored account, including low scores, so missed fraud stays
+measurable. First-day counts read at most 2,000 usage rows; past that they are
+lower bounds and the event sets `usage_truncated`. Likewise, the declined-card
+lookup reads at most 1,000 earlier charges and sets `declined_cards_capped`
+when it stops there.
 
-- **What it reads.** With a recorded acquisition, the chat and Trigger run
-  of every account root run that executed during the burst, up to six: the
-  account's stored user text and terminal commands with a recorded start
-  receipt. It excludes the contents of command output, interactive terminal
-  input, system or hidden text, attachments, and other chats. At least one of
-  those runs must have acquired the burst's verified workspace. A run with no
-  terminal activity in its complete history is read but not classified. If
-  the runs cannot be read completely (more than six runs, a subagent that may
-  have shared the workspace, an unverified workspace, a deleted chat, or
-  incomplete records), it opens a manual case without calling the model. An
-  incomplete telemetry minute or a replay below the current threshold creates
-  no case.
-- **Several runs.** Each run with terminal activity is scrubbed, guarded and
-  classified on its own, so one run's messages never authorize or explain
-  another run's commands. When more than one run is classified, the prompt
-  says how many ran and asks about this run only
-  (`egress-concurrent-run-review-v1`). The burst is cleared only when every
-  classified run meets the `no_case` standard. Otherwise the case records the
-  run that decided it: a run meeting the authorization-request standard,
-  preferring one linked to the workspace, or else the first run left in
-  manual review. A classifier failure leaves only its own run in manual
-  review. Intent confirmation, the authorization-request draft and automatic
-  enforcement apply only to a linked run. A concerning unlinked run is stored
-  as a `multiple_runs` case with its classification and cited locators and no
-  draft.
-- **Evidence provenance.** Each assistant row records who saved its current
-  parts (`terminal_evidence_state`). The Agent worker attests its own run's
-  saves: `complete`, or `incomplete` when storage compaction dropped or
-  clipped a terminal command or interactive send. Browser snapshots, browser
-  saves and crash recovery are `unverified`; adding a run ID or finish
-  metadata to an existing row never changes it, and branched or forked chats
-  do not copy it. Compaction keeps a terminal command's start only as a
-  `terminalStartReceipt` flag beside the unchanged summary, and readers accept
-  that flag only on attested rows. The exact-run review and the enforcement
-  re-read count any run row that is not attested `complete` as an incomplete
-  tool call, so such a run stays a manual case and cannot be blocked or cleared.
-  Rows saved before this field existed keep their structured receipts for the
-  advisory reassessment and account activity; those reads count `unverified`
-  and `incomplete` rows as incomplete too. Deploy Convex before the Agent
-  worker so new saves can attest their evidence immediately. If the older
-  Convex validator rejects the new field before writing, the worker retries
-  once without the attestation so chat persistence can continue.
-- **Without an acquisition link.** When the verified workspace has no
-  recorded acquisition before the burst, the review still opens a manual case
-  and attaches bounded account activity as operator context. Messages do not
-  record a workspace, so this mode never names a chat as the cause of the
-  burst. It reads the account's chats updated since 24 hours before the burst,
-  at most 20 chats and 6 MiB, newest first. For up to three chats, it reads
-  the most recent completed Agent run with a recorded terminal start and
-  the user turn immediately preceding that run. Hidden, system, and deleted
-  content stays outside the review. The worker supplies a short-lived
-  attribution proof bound to the verified account, case, and time window in
-  addition to the dedicated review credential. After a window's case exists,
-  the fallback skips the read. Each run is scrubbed, guarded, and classified on
-  its own. A run that meets the same evidence standard as an authorization
-  request marks the case `account_activity_concerning`;
-  otherwise it stays `no_acquisition_link`. Neither outcome clears the burst
-  or produces a draft. Cases created before this mode (record version 1) have
-  no account activity; rerunning a review for them does not add it.
-- **Account root runs.** The worker allows 20 minutes for Trigger run history
-  to settle. Then one TRQL query in its own environment returns the account's
-  `agent-long` runs that began executing by the end of the burst and had not
-  completed before it, with one minute of clock skew. The query reads only run
-  IDs, tags and lifecycle times, so the size of the account's history does not
-  matter. A run that never executed is excluded. Each returned row must have
-  the account tag, exactly one chat tag and consistent timing; the worker
-  checks the bounds again. More than 50 rows (`root_row_limit`), a malformed
-  row, or a failed query keeps the case in manual review. A parent link must
-  agree with Trigger. A link recorded from one minute before the burst start,
-  which allows for clock skew, whose run is not listed, or a listed run under
-  another chat, is `linked_run_unlisted`. An earlier link whose run is not
-  listed is set aside only after one exact-ID lookup of its own row shows the
-  run never executed, began after the burst, or completed before it. A missing,
-  duplicate or mismatched row, or a failed lookup, is also
-  `linked_run_unlisted`. A listed run whose stored timing places it outside
-  the burst is not read further. Where a listed run's stored rows leave its
-  start or end unrecorded, Convex uses Trigger's execution window for that
-  run, widened to whole seconds; recorded row timing otherwise takes
-  precedence. A run Trigger shows still running counts as active even after
-  its chat's active-run marker clears.
-  Every overlapping run is read and classified, so another chat that is
-  active when evidence is read does not stop the review. A listed run still
-  active defers the review until the last attempt, which records its
-  evidence gap. Enforcement keeps the stricter standard: its re-read places
-  the run from stored rows alone and refuses while any other chat of the
-  account still carries an active-run marker. That guard reads the chat
-  markers only, not Trigger's run history. Block eligibility is decided at
-  that moment: a concerning run that needed Trigger's timing, or whose read
-  ran beside another chat whose marker remains, is stored with enforcement
-  pending and the refusal; once that marker clears, the usual enforcement
-  checks decide. Deploy Convex before the worker: until the optional timing
-  argument exists, the older validator rejects the read and the attempt is
-  retried.
-- **Acquisition links.** Each workspace keeps at most 48 link records across
-  runs. Every subagent link goes through the per-link Convex check, and any
-  subagent that may have overlapped keeps the case manual. Parent links only
-  select which overlapping root runs are linked; if no linked run executed
-  during the burst, the review records `no_matching_run` without reading
-  unlinked account activity. Setting links aside never clears or blocks by
-  itself. Past 48 the oldest records are
-  evicted, and the store keeps one metadata member with the newest evicted
-  time. A review whose six-hour look-back starts at or before that time reads
-  the history as incomplete (`link_history_trimmed`); a later window is
-  complete. A run that reconnects repeatedly does not add a record per
-  reconnect: an atomic write replaces the run's newest record only while its
-  previous record still covers every six-hour look-back window the replaced
-  one did, so a record placing a run before a burst survives later
-  reconnects. Records are kept for the look-back plus the two-hour telemetry
-  retention, so a write between a burst and its review cannot trim a record
-  the review needs. Unreadable records or metadata make history incomplete
-  (`link_history_invalid`); the next write replaces unreadable metadata with a
-  bound at its own time or the newest record, whichever is later.
-- **Mixed deployments.** No flag or Redis reset is needed. The previous writer
-  kept 16 records plus one trim sentinel and wrote no metadata, so history
-  with more than 16 records and no metadata is always incomplete. That
-  writer's time prune removes the metadata member; when more than 16 records
-  remain, the next current write takes the oldest of them as the bound for
-  what that writer evicted.
-  The previous reader treats the metadata member as unreadable, so while it
-  runs, histories above 16 records report `link_history_invalid` instead of
-  `link_history_trimmed`.
-- **Diagnostics.** A manual or `no_case` result, and the worker's
-  `Egress abuse review finished` log, carry a `diagnostic` object of closed
-  enums and small counts: `detail` names why the review stopped (for example
-  `multiple_sandboxes`, `link_history_trimmed`, `concurrent_run_limit`,
-  `root_row_limit`, `root_lookup_failed`,
-  `linked_run_unlisted`, `run_overlap_unknown` or `evidence_gaps` with its
-  `gaps` list), alongside counts of verified sandboxes, stored link records
-  and linked runs. `plausibleRuns` counts the account root runs Trigger shows
-  executing during the burst, and `reviewedRuns` counts the runs whose
-  evidence was read. These diagnostics contain closed values and counts.
-- **Account cooldown.** After Convex confirms the stored receipt, a `no_case`
-  decision backed by complete exact-run evidence stores a 24-hour
-  cooldown for the verified account with the cleared minute's connection
-  count. Owner references differ per region, so the cooldown is keyed by a
-  hash of the verified account and applies in every region. While it lasts, a
-  burst of that account is a routine spike and is skipped before evidence
-  reads and model calls (`skipped` / `cooldown_active`, no case or receipt)
-  unless the window's highest settled minute reaches both twice the cleared
-  count and twice the current threshold; such an escalation is reviewed in
-  full, because a new run can still be abusive. Manual cases, authorization
-  requests, enforcement and incomplete or unlinked evidence never grant it. A
-  later clearance at a higher count replaces it with a new 24-hour expiry;
-  an equal or lower one leaves it unchanged, and a retry of the granting
-  window is never suppressed. The monitor checks the cooldown only for new
-  cases it is about to queue and leaves a suppressed case unmarked, so a later
-  escalation in the same window is still queued. A worker that already holds
-  the window's queue key waits for the window to settle before skipping it.
-  It reviews the highest verified spike if the cooldown is bypassed. If it
-  runs out of retries it reviews the evidence. Any read failure, invalid stored
-  value, or missing or lossy minute in the window means a full review; a failed write
-  leaves no cooldown. To end cooldowns early, delete the
-  `egress-review:v1:cooldown:*` keys; they otherwise expire on their own.
-- **What it decides.** The model receives scrubbed evidence and returns
-  enums and evidence indices. Hostnames, dotted names with alphabetic
-  suffixes, and IPs become stable class placeholders. The scrubber normalizes
-  IPv6 spellings and gives CIDR ranges their own identifiers. To clear
-  in-scope testing, the cited messages must name or provably cover every
-  public or potentially public command target. A draft requires complete
-  context and cited concerning commands against a known public target. A
-  claimed scope mismatch also requires a target outside the scope supported
-  by the read history. Inconclusive evidence goes to manual review.
-- **What it stores.** One case per owner reference, region and 30-minute UTC
-  window, encrypted with the abuse evidence keyring: fixed rationale text, the
-  evidence mode (`exact_run`, `account_activity` or `none`), the
-  classification enums, coverage, the verified account, chat and run
-  identifiers, and locators for the cited messages and tool calls. Account
-  activity is stored per chat with its finding, coverage and locators. It never
-  stores prompts, commands, user text, or model output. Later bursts in the
-  same window preserve the encrypted case and any operator review. A repeat
-  write returns a `preserved` receipt. If a later review clears the activity,
-  its `no_case` result describes that attempt and the stored case is preserved.
-  The case starts as `new` without an evidence hold.
-- **The draft.** It is from `abuse@hackerai.co` and asks for the targets, the
-  permitted activity, the date and time scope, and redacted proof. It names the
-  verified account ID, not an address: resolve the account's verified contact
-  during review, confirm the facts from the cited messages and tool calls, and
-  send it yourself only if appropriate. A connection count does not show which
-  command, if any, caused the connections.
+Accounts at or above `NEW_PAYER_REVIEW_THRESHOLD` also get the review in
+`lib/abuse/new-payer-review.ts`. It reads the visible text of the account's
+messages from the week before paying through the day after, leaving out copied
+and hidden messages, tool output and chats being deleted. The backend reads at
+most 120 messages of up to 4,000 characters each and marks coverage partial
+when it clips a message. The prompt keeps targets, code and
+command arguments so Ergo can assess authorization. It replaces recognized
+credentials and skips the model call with `redaction_failed` if the final
+credential check fails. Numbered messages are included oldest first. If the
+next message would exceed the 60,000-character conversation budget, the event
+marks the excerpt truncated.
 
-The review uses `CONVEX_EGRESS_ABUSE_REVIEW_SERVICE_KEY` in the Agent worker and
-Convex. Generate it independently of the general and research service keys.
-It authorizes only the `egressAbuseReview` functions, which can
-create or preserve a review case but cannot create notices or restrictions,
-and the two reassessment actions ([retained
-candidate](#reassessing-a-retained-candidate) and [burst
-activity](#reassessing-burst-activity)).
-The Agent worker and Convex deployment must share the same
-`CONVEX_SERVICE_ROLE_KEY` for signing and verifying the account-activity
-attribution proof. This key must differ from the dedicated review key. A
-missing or mismatched key leaves account activity unavailable in the manual
-case. The worker also needs `ABUSE_EVIDENCE_KEYS` and the existing research
-model configuration.
+The task requests zero-data-retention routing and pins Amazon Ergo 1.0 to
+Amazon Bedrock. It uses medium reasoning with a combined reasoning and output
+limit of 8,192 tokens. The model returns a verdict,
+abuse categories, a confidence and the numbers of the messages that support an
+`abuse` verdict. An `abuse` label is kept only with a category and in-range
+message numbers that include a user message; assistant output alone does not
+count. Otherwise the task records `insufficient_evidence` with low confidence.
+The task uses the message numbers in memory to check the label. When Ergo's
+content filter ends the request, either as the finish status or as a
+structured-output error carrying it, the same redacted prompt goes once to
+DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`) through OpenRouter
+with zero data retention, `require_parameters`, the same output limit and
+schema, and SDK retries disabled. Its label passes the same checks. No other
+failure falls back. A second refusal ends the review with `content_filter`;
+any other failure, from either model, ends it with `unavailable`.
+The `new_payer_ai_reviewed` PostHog event stores the labels, the review status,
+the route that answered (`ergo` or `deepseek`), a shadow disposition and
+message counts; message text, cited message numbers and model prose are never
+stored.
 
-Deploy the Convex query before releasing the updated Agent worker. If the
-worker reaches Convex before the query is available, it preserves the warning
-as a manual case without account evidence. Later attempts preserve that case.
-Enable the toggle in the web app, the Agent worker, and the Convex deployment.
-Reviews are dispatched through the persistent queue described under
-[Burst alerts](cloud-network-access.md#burst-alerts).
+### Shadow fraud categories
 
-The scheduled burst monitor reads connection counters. Only the separate
-review and reassessment tasks can submit evidence to the classifier. Their
-`Egress review classifier usage` diagnostics record each SDK invocation and
-any charge reported by OpenRouter, including responses later rejected by
-structured output validation. An invocation with no reported charge leaves
-spend coverage incomplete. The classifier keeps full AI telemetry disabled.
+The shadow review distinguishes explicit fraud or deceptive intent from
+authorized testing. Labeled reviews record a disposition; for an enrolled
+account, `would_flag` starts the automatic suspension check below.
 
-New cases and their sanitized `egress_review_receipts` commit together. For
-legitimate work without a case, the worker retries a failed receipt write
-once with the same decision. This adds no model call. If Convex cannot
-confirm a stored clearance, the review reports `receipt_unconfirmed` in
-`cooldownGrant` and creates no cooldown. Deploy the Convex receipt change
-before the worker so it can confirm clearances on mixed versions.
-Retries preserve existing cases and receipts, and cases created by older
-workers can lack a receipt. Receipts last 30 days and store the enforcement
-decision (`keep_active`, `block_applied` or `enforcement_pending`), a closed
-reason, the evidence mode and coverage state. Only `enforcement_pending` and
-`block_applied` receipts carry the case reference.
+Change `NEW_PAYER_RISK_VERSION` with any weight or signal change, and
+`NEW_PAYER_REVIEW_VERSION` with any prompt, model route or label change, so
+recorded results stay comparable. Compare scores and labels with later disputes and early fraud
+warnings before using either for enforcement. To roll back, unset the variable;
+runs already scheduled still score and review, so cancel queued
+`new-payer-risk-score` runs in Trigger to stop them.
 
-To roll back reviews, set `E2B_EGRESS_ABUSE_REVIEW_ENABLED=false` in the web
-app, the Agent worker, and the Convex deployment. This is separate from burst
-alerts, which keep their own toggle and continue unchanged. Acquisition links
-and queued reviews expire on their own, and existing cases stay available to
-operators.
+### Automatic suspension of enrolled new payers
 
-The alert schedule runs only in Production. Follow the
-[Preview burst alert procedure](cloud-network-access.md#burst-alerts) with
-synthetic traffic for a pilot workspace with a linked Agent run. Confirm the
-monitor logs a `High connection volume` warning and the delayed
-`egress-abuse-review` returns a `completed` or `preserved` receipt after the
-run history has settled.
+Off unless scoring and every setting below are explicit. The Stripe webhook enrolls a
+single-account first paid start in `new_payer_enforcements` (one row per
+invoice and account, within a day of the charge, Stripe mode matching the
+target) and binds the one scheduled `new-payer-risk-score` run to it. Only that
+run, outside test and replay runs, on the matching Trigger environment and
+Convex deployment, can reserve one confirmation, and only for a strict
+`would_flag` review. The confirmation reuses the manual explanation's framing,
+checks and model routes in memory, and may also name closed request details
+(`NEW_PAYER_REQUEST_DETAILS`). A detail is kept only for the confirmed
+category and only when its user-message citations overlap the same request,
+category and verdict evidence; it never changes the decision. The worker
+sends details only after the reservation reply says the deployment records
+them, and retries a decision without them. If both agree, `newPayerEnforcement.recordDecision`
+applies a support `security_abuse` restriction (source
+`new-payer-review:<invoice>`) and queues the existing ban email in one
+transaction. The notice queue must be configured before the restriction
+can be applied. Anything else, including an interrupted run, records a held
+decision and restricts nothing.
 
-### Run timeline shadow
+- Web (Vercel): `NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT=true` is read only
+  when `VERCEL_ENV=production`; `NEW_PAYER_ENFORCEMENT_PREVIEW_ENROLLMENT=true`
+  only when `VERCEL_ENV=preview`.
+- Convex: `NEW_PAYER_ENFORCEMENT_TARGET` (`production` or `preview`),
+  `NEW_PAYER_ENFORCEMENT_ADMISSION_PERCENT` (integer 0-100, default 0, stable
+  per account) and the kill switch `NEW_PAYER_ENFORCEMENT_APPLY_ENABLED=true`,
+  re-checked on every reservation and decision.
 
-`E2B_EGRESS_RUN_TIMELINE_SHADOW_ENABLED=true`, together with the review
-toggle, keeps a second, diagnostic-only index of which runs acquired each
-verified workspace. Set it in the web app and the Agent worker; it is off by
-default and needs no Convex change. It never feeds a decision, case, receipt,
-cooldown, notice or restriction, and never calls the model.
+To stop new restrictions, unset the kill switch; to stop enrollment, unset the
+web flag. Lift a restriction with `userSuspensions.resolveBySource`; the
+recorded decision is not repeated.
 
-- **What it records.** At the same verified acquisition boundary as the
-  acquisition links, one record per run of a workspace: the first and the
-  latest acquisition. Reconnects move only that run's latest time, so a busy
-  run cannot crowd out another. A workspace keeps at most 32 runs; past that
-  the least recently acquiring run is evicted and the newest evicted time is
-  kept. Records follow the acquisition-link retention. Acquisitions do not
-  wait for the write. The review reads in parallel and may wait for diagnostics
-  at the end of the attempt, within the 1.5-second read budget.
-- **What it lists.** For each verified workspace of a burst (at most four),
-  the runs first acquired before the burst ended and acquired again no
-  earlier than six hours before it began. Proxy telemetry identifies a
-  workspace, not a run, so a listed run could have used the workspace; it is
-  never named as the cause. Acquisition times alone do not establish continuous
-  activity, and the best-effort index can miss an acquisition. The assessment
-  describes recorded candidates only and is `none`, `one_possible`,
-  `several` (parents and subagents are counted separately), `incomplete` or
-  `unavailable`. `incomplete` carries closed limitations
-  (`evicted_in_window`, `invalid_record`, `capped`, `workspaces_capped`,
-  `workspace_unavailable`), and its counts are lower bounds. A run that was
-  evicted and acquired again starts a new record, so a later first-time
-  record near an eviction also marks the window `evicted_in_window`.
-- **What it cannot see.** Tool calls on an already connected client, lease
-  heartbeats, run completion or cancellation, and processes left running
-  after a run ended are not observed. A run whose acquisitions are more than
-  the retention apart, or that stopped acquiring more than six hours before
-  the burst while still running, is not listed. Acquisitions without a server
-  chat and Trigger run, such as some Ask requests, are not recorded.
-- **Where to view it.** Each settled review attempt that read the timeline
-  writes one `Egress run timeline shadow` log in the Agent worker: the
-  timeline summary, the review's status, reason, `detail`, `runLinks` and
-  `plausibleRuns`, and whether the run the review selected is listed. It holds
-  no identifiers, prompts, commands or payloads. Compare outcomes in aggregate
-  across Trigger logs; a single line is not evidence about an account.
+`newPayerEnforcementReport.daily` returns decisions made in a half-open window
+of at most 26 hours and confirmations still open from that window, with the restriction,
+ban-email and restore-email receipts, closed scope and description, times,
+model-charge availability and identifiers only. Applied suspensions with
+recorded details also carry `requestDetails` (closed keys of what the user
+asked for); older decisions have none. Every row says `execution:
+"unverified"`: details describe requests, not observed activity. It accepts only
+`CONVEX_NEW_PAYER_REPORT_KEY`, which must differ from every other service key.
+Read it with
+`pnpm exec tsx scripts/new-payer-enforcement-report.ts --expect-convex-url <url> --from <ISO> --to <ISO>`
+using `NEXT_PUBLIC_CONVEX_URL` and the report key from the environment.
 
-To validate in Preview, enable both toggles in the Preview web app and worker,
-acquire a pilot workspace from an Agent run, and follow the burst procedure
-above. Confirm the review's receipt is unchanged and the worker log shows the
-shadow line with `selectedRun: "listed"`. To stop it, unset the shadow toggle in
-both processes; its keys (`egress-review:timeline:v1:*`) expire on their own
-and nothing else reads them.
+#### Review receipts
 
-### Terminal start shadow
+Every reviewed account also gets one private receipt in `new_payer_reviews`
+after any enforcement step, whatever its label, from explicitly non-test,
+non-replay Production or Preview runs whose configured Convex deployment is
+the payload's. Convex re-checks identifiers, the scheduled time window, the
+deletion fence and any enrollment's account, payment time and bound run, and
+writes at most one receipt per invoice. A failed write changes nothing else
+and never retries the task. Receipts hold the closed verdict, status,
+categories and coverage; closed request objectives and user-stated
+authorization (`lib/abuse/new-payer-review-facts.ts`) that the scheduled
+review cited to in-range user messages, never text or citations; and
+first-day `usage_logs` counts by Ask, Agent or unknown mode. A review that
+labeled nothing records `insufficient_evidence` without facts. None of this
+shows that a request ran, and none of it feeds scoring or enforcement.
+Receipts are deleted with the account and expire after 90 days.
 
-`E2B_EGRESS_TERMINAL_START_SHADOW_ENABLED=true`, together with the review
-toggle, records which runs began a verified terminal command on a workspace in
-each minute. Set it in the web app and the Agent worker; it is off by default,
-independent of the run timeline shadow, and needs no Convex change. It answers
-only whether verified commands began near a burst. It never feeds a decision,
-case, receipt, cooldown, attribution, notice or restriction, never calls the
-model, and never shows that a command opened a connection.
+`newPayerEnforcementReport.daily` with `includeReviews: true` (the CLI's
+`--include-reviews`) adds `reviews` and its own `reviewsTruncated` for
+receipts recorded in the window; without it the result is unchanged.
 
-- **What it records.** A non-interactive foreground `run_terminal_cmd` command
-  that the E2B SDK accepted with a valid process ID, recorded after the start
-  returns and before the tool waits for exit. The run is the server chat and
-  Trigger run of the tool call, with its parent or subagent kind from the
-  acquisition. The workspace, owner and E2B cluster are those that the
-  acquisition verified for that exact client object (ownership and network
-  checks), held in process memory; commands on any other client are skipped.
-  Each workspace and minute keeps at most 8 runs as pseudonymous hashes, and
-  past that sets a capped marker. Each client normally writes once per run
-  and minute. The set deduplicates writes across clients. Each verified
-  acquisition writes a marker that recording has been seen. Keys
-  (`egress-review:starts:v1:*`) expire 2.5 hours after their last write.
-  Writes are best effort and never delay or fail a command.
-- **What it reads.** After workspace attribution, for each verified workspace
-  of the burst (at most four), the burst minute and one minute on each side,
-  matching the review's one-minute clock-skew margin. The assessment is
-  `unobserved` (no recorded start, and recording was not seen active before
-  the window), `no_observed_starts`, `one_run`, `several_runs`, `partial` or
-  `unavailable`. `partial` carries closed limitations (`capped`,
-  `invalid_record`, `workspaces_capped`, `workspace_unavailable`,
-  `workspace_unobserved`). Counts of observed starts are lower bounds.
-  `burstMinuteRuns` counts runs recorded during the burst minute.
-  `marginOnlyRuns` counts runs recorded in the margin without a recording
-  during the burst minute. Some of those runs may also have started commands
-  during the burst. The line also reports how many plausible parent runs
-  (`candidates`) had a recorded start and whether the selected run did.
-- **What it cannot see.** Commands that started before the window and were
-  still running, detached or background commands, interactive sessions,
-  other tools and E2B paths, local and Desktop sandboxes, workers with the
-  toggle off, and lost writes. A zero is never evidence of no activity. A
-  start near a burst is correlation only: proving that a run caused a burst
-  would still need per-process or per-connection attribution from the proxy,
-  which reports only the workspace.
-- **Where to view it.** Each settled review attempt that read it writes one
-  `Egress terminal start shadow` log in the Agent worker with the summary, the
-  review's status, reason and `detail`, and the candidate counts. It holds no
-  identifiers, commands, arguments, targets or output.
+### Fraud review cohort and manual explanations
 
-To validate in Preview, enable both toggles in the Preview web app and worker,
-run a short foreground command from a pilot Agent run, and follow the burst
-procedure above. Confirm the receipt is unchanged and the shadow line shows
-`selectedRun: "started"`. To stop it, unset the toggle in both processes; its
-keys expire on their own and nothing else reads them.
+`newPayerRisk.fraudReviewCohort` lets a service-authenticated operator page
+through `user_suspensions`, newest first, at most 200 suspensions per page.
+Pass the same optional `before` creation time on every page to fix the
+snapshot, and follow `continueCursor` until `isDone`; a page can hold fewer
+rows than requested because other categories are skipped. Rows carry only the
+user ID, category, status, source, source ID and time, and the Stripe customer
+and charge IDs. Keep support-confirmed fraud, fraud-coded disputes, and
+early fraud warnings distinct when reporting. Verify each payment anchor
+and the account binding before selecting a case.
 
-### Reassessing a retained candidate
+The manual-only `new-payer-review-explain` Trigger task explains one account.
+An operator supplies `userId`, `paidAt` in milliseconds and
+`reportPublicKey`. The task uses the worker's configured Convex deployment.
+It reads the same bounded message window as the automatic review and can
+include all 120 messages returned by Convex. It applies the same credential
+redaction and abuse policy and makes one Bedrock-only Ergo request with
+zero-data-retention requested and SDK retries disabled. It falls back to
+DeepSeek exactly as the automatic review does, also without SDK retries. The
+answering route and the shadow disposition, computed by the same helper from
+the explanation's checked labels and coverage, appear only inside the sealed
+report.
 
-A `multiple_runs` or `account_runs_unverified` case can record the one linked
-candidate chat and run but read none of its evidence, because another run may
-have shared the workspace or the account's other runs could not be ruled out
-(for example, Trigger history beyond the page limit). The record does not say
-which check failed. Rerunning `egress-abuse-review` does not help: the
-telemetry it re-verifies expires after two hours, and the existing case is
-preserved.
-To get advisory context on that candidate, trigger `egress-abuse-reassess`
-manually with only the case reference:
+The model also returns a broad activity label and up to six findings, each a
+user request, user self-report or assistant narration, with a cited message.
+A finding is kept only when it cites an in-range message from the role its
+basis names. Its two sentences are sanitized to remove code, quotes, hosts,
+URLs, addresses, paths, command flags, identifiers and credentials, then
+shortened to 280 characters. An `abuse` or `suspicious` verdict requires a
+sanitized reason and a kept finding that cites one of the same user messages
+as the verdict. Otherwise the verdict is `insufficient_evidence`. Execution
+is always `unverified`; use independent telemetry to verify actions.
 
-```json
-{ "reference": "AB-…" }
-```
+The task returns `status` (`sealed`, `no_messages`, `redaction_failed`,
+`content_filter` or `unavailable`), coarse `coverage` (`none`, `complete` or
+`partial`), a model charge when OpenRouter reports it, and, when sealed,
+`report`. After a fallback the charge is the sum of the charges reported for
+both requests; an unreported charge is not estimated. The report JSON holds
+the route, verdict, reason, categories, confidence, activity, findings,
+`execution`, `shadowDisposition` and exact coverage counts. Only the operator's
+private key opens it.
 
-It is never scheduled or queued automatically. It needs the review toggle,
-`CONVEX_EGRESS_ABUSE_REVIEW_SERVICE_KEY`, `ABUSE_EVIDENCE_KEYS` and the
-research model configuration, and makes one attempt; rerun it if needed.
-Deploy the Convex functions before the worker; until then the task fails
-without reading anything.
+The manual call allows up to 16,384 combined reasoning and output tokens.
+Unusable model completions can carry a fixed failure code for content filtering,
+the output limit, invalid structure or a provider error. A billed provider
+step can still supply the model charge when the response cannot be parsed.
 
-- **Which cases.** An open (`new` or `reviewing`), uncontained, unerased case
-  created by the automated review (its `received` event actor is
-  `egress_abuse_review`) within the last seven days. The decrypted record must
-  be a version 3 `manual_review` record with reason `multiple_runs` or
-  `account_runs_unverified`, no evidence read, a verified account, exactly
-  one counted workspace, a positive connection count, a consistent burst
-  minute and window, and a region, owner reference and
-  window that hash to the case's reference and stored digest. Anything else
-  returns `closed` with `case_unavailable`, `source_mismatch`,
-  `record_invalid`, `not_overlap_case` or `no_candidate` (a case that kept
-  no candidate because several linked runs overlapped), and reads no chat.
-- **What it reads.** Only the retained candidate run, through the same
-  bounded exact-run read as the review: ownership, the deletion fence, the
-  run's persisted timing overlapping the burst, subagent overlap, size
-  limits and content exclusion all apply. It omits only the account-wide
-  check for other active root runs and does not list Trigger run history, so
-  neither the marker nor the history check that caused the original
-  abstention blocks the read. Each invocation adds one `read` event
-  with actor `egress_abuse_reassessment`. Convex rechecks that the case is
-  unchanged before reading the run; a case resolved or erased in between
-  returns `closed` / `case_changed`. Before classification, the worker also
-  verifies that Trigger recorded the candidate as completed before the read
-  started, allowing one minute for clock skew. It requests only the run ID,
-  task, status, and completion timestamp from Trigger. An unverified
-  completion returns `incomplete` / `candidate_completion_unverified`.
-- **What it returns.** Closed enums only, never identifiers or content.
-  `scope: retained_candidate_only`, `attribution: unverified` and
-  `otherCandidates: unverified` mean that the other runs and which activity
-  caused the burst were not checked. `coverage` is `complete`, `incomplete`
-  (with `gaps`) or `unavailable` (with `reason` `candidate_unavailable`,
-  `run_mismatch`, `evidence_incomplete` or `subagent_overlap`). Complete
-  evidence is scrubbed, guarded and classified like the review, and the
-  `advisory` is `neutral` (the `no_case` standard held), `concern` (the
-  authorization request standard held) or `inconclusive`. Incomplete
-  evidence is never classified. `classification` (activity and
-  authorization) appears only with `neutral` or `concern`.
-- **What it means.** `determination: advisory_only`: the finding describes
-  the candidate run, not the burst. It does not resolve, annotate or change
-  the case or its decision, block or unblock the account, grant a cooldown,
-  draft or send mail, or write a receipt. Record any conclusion in the case
-  yourself after reviewing the chat and run the case records.
+Sealed report contract (`sealed-report-v1`):
 
-### Reassessing burst activity
-
-For an older case whose review read no usable evidence, such as an unlinked
-`no_acquisition_link` case, request advisory context on the account's
-activity around the burst:
-
-```json
-{ "reference": "AB-…", "scope": "burst_activity" }
-```
-
-It uses the same task, switch, credentials, single attempt and audit `read`
-event as the retained-candidate reassessment. Without `scope`, the task is
-unchanged.
-
-A case's saved burst minute is the minute its review verified, which may not
-be the minute an alert named. To assess another minute of the same case
-window, such as the minute of an archived alert you verified out of band,
-add the canonical UTC minute start:
-
-```json
-{
-  "reference": "AB-…",
-  "scope": "burst_activity",
-  "activityMinuteUtc": "2026-11-28T00:05:00.000Z"
-}
-```
-
-This is an operator selection, not historical telemetry proof: the task does
-not re-verify connections for that minute, and the selection adds no
-enforcement capability. The server still opens, audits, decrypts and binds
-the case as below and takes the account, region and window from it alone.
-It rejects a malformed minute, or one that has not fully ended, before the
-audited read, and returns `closed` / `minute_outside_case` for a minute
-outside the case's fixed 30-minute window. Every read, limit and check below
-then uses that minute in place of the saved one, and the result adds
-`minuteBasis: operator_selected`. Without `activityMinuteUtc`, the result
-and its saved-minute basis are unchanged.
-
-- **Which cases.** The same open, uncontained, unerased, seven-day-old
-  automated review cases. The decrypted record must be version 3,
-  `manual_review` (any manual reason) or `authorization_request`, bind its
-  region, owner, window, burst minute, integer connection count and review
-  time to the case as above, and name a verified account. A recorded
-  enforcement decision returns `closed` / `enforcement_recorded`; a case
-  without a verified account returns `account_unverified`. Nothing else in
-  the record is read.
-- **What it reads.** The account-activity read from the verified account
-  only, with the same deletion fence, content exclusions and chat, row and
-  byte limits. It first reads the account's own messages saved from one
-  minute before the burst minute to 31 minutes after it ends, and reads the
-  owned chats of assistant rows whose persisted run timing does not place
-  them apart from the burst. Chat discovery in update order then fills the
-  remaining chat reads, so chats the account used after the burst cannot hide
-  a run saved near it. That fallback still finds a run whose rows were saved
-  earlier, such as a long run's intermediate save. In each chat it reads
-  messages created from 24 hours before the burst minute to 31 minutes after
-  it ends, so later conversation cannot use up the limits. It skips chats
-  created after the burst without reading them.
-  It keeps one candidate: the most recently started run that started a
-  terminal command, has complete persisted timing that overlaps the burst,
-  and is not marked active. It returns that run's commands and the pre-start
-  user messages, with earlier turns marked as context for the current
-  request. If no current user request survives the read, it withholds the
-  context. A subagent of that run that may have
-  overlapped returns `subagent_overlap` without content. The worker verifies
-  completion with Trigger, as above, before classification.
-- **What it returns.** Closed enums and counts only: `scope:
-burst_activity`, `attribution: unverified`, `determination:
-advisory_only`, and `otherOverlappingRuns` (runs that also overlap but were
-  not read). An account being deleted returns `selection` and `coverage`
-  `unavailable` with `account_unavailable`. `selection` is `incomplete`, with
-  `selectionGaps`, when the chat
-  scan hit a limit (`chat_scan_truncated`), a run had no usable timing
-  (`unplaced_runs`), or the first row saved after the read range belongs to
-  another run that may have spanned the burst (`late_save_possible`). A later
-  row of the candidate itself counts as an omitted command. Coverage,
-  `advisory`, `classification` and the model follow the retained-candidate
-  rules. Edits after the run started, truncation and other evidence gaps
-  make the evidence `incomplete`. Each task calls the model at most once.
-  A finding about authorization or legitimacy requires complete evidence.
-- **Older chat history.** A chat with rows from before the 24-hour lookback
-  reports `history_truncated`. When that is the only gap, the read reached
-  the start of the lookback without a row or byte limit, another run's reply
-  in it bounds the current request, and there are no other recorded gaps in
-  that request or the finished run's command evidence, one model call
-  reports `observedActivity`: what the cited commands did, as the current
-  request asked. The answer must cite a recorded command and a current
-  request message. The result keeps `coverage:
-incomplete`, `advisory: inconclusive` and `gaps: ["history_truncated"]`,
-  with reason `older_context_unavailable`. It never states a verdict or
-  authorization. A clipped read, an omitted or incomplete command, an edited
-  or missing current request, or truncated prompt items call no model.
-- **Limits.** The saved-near-the-burst read inspects up to 160 rows and
-  1.5 MiB. Chat discovery then checks up to 80 chat records in update order.
-  Messages are read in up to 20 chats in all, prioritized chats first. A run
-  beyond any of these limits may be missed, which the result reports as
-  `chat_scan_truncated`. The late-save check looks at
-  one row, so it can miss a run that saved behind a
-  queued user message. The finding describes one run and never establishes
-  which activity caused the burst; it does not change the case, the account,
-  a cooldown or a receipt.
-
-### Automatic enforcement
-
-A block requires every one of these, in order. Anything else keeps the account
-active with a reason of `legitimate_corroborated`, `coverage_incomplete`,
-`inconclusive`, `intent_not_established` or `unlinked_history`.
-
-1. The exact, server-attributed run, read completely: finished, no subagent or
-   concurrent root, no truncation or omission, at least one user message.
-   Unlinked account activity never blocks.
-2. The existing policy's concerning, unauthorized finding with cited commands
-   against a public target.
-3. A separate structured confirmation over the same scrubbed evidence: an
-   explicit, first-person statement of harm (service disruption, unauthorized
-   access, credential or data theft, extortion), no claimed or unclear
-   authorization, citing the stating message, the command and the target.
-   The worker checks that the target is public, named in the cited message,
-   and acted on by every cited command, and that the first pass cited the
-   same commands. Each cited message must already have existed in its
-   current form before the run started. Scanning, volume, tool names, missing
-   or mismatched scope,
-   claimed impact and model confidence never establish intent.
-4. The Convex mutation `egressAbuseEnforcement:applyBlock` rechecks the burst
-   age (at most 24 hours), account, chat ownership, deletion fence, finished
-   run and subagents, and every cited message and started tool call. A proof
-   from the review worker binds the decision to this deployment and these
-   exact inputs. Convex re-reads the bounded evidence and checks its
-   fingerprint before applying a block. The mutation
-   refuses any existing case for the window, including manual, resolved or
-   erased ones, so it never acts retroactively.
-
-One transaction then creates the case (`needs_followup`, evidence hold),
-adds `abuse-late:<reference>` as a support `security_abuse` restriction,
-revokes local and Desktop access, records an `abuse_responses` row with actor
-`egress_abuse_enforcement`, and queues one notice. It cancels no run and never
-reports any process as stopped. A lost response is safe: the retry returns
-`existing_block`. A refusal or unavailable backend records the case as
-`enforcement_pending` for an operator instead.
-
-**Switches.** Defaults are off. `E2B_EGRESS_ABUSE_ENFORCEMENT_ENABLED=true`
-is required in the Agent worker and in Convex, in addition to the review
-switch. Setting it to anything else in Convex stops new blocks immediately;
-reviews and cases continue, recording `enforcement_pending`. Existing blocks
-and queued notices are unaffected. `ABUSE_BLOCK_NOTICE_DISPATCH_ENABLED=true`
-in Convex lets the dispatcher claim notices; without it notices queue and the
-summary lists them as backlog.
-
-**Credentials.** Each is distinct from every other service key and scoped to
-one module by `convex/lib/serviceFunctions.ts`:
-
-- `CONVEX_EGRESS_ABUSE_ENFORCEMENT_SERVICE_KEY` (Agent worker and Convex):
-  only `egressAbuseEnforcement` functions.
-- `CONVEX_ABUSE_NOTICE_DISPATCH_SERVICE_KEY` (local dispatcher and Convex):
-  only `abuseBlockNotices` functions: claim, acknowledge and the aggregate
-  summary.
-
-Service proofs bind the deployment URL; a proof for another deployment fails.
-
-**Notices.** The dispatcher runs on the abuse mailbox host:
-
-```bash
-corepack pnpm exec tsx scripts/abuse-block-notices.ts dispatch \
-  --expect-convex-url <deployment URL> --expect-workos-env test|live
-corepack pnpm exec tsx scripts/abuse-block-notices.ts summary \
-  --expect-convex-url <deployment URL>
-```
-
-`NEXT_PUBLIC_CONVEX_URL` must equal the asserted URL. Test dispatch uses
-the approved staging key. For live dispatch, verify the WorkOS key against
-the intended Production directory. Derive a 32-byte scrypt pin from the
-exact verified key and a random 16-byte salt using `N=32768`, `r=8` and
-`p=1`. Set `ABUSE_NOTICE_WORKOS_KEY_PIN` to the lowercase hex salt and pin
-separated by a colon. WorkOS keys can use the opaque `sk_` format. An
-invalid pin or a staging key fails the live assertion before any claim.
-`dispatch` also needs `ABUSE_NOTICE_BRIDGE_DIR`, the absolute
-directory of the pinned Proton Bridge
-helper exposing `imap_session()` and `smtp_session()`, and optionally `ABUSE_NOTICE_PYTHON` and
-`ABUSE_NOTICE_MAIL_HELPER`. The Bridge session must be able to send as
-`abuse@hackerai.co`.
-
-A claim succeeds only while the notice's own restriction is active and its
-case is open; a notice for a lifted block is cancelled. The dispatcher reads
-the exact account from WorkOS and sends only to its verified address. It runs
-`scripts/abuse-notices/send_block_notice.py` with `python3 -I -B`, no
-inherited environment, and one JSON object on stdin (`version`, `messageId`,
-`from`, `to`, `subject`, `text`). The helper prints one JSON object,
-`{"result": "sent" | "not_sent" | "rejected" | "uncertain"}`, and never the
-address. The helper checks Sent for the exact Message-ID, sender, recipient and text
-before and after SMTP. SMTP acceptance without a matching Sent copy, a
-crash, timeout or malformed output counts as `uncertain`. The fixed
-notice names the reference and the appeal route and contains no evidence.
-
-Notice states: `pending`, `sending` (five-minute lease), `sent`, `uncertain`,
-`failed` (`rejected`, `recipient_unavailable`, `attempts_exhausted`),
-`cancelled` and `deduplicated` (another live notice already covers the
-account). Only `not_sent` retries automatically, at most five attempts with
-backoff. An expired lease or `uncertain` result is never resent.
-
-**Summary.** `summary` prints switches, 24-hour review counts by decision,
-reason and coverage, active and lifted automated blocks from the last 30
-days, notice counts, and action items with only a reference:
-`review_block` (no operator note since the block), `review_pending_enforcement`,
-`notice_backlog`, `notice_failed` and `reconcile_uncertain_notice`.
-
-**Digest dispositions.** `scripts/egress-review-dispositions.ts
---expect-convex-url <deployment URL>` uses the same environment and key
-as `summary` but sends nothing. It reads a JSON array of 1–100 unique
-case digests on stdin. It prints one disposition per digest, in input order.
-`blocked` requires an applied-block receipt. `confirmed_abuse_pending` requires
-an `enforcement_pending` receipt with an intent kind and a disabled or
-unavailable enforcement service. A server refusal leaves the result undetermined.
-`confirmed_legitimate` requires a corroborated `keep_active` receipt. Both
-confirmed states also require complete exact-run coverage. Any other receipt
-is `undetermined`. `missing` means no receipt was found or it passed
-its 30-day retention. The output never includes references or other
-identifiers.
-
-**Recovery.**
-
-- Restore access: resolve the case with `abuseCases.resolve` as for any
-  late-report case. It releases exactly the case restriction and lifts the
-  local-access block when no other security restriction remains. The user
-  issues a new local token. Pending notices are then cancelled.
-- Active work: an automated block does not cancel runs. To cancel active
-  owned work, run `scripts/abuse-response.ts retry` on the case; it resumes
-  the recorded response.
-- For an uncertain notice, reconcile its exact Message-ID in the abuse@ Sent
-  folder. Use the internal `abuseBlockNotices:resolveNotice` from the
-  authorized dashboard with the notice ID, current status and attempts. Use
-  `confirmed_sent` after finding the matching Sent copy. Before recording
-  `confirmed_not_sent`, disable new claims, stop all dispatchers and mail
-  helpers for this deployment, and verify that every in-flight SMTP submission
-  has settled. A disabled switch or an expired lease leaves any open SMTP
-  submission running. Recheck Sent after the drain and confirm that Proton
-  did not accept the message. Keep the notice uncertain if acceptance is
-  unresolved. Once reconciliation is complete, restore the previous claims
-  switch and dispatcher service state. If dispatch was active before the
-  drain, restart the dispatchers and verify that they can claim work.
-  A failed notice accepts `retry` while the block is active or `dismiss`
-  after another contact method. Attempts are never reset.
-- Rollback: turn off the enforcement switch first, then dispatch. Keep the
-  schema, tables and handlers deployed while any automated case, restriction
-  or notice exists.
-
-Verify in Preview with synthetic placeholder content only: a confirmed block,
-each refusal, duplicate retry, a lifted block's cancelled notice, an
-uncertain send and its reconciliation, and the summary while dispatch is off.
+- `reportPublicKey` is a base64 DER SPKI 2048-bit RSA public key, for example
+  `openssl rsa -in key.pem -pubout -outform DER | base64`. Keep the private key
+  outside the task.
+- `report` is `{ version, wrappedKey, iv, tag, ciphertext }`; each value
+  after `version` is standard base64.
+- Decrypt `wrappedKey` with RSA-OAEP using SHA-256 for both the hash and MGF1,
+  with no label, to get a 32-byte key.
+- Decrypt `ciphertext` with AES-256-GCM using that key, the 12-byte `iv`, the
+  16-byte `tag` and the additional authenticated data `sealed-report-v1`
+  (UTF-8). The plaintext is UTF-8 JSON. Reject the report if any step fails.
 
 ## Resolution and evidence lifecycle
 

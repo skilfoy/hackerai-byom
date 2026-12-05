@@ -11,7 +11,6 @@ import {
 } from "@/lib/suspensions";
 import { getChatById } from "@/lib/db/actions";
 import { ChatSDKError, ERROR_SURFACES, ERROR_TYPES } from "@/lib/errors";
-import { phLogger } from "@/lib/posthog/server";
 import { getExecutionRegionForVercelRequest } from "@/lib/api/trigger-region";
 import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { getAttachmentDownloadFailureContext } from "@/lib/ai/tools/utils/attachment-download-diagnostics";
@@ -20,8 +19,11 @@ import {
   isLocalCommandRelayUnsubscribedError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import { getE2BConnectConflictMessageSignal } from "@/lib/ai/tools/utils/e2b-errors";
+import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
+  RECOVERY_WORKSPACE_PHASES,
   WORKSPACE_ACCESS_STEPS,
   workspaceRequest,
   WorkspaceFileError,
@@ -186,6 +188,32 @@ function describeLocalReaderDispatch(error: unknown): Diagnostics {
   }
 }
 
+/** Closed SDK/transport labels for an unexpected Cloud resume connect
+ * rejection. The status is the error's reported statusCode, not an observed
+ * response; the conflict signal exists only for an SDK 409. */
+function describeCloudConnect(error: unknown): Diagnostics {
+  try {
+    const context = checkpointCloudErrorContext(error);
+    const conflict = getE2BConnectConflictMessageSignal(error);
+    return {
+      connect_error_kind: context.cloud_error_kind,
+      connect_reported_status: context.cloud_http_status,
+      ...(context.cloud_type_error_signal === undefined
+        ? {}
+        : {
+            connect_type_error_signal: context.cloud_type_error_signal,
+            ...(context.cloud_transport_code === undefined
+              ? {}
+              : { connect_transport_code: context.cloud_transport_code }),
+          }),
+      ...(conflict ? { connect_conflict_message_signal: conflict } : {}),
+    };
+  } catch {
+    // Optional detail must not drop the existing rejection fields.
+    return {};
+  }
+}
+
 function logRejection(
   status: number,
   action: string | undefined,
@@ -233,8 +261,9 @@ function describeSchemaFailure(
 function describeFailure(
   error: unknown,
   stage: Stage,
-  // Only for a list request; adds fixed labels to an unexpected failure.
-  listAccess?: WorkspaceAccess,
+  // List and Cloud resume pass fixed access labels for unexpected failures.
+  access?: WorkspaceAccess,
+  action?: string,
 ): Rejection {
   if (error instanceof AuthorizationRejection)
     return { reason: error.reason, stage };
@@ -271,6 +300,20 @@ function describeFailure(
       stage,
       recovery_reason:
         CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error),
+      // Cloud list/resume only: the access step, and the validated persisted
+      // phase when the adapter refused before the availability fence.
+      ...(stage === "workspace" && access?.reader === "cloud"
+        ? {
+            ...(access.step && ACCESS_STEPS.has(access.step)
+              ? { failed_step: access.step }
+              : {}),
+            ...(access.step === "lookup" &&
+            access.recoveryWorkspacePhase &&
+            RECOVERY_WORKSPACE_PHASES.includes(access.recoveryWorkspacePhase)
+              ? { recovery_workspace_phase: access.recoveryWorkspacePhase }
+              : {}),
+          }
+        : {}),
     };
   return {
     reason: "unexpected_error",
@@ -279,14 +322,19 @@ function describeFailure(
       error instanceof Error && ERROR_NAMES.has(error.name)
         ? error.name
         : "other",
-    ...(stage === "workspace" && listAccess
+    ...(stage === "workspace" && access
       ? {
-          reader: listAccess.reader,
-          ...(listAccess.step && ACCESS_STEPS.has(listAccess.step)
-            ? { failed_step: listAccess.step }
+          reader: access.reader,
+          ...(access.step && ACCESS_STEPS.has(access.step)
+            ? { failed_step: access.step }
             : {}),
-          ...(listAccess.reader === "local" && listAccess.step === "run_reader"
+          ...(access.reader === "local" && access.step === "run_reader"
             ? describeLocalReaderDispatch(error)
+            : {}),
+          ...(access.reader === "cloud" &&
+          access.step === "connect" &&
+          action === "resume"
+            ? describeCloudConnect(error)
             : {}),
         }
       : {}),
@@ -329,10 +377,12 @@ export async function GET(req: NextRequest) {
   try {
     const chatId = req.nextUrl.searchParams.get("chatId");
     if (!chatId || chatId.length > 128) return json({ enabled: false }, 400);
-    // Read-only capability probe: it may retry one transport failure of the
-    // history read. POST keeps the single read before any sandbox access.
+    // Read-only capability probe: it may retry one transport failure or plain
+    // HTTP 503 of the history read. POST keeps the single read before any
+    // sandbox access.
     await authorize(req, chatId, undefined, {
       retryNetworkFailure: true,
+      retryServiceUnavailable: true,
       signal: req.signal,
     });
     return json({ enabled: true });
@@ -342,8 +392,6 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const started = Date.now();
-  let userId: string | undefined;
   let action: string | undefined;
   const progress: { stage: Stage } = { stage: "request" };
   let access: WorkspaceAccess | undefined;
@@ -377,7 +425,7 @@ export async function POST(req: NextRequest) {
     const input = parsed.data;
     action = input.action;
     const auth = await authorize(req, input.chatId, progress);
-    userId = auth.userId;
+    const userId = auth.userId;
     const preference = input.environment ?? auth.chat.sandbox_type ?? "e2b";
     const local = preference !== "e2b" && preference !== "cloud";
     if (!local && auth.subscription === "free")
@@ -436,21 +484,8 @@ export async function POST(req: NextRequest) {
           access,
         );
     access = undefined;
-    phLogger.event("workspace_files_operation", {
-      userId,
-      action,
-      outcome: "success",
-      duration_ms: Date.now() - started,
-    });
     return json(result);
   } catch (error) {
-    if (userId)
-      phLogger.event("workspace_files_operation", {
-        userId,
-        action,
-        outcome: "error",
-        duration_ms: Date.now() - started,
-      });
     // Only a local reader reached after authorization can return a connection
     // for the client to recheck. The relay rejected it before publication.
     const disconnected =
@@ -458,12 +493,12 @@ export async function POST(req: NextRequest) {
         ? relayDisconnectedResponse(error)
         : undefined;
     const response = disconnected ?? failure(error);
+    const workspaceDiagnostics =
+      action === "list" || (action === "resume" && access?.reader === "cloud")
+        ? access
+        : undefined;
     logRejection(response.status, action, () =>
-      describeFailure(
-        error,
-        progress.stage,
-        action === "list" ? access : undefined,
-      ),
+      describeFailure(error, progress.stage, workspaceDiagnostics, action),
     );
     return response;
   }
