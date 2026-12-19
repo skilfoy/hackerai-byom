@@ -40,6 +40,10 @@ export const SIDEBAR_OPEN_PROJECT_IDS_STORAGE_KEY =
   "hackerai:sidebar:open-projects:v1";
 export const SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX =
   "hackerai:sidebar:task-last-visited-at:v1:";
+export const CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY =
+  "hackerai:chat:computer-sidebar:v1";
+const MAX_CHAT_COMPUTER_SIDEBAR_ENTRIES = 50;
+const MAX_PERSISTED_COMPUTER_TABS = 20;
 const DRAFT_ATTACHMENT_RESTORE_TTL_MS = 24 * 60 * 60 * 1000;
 const HAS_AUTHENTICATED_BEFORE_STORAGE_KEY = "hackerai_has_authed_before";
 const SELECTED_MODEL_STORAGE_KEY = "selected_model";
@@ -54,6 +58,9 @@ let sidebarTaskLastVisitedAtMemory: Record<string, number> = {};
 let sidebarTaskLastVisitedAtSubscriberCount = 0;
 let draftStoreMemory:
   { raw: string | null; store: ConversationDraftStore } | undefined;
+let chatComputerSidebarStoreMemory:
+  | { raw: string | null; store: ChatComputerSidebarStore; dirty: boolean }
+  | undefined;
 
 const isBrowser = (): boolean => typeof window !== "undefined";
 
@@ -484,7 +491,11 @@ export const readSelectedModel = (): SelectedModel | null => {
     if (coerced) {
       // If the stored value was a legacy underlying-model id, rewrite it.
       if (raw !== coerced) {
-        window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, coerced);
+        try {
+          window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, coerced);
+        } catch {
+          // A full or blocked store must not drop the migrated selection.
+        }
       }
       return coerced;
     }
@@ -717,6 +728,153 @@ export const removeDraftAttachments = (id: string): void => {
   writeDraftStore(store);
 };
 
+/** The parts of a draft one composer owns; fields are never mixed across tabs. */
+export type ConversationDraftSnapshot = {
+  content: string;
+  attachments: ConversationDraftAttachment[];
+  goalMode: boolean;
+};
+
+export const EMPTY_DRAFT_SNAPSHOT: ConversationDraftSnapshot = {
+  content: "",
+  attachments: [],
+  goalMode: false,
+};
+
+export const createDraftSnapshot = (
+  content: string,
+  attachments: unknown,
+  goalMode: boolean,
+): ConversationDraftSnapshot => ({
+  content,
+  attachments: normalizeDraftAttachments(attachments),
+  goalMode,
+});
+
+export const readConversationDraft = (id: string): ConversationDraft | null =>
+  readDraftStore().drafts.find((draft) => draft.id === id) ?? null;
+
+export const getDraftSnapshot = (
+  draft: ConversationDraft | null,
+): ConversationDraftSnapshot =>
+  createDraftSnapshot(
+    typeof draft?.content === "string" ? draft.content : "",
+    draft?.attachments,
+    draft?.goalMode === true,
+  );
+
+export const isEmptyDraftSnapshot = (
+  snapshot: ConversationDraftSnapshot,
+): boolean =>
+  !snapshot.content.trim() &&
+  snapshot.attachments.length === 0 &&
+  !snapshot.goalMode;
+
+// The stored file identifies an attachment. Its metadata can be refreshed
+// after a restore without the draft changing.
+const draftAttachmentKey = (attachment: ConversationDraftAttachment) =>
+  attachment.storage === "local-desktop"
+    ? `local-desktop:${attachment.generatedTextAttachmentId}`
+    : `s3:${attachment.fileId}`;
+
+export const draftAttachmentKeys = (
+  snapshot: ConversationDraftSnapshot,
+): string[] => snapshot.attachments.map(draftAttachmentKey);
+
+export const areDraftSnapshotsEqual = (
+  left: ConversationDraftSnapshot,
+  right: ConversationDraftSnapshot,
+): boolean =>
+  left.content === right.content &&
+  left.goalMode === right.goalMode &&
+  left.attachments.length === right.attachments.length &&
+  left.attachments.every(
+    (file, index) =>
+      draftAttachmentKey(file) === draftAttachmentKey(right.attachments[index]),
+  );
+
+/** Whether `left` is exactly the saved record `right`, including when it was saved. */
+const isSameDraftRecord = (
+  left: ConversationDraft | null,
+  right: ConversationDraft | null,
+): boolean =>
+  left === null || right === null
+    ? left === right
+    : left.timestamp === right.timestamp &&
+      areDraftSnapshotsEqual(getDraftSnapshot(left), getDraftSnapshot(right));
+
+/**
+ * Save one composer's whole draft, replacing every field of the chat's record,
+ * or remove the record when the snapshot is empty. Returns the stored record.
+ */
+const saveDraft = (
+  store: ConversationDraftStore,
+  id: string,
+  snapshot: ConversationDraftSnapshot,
+): ConversationDraft | null => {
+  const idx = store.drafts.findIndex((draft) => draft.id === id);
+  if (isEmptyDraftSnapshot(snapshot)) {
+    if (idx >= 0) {
+      writeDraftStore({
+        ...store,
+        drafts: store.drafts.filter((draft) => draft.id !== id),
+      });
+    }
+    return null;
+  }
+  const attachments = normalizeDraftAttachments(snapshot.attachments);
+  const entry: ConversationDraft = {
+    id,
+    content: snapshot.content,
+    ...(snapshot.goalMode ? { goalMode: true as const } : {}),
+    timestamp: Date.now(),
+    ...(attachments.length > 0 ? { attachments } : {}),
+  };
+  const drafts = [...store.drafts];
+  if (idx >= 0) drafts[idx] = entry;
+  else drafts.push(entry);
+  writeDraftStore({ ...store, drafts });
+  return entry;
+};
+
+export const writeConversationDraft = (
+  id: string,
+  snapshot: ConversationDraftSnapshot,
+) => saveDraft(readDraftStore(), id, snapshot);
+
+/**
+ * Replace or remove a draft only while it is still `expected`, so a late
+ * clear or reset cannot erase a draft another tab saved since. Returns the
+ * stored record, or undefined when the draft was left alone.
+ */
+export const replaceDraftIfCurrent = (
+  id: string,
+  expected: ConversationDraft | null,
+  snapshot: ConversationDraftSnapshot,
+): ConversationDraft | null | undefined => {
+  const store = readDraftStore();
+  const current = store.drafts.find((draft) => draft.id === id) ?? null;
+  return isSameDraftRecord(current, expected)
+    ? saveDraft(store, id, snapshot)
+    : undefined;
+};
+
+// An accepted send in a sibling tab may remove the record we saw at submit.
+// A newer edit takes priority, and logout removes the entire store.
+export const restoreRefusedDraft = (
+  id: string,
+  atSubmit: ConversationDraft | null,
+  snapshot: ConversationDraftSnapshot,
+  userId: string | undefined,
+) => {
+  const store = readDraftStore();
+  if (!draftStoreMemory?.raw || (store.userId && store.userId !== userId))
+    return;
+  const current = store.drafts.find((draft) => draft.id === id);
+  if (current && !isSameDraftRecord(current, atSubmit)) return;
+  return saveDraft(store, id, snapshot);
+};
+
 export const removeDraft = (id: string): void => {
   const store = readDraftStore();
   const nextDrafts = store.drafts.filter((d) => d.id !== id);
@@ -761,5 +919,467 @@ export const cleanupExpiredDrafts = (): void => {
   } catch (error) {
     // Silently fail - cleanup is not critical
     console.warn("[Draft Cleanup] Failed to cleanup expired drafts:", error);
+  }
+};
+
+export type PersistedComputerCapturedTab = {
+  capturedId: string;
+  name: string;
+};
+
+export type PersistedComputerSubagentTab = {
+  key: string;
+  subagentId: string;
+  parentMessageId: string;
+  toolCallId: string;
+  resolvedParentMessageId?: string;
+};
+
+export type PersistedChatComputerSidebarState = {
+  open: true;
+  updatedAt: number;
+  activeTab: string;
+  activityToolCallId?: string;
+  activityIndex?: number;
+  filesSource?: "chat" | "workspace";
+  workspacePath?: string;
+  workspaceTree?: boolean;
+  workspaceGrid?: boolean;
+  capturedTabs?: PersistedComputerCapturedTab[];
+  subagentList?: {
+    parentMessageId: string;
+    toolCallId: string;
+  };
+  subagentListOwner?: string | null;
+  subagentTabs?: PersistedComputerSubagentTab[];
+  nestedView?: { kind: "goal" };
+};
+
+type ChatComputerSidebarStore = {
+  userId?: string;
+  entries: Record<string, PersistedChatComputerSidebarState>;
+};
+
+const parsePersistedChatComputerSidebarState = (
+  value: unknown,
+): PersistedChatComputerSidebarState | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.open !== true) return undefined;
+  if (typeof record.activeTab !== "string" || record.activeTab.length === 0) {
+    return undefined;
+  }
+  const updatedAt =
+    typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt)
+      ? record.updatedAt
+      : 0;
+
+  const entry: PersistedChatComputerSidebarState = {
+    open: true,
+    updatedAt,
+    activeTab: record.activeTab,
+  };
+
+  if (
+    typeof record.activityToolCallId === "string" &&
+    record.activityToolCallId.length > 0
+  ) {
+    entry.activityToolCallId = record.activityToolCallId;
+  }
+  if (
+    typeof record.activityIndex === "number" &&
+    Number.isInteger(record.activityIndex) &&
+    record.activityIndex >= 0
+  ) {
+    entry.activityIndex = record.activityIndex;
+  }
+  if (record.filesSource === "chat" || record.filesSource === "workspace") {
+    entry.filesSource = record.filesSource;
+  }
+  if (typeof record.workspacePath === "string") {
+    entry.workspacePath = record.workspacePath;
+  }
+  if (typeof record.workspaceTree === "boolean") {
+    entry.workspaceTree = record.workspaceTree;
+  }
+  if (typeof record.workspaceGrid === "boolean") {
+    entry.workspaceGrid = record.workspaceGrid;
+  }
+  if (Array.isArray(record.capturedTabs)) {
+    const capturedTabs: PersistedComputerCapturedTab[] = [];
+    for (const item of record.capturedTabs) {
+      if (capturedTabs.length >= MAX_PERSISTED_COMPUTER_TABS) break;
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as Record<string, unknown>).capturedId === "string" &&
+        typeof (item as Record<string, unknown>).name === "string"
+      ) {
+        const { capturedId, name } = item as PersistedComputerCapturedTab;
+        if (capturedId.length > 0) {
+          capturedTabs.push({ capturedId, name });
+        }
+      }
+    }
+    if (capturedTabs.length > 0) entry.capturedTabs = capturedTabs;
+  }
+  if (record.subagentList && typeof record.subagentList === "object") {
+    const list = record.subagentList as Record<string, unknown>;
+    if (
+      typeof list.parentMessageId === "string" &&
+      list.parentMessageId.length > 0 &&
+      typeof list.toolCallId === "string"
+    ) {
+      entry.subagentList = {
+        parentMessageId: list.parentMessageId,
+        toolCallId: list.toolCallId,
+      };
+    }
+  }
+  if (
+    record.subagentListOwner === null ||
+    typeof record.subagentListOwner === "string"
+  ) {
+    entry.subagentListOwner = record.subagentListOwner;
+  }
+  if (Array.isArray(record.subagentTabs)) {
+    const subagentTabs: PersistedComputerSubagentTab[] = [];
+    for (const item of record.subagentTabs) {
+      if (subagentTabs.length >= MAX_PERSISTED_COMPUTER_TABS) break;
+      if (!item || typeof item !== "object") continue;
+      const tab = item as Record<string, unknown>;
+      if (
+        typeof tab.key === "string" &&
+        tab.key.length > 0 &&
+        typeof tab.subagentId === "string" &&
+        tab.subagentId.length > 0 &&
+        typeof tab.parentMessageId === "string" &&
+        tab.parentMessageId.length > 0 &&
+        typeof tab.toolCallId === "string"
+      ) {
+        subagentTabs.push({
+          key: tab.key,
+          subagentId: tab.subagentId,
+          parentMessageId: tab.parentMessageId,
+          toolCallId: tab.toolCallId,
+          ...(typeof tab.resolvedParentMessageId === "string" &&
+          tab.resolvedParentMessageId.length > 0
+            ? { resolvedParentMessageId: tab.resolvedParentMessageId }
+            : {}),
+        });
+      }
+    }
+    if (subagentTabs.length > 0) entry.subagentTabs = subagentTabs;
+  }
+  if (
+    record.nestedView &&
+    typeof record.nestedView === "object" &&
+    (record.nestedView as Record<string, unknown>).kind === "goal"
+  ) {
+    entry.nestedView = { kind: "goal" };
+  }
+
+  return entry;
+};
+
+const parseChatComputerSidebarStore = (
+  raw: string | null,
+): ChatComputerSidebarStore => {
+  const empty: ChatComputerSidebarStore = {
+    entries: Object.create(null) as Record<
+      string,
+      PersistedChatComputerSidebarState
+    >,
+  };
+  if (!raw) return empty;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return empty;
+    const record = parsed as Record<string, unknown>;
+    const userId =
+      typeof record.userId === "string" && record.userId.length > 0
+        ? record.userId
+        : undefined;
+    const rawEntries = record.entries;
+    const entries: Record<string, PersistedChatComputerSidebarState> =
+      Object.create(null);
+    if (rawEntries && typeof rawEntries === "object") {
+      for (const [chatId, rawValue] of Object.entries(
+        rawEntries as Record<string, unknown>,
+      )) {
+        if (!chatId) continue;
+        const parsedEntry = parsePersistedChatComputerSidebarState(rawValue);
+        if (parsedEntry) {
+          entries[chatId] = parsedEntry;
+        }
+      }
+    }
+    return { ...(userId ? { userId } : {}), entries };
+  } catch {
+    return empty;
+  }
+};
+
+const readChatComputerSidebarStore = (): ChatComputerSidebarStore => {
+  if (!isBrowser()) {
+    return {
+      entries: Object.create(null) as Record<
+        string,
+        PersistedChatComputerSidebarState
+      >,
+    };
+  }
+  try {
+    const raw = window.localStorage.getItem(
+      CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
+    );
+    if (chatComputerSidebarStoreMemory?.raw === raw) {
+      return chatComputerSidebarStoreMemory.store;
+    }
+    const store = parseChatComputerSidebarStore(raw);
+    chatComputerSidebarStoreMemory = { raw, store, dirty: false };
+    return store;
+  } catch {
+    return (
+      chatComputerSidebarStoreMemory?.store ?? {
+        entries: Object.create(null) as Record<
+          string,
+          PersistedChatComputerSidebarState
+        >,
+      }
+    );
+  }
+};
+
+const writeChatComputerSidebarStore = (
+  store: ChatComputerSidebarStore,
+): void => {
+  if (!isBrowser()) return;
+  const entryPairs = Object.entries(store.entries);
+  if (entryPairs.length > MAX_CHAT_COMPUTER_SIDEBAR_ENTRIES) {
+    entryPairs.sort(([, a], [, b]) => b.updatedAt - a.updatedAt);
+    const pruned: Record<string, PersistedChatComputerSidebarState> =
+      Object.create(null);
+    for (const [key, value] of entryPairs.slice(
+      0,
+      MAX_CHAT_COMPUTER_SIDEBAR_ENTRIES,
+    )) {
+      pruned[key] = value;
+    }
+    store = {
+      ...(store.userId ? { userId: store.userId } : {}),
+      entries: pruned,
+    };
+  }
+
+  const previousRaw = chatComputerSidebarStoreMemory?.raw ?? null;
+  try {
+    if (Object.keys(store.entries).length === 0) {
+      window.localStorage.removeItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY);
+      chatComputerSidebarStoreMemory = { raw: null, store, dirty: false };
+      return;
+    }
+    const raw = JSON.stringify({
+      ...(store.userId ? { userId: store.userId } : {}),
+      entries: store.entries,
+    });
+    window.localStorage.setItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY, raw);
+    chatComputerSidebarStoreMemory = { raw, store, dirty: false };
+  } catch {
+    chatComputerSidebarStoreMemory = { raw: previousRaw, store, dirty: true };
+  }
+};
+
+export const readChatComputerSidebarState = (
+  chatId: string,
+  userId?: string,
+): PersistedChatComputerSidebarState | undefined => {
+  if (!isBrowser() || !chatId) return undefined;
+  const store = readChatComputerSidebarStore();
+  if (userId && store.userId && store.userId !== userId) {
+    clearAllChatComputerSidebarStates();
+    return undefined;
+  }
+  return Object.hasOwn(store.entries, chatId)
+    ? store.entries[chatId]
+    : undefined;
+};
+
+export const hasOpenChatComputerSidebarState = (
+  chatId: string,
+  userId?: string,
+): boolean => Boolean(readChatComputerSidebarState(chatId, userId)?.open);
+
+function limitComputerTabs<T>(tabs: T[], isActive: (tab: T) => boolean): T[] {
+  if (tabs.length <= MAX_PERSISTED_COMPUTER_TABS) return tabs;
+  const recent = tabs.slice(-MAX_PERSISTED_COMPUTER_TABS);
+  const active = tabs.find(isActive);
+  if (active && !recent.includes(active)) recent[0] = active;
+  return recent;
+}
+
+const arePersistedComputerSidebarStatesEqual = (
+  left: PersistedChatComputerSidebarState,
+  right: Omit<PersistedChatComputerSidebarState, "updatedAt">,
+): boolean => {
+  if (
+    left.open !== right.open ||
+    left.activeTab !== right.activeTab ||
+    left.activityToolCallId !== right.activityToolCallId ||
+    left.activityIndex !== right.activityIndex ||
+    left.filesSource !== right.filesSource ||
+    left.workspacePath !== right.workspacePath ||
+    left.workspaceTree !== right.workspaceTree ||
+    left.workspaceGrid !== right.workspaceGrid ||
+    left.subagentListOwner !== right.subagentListOwner ||
+    left.nestedView?.kind !== right.nestedView?.kind
+  ) {
+    return false;
+  }
+
+  if (
+    left.subagentList?.parentMessageId !==
+      right.subagentList?.parentMessageId ||
+    left.subagentList?.toolCallId !== right.subagentList?.toolCallId
+  ) {
+    return false;
+  }
+
+  const leftCaptured = left.capturedTabs;
+  const rightCaptured = right.capturedTabs;
+  if ((leftCaptured?.length ?? 0) !== (rightCaptured?.length ?? 0)) {
+    return false;
+  }
+  if (leftCaptured && rightCaptured) {
+    for (let i = 0; i < leftCaptured.length; i++) {
+      if (
+        leftCaptured[i].capturedId !== rightCaptured[i].capturedId ||
+        leftCaptured[i].name !== rightCaptured[i].name
+      ) {
+        return false;
+      }
+    }
+  }
+
+  const leftSubagents = left.subagentTabs;
+  const rightSubagents = right.subagentTabs;
+  if ((leftSubagents?.length ?? 0) !== (rightSubagents?.length ?? 0)) {
+    return false;
+  }
+  if (leftSubagents && rightSubagents) {
+    for (let i = 0; i < leftSubagents.length; i++) {
+      if (
+        leftSubagents[i].key !== rightSubagents[i].key ||
+        leftSubagents[i].subagentId !== rightSubagents[i].subagentId ||
+        leftSubagents[i].parentMessageId !==
+          rightSubagents[i].parentMessageId ||
+        leftSubagents[i].toolCallId !== rightSubagents[i].toolCallId ||
+        leftSubagents[i].resolvedParentMessageId !==
+          rightSubagents[i].resolvedParentMessageId
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+};
+
+export const writeChatComputerSidebarState = (
+  chatId: string,
+  state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">,
+  userId?: string,
+): void => {
+  if (!isBrowser() || !chatId) return;
+  const current = readChatComputerSidebarStore();
+  const switchedUser = Boolean(
+    userId && current.userId && current.userId !== userId,
+  );
+  const nextUserId = userId ?? current.userId;
+  const nextStateWithoutTimestamp: Omit<
+    PersistedChatComputerSidebarState,
+    "updatedAt"
+  > = {
+    ...state,
+    ...(state.capturedTabs && {
+      capturedTabs: limitComputerTabs(
+        state.capturedTabs,
+        (tab) => state.activeTab === `captured:${tab.capturedId}`,
+      ),
+    }),
+    ...(state.subagentTabs && {
+      subagentTabs: limitComputerTabs(
+        state.subagentTabs,
+        (tab) => state.activeTab === `subagent:${tab.key}`,
+      ),
+    }),
+    open: true,
+  };
+
+  if (
+    !chatComputerSidebarStoreMemory?.dirty &&
+    !switchedUser &&
+    current.userId === nextUserId &&
+    Object.hasOwn(current.entries, chatId) &&
+    arePersistedComputerSidebarStatesEqual(
+      current.entries[chatId],
+      nextStateWithoutTimestamp,
+    )
+  ) {
+    return;
+  }
+
+  const baseEntries: Record<string, PersistedChatComputerSidebarState> =
+    switchedUser
+      ? Object.create(null)
+      : Object.assign(Object.create(null), current.entries);
+
+  baseEntries[chatId] = {
+    ...nextStateWithoutTimestamp,
+    updatedAt: Date.now(),
+  };
+
+  writeChatComputerSidebarStore({
+    ...(nextUserId ? { userId: nextUserId } : {}),
+    entries: baseEntries,
+  });
+};
+
+export const removeChatComputerSidebarState = (
+  chatId: string,
+  userId?: string,
+): void => {
+  if (!isBrowser() || !chatId) return;
+  const current = readChatComputerSidebarStore();
+  if (userId && current.userId && current.userId !== userId) {
+    clearAllChatComputerSidebarStates();
+    return;
+  }
+  if (!Object.hasOwn(current.entries, chatId)) return;
+  const nextEntries: Record<string, PersistedChatComputerSidebarState> =
+    Object.assign(Object.create(null), current.entries);
+  delete nextEntries[chatId];
+  writeChatComputerSidebarStore({
+    ...(current.userId ? { userId: current.userId } : {}),
+    entries: nextEntries,
+  });
+};
+
+export const clearAllChatComputerSidebarStates = (): void => {
+  if (!isBrowser()) return;
+  chatComputerSidebarStoreMemory = {
+    raw: null,
+    store: {
+      entries: Object.create(null) as Record<
+        string,
+        PersistedChatComputerSidebarState
+      >,
+    },
+    dirty: false,
+  };
+  try {
+    window.localStorage.removeItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY);
+  } catch {
+    // ignore
   }
 };

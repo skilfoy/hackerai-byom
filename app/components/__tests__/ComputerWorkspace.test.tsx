@@ -6,7 +6,18 @@ import {
   within,
 } from "@testing-library/react";
 import { ComputerWorkspace } from "../ComputerWorkspace";
+import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
 import type { SidebarContent } from "@/types/chat";
+
+jest.mock("@/lib/workspace-preview/chat-files", () => {
+  const actual = jest.requireActual<
+    typeof import("@/lib/workspace-preview/chat-files")
+  >("@/lib/workspace-preview/chat-files");
+  return {
+    ...actual,
+    collectChatFiles: jest.fn(actual.collectChatFiles),
+  };
+});
 import { downloadFile } from "@/lib/utils/file-download";
 const mockGetUrl = jest.fn();
 let mockOverlay = false;
@@ -913,4 +924,285 @@ it("shows an opened subagent on phones with ways back to the list and to close i
     "true",
   );
   expect(global.fetch).not.toHaveBeenCalled();
+});
+
+it("skips chat-file scanning while closed and disables saved-file queries outside Files and captured previews", () => {
+  const collectSpy = jest.mocked(collectChatFiles);
+  collectSpy.mockClear();
+
+  const { rerender } = render(
+    <ComputerWorkspace {...props} open={false} selection={activity} />,
+  );
+  expect(collectSpy).not.toHaveBeenCalled();
+  expect(mockSavedQuery.mock.calls.every(([, args]) => args === "skip")).toBe(
+    true,
+  );
+
+  // Opening on Activity scans once for sidebar affordances but keeps saved-files skipped.
+  rerender(<ComputerWorkspace {...props} open selection={activity} />);
+  expect(collectSpy).toHaveBeenCalledTimes(1);
+  expect(mockSavedQuery.mock.calls.every(([, args]) => args === "skip")).toBe(
+    true,
+  );
+
+  // Switching to Files enables the saved-file query; returning to Activity skips it again.
+  fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(
+    expect.anything(),
+    { chatId: "chat" },
+    { initialNumItems: 14 },
+  );
+
+  fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(expect.anything(), "skip", {
+    initialNumItems: 14,
+  });
+
+  // Opening an older saved captured preview and switching back to Activity
+  // must keep saved-file loading enabled so the mounted preview isn't dropped.
+  mockSavedPage = {
+    results: [
+      {
+        id: "older-saved",
+        role: "assistant",
+        fileDetails: [
+          {
+            fileId: "file-saved",
+            name: "evidence.pdf",
+            mediaType: "application/pdf",
+            sizeBytes: 128,
+          },
+        ],
+      },
+    ],
+    status: "Exhausted",
+    loadMore: () => {},
+  };
+  fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+  fireEvent.click(
+    within(
+      screen.getByRole("navigation", { name: "Files in this chat" }),
+    ).getByRole("button", { name: /evidence\.pdf/ }),
+  );
+  expect(screen.getByRole("tab", { name: "evidence.pdf" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+
+  fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(
+    expect.anything(),
+    { chatId: "chat" },
+    { initialNumItems: 14 },
+  );
+
+  // Closing the captured preview while on Activity disables saved loading again.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Close evidence.pdf tab" }),
+  );
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(expect.anything(), "skip", {
+    initialNumItems: 14,
+  });
+});
+
+it("restores an exact Activity tool execution by toolCallId across cold message hydration", () => {
+  const toolMessages = [
+    {
+      id: "m1",
+      role: "assistant" as const,
+      parts: [
+        {
+          type: "tool-shell",
+          toolCallId: "tc-first",
+          state: "output-available",
+          input: { command: "echo first" },
+          output: { output: "first\n" },
+        },
+        {
+          type: "tool-shell",
+          toolCallId: "tc-second",
+          state: "output-available",
+          input: { command: "echo second" },
+          output: { output: "second\n" },
+        },
+      ],
+    },
+  ];
+  const onWorkspaceStateChange = jest.fn();
+  const initialWorkspaceState = {
+    open: true as const,
+    updatedAt: 1,
+    activeTab: "activity",
+    activityToolCallId: "tc-first",
+    activityIndex: 0,
+  };
+
+  // Before messages hydrate on cold reload, stay quiet rather than flashing empty activity.
+  const { rerender } = render(
+    <ComputerWorkspace
+      {...props}
+      messages={[]}
+      selection={null}
+      openRequest={2}
+      initialWorkspaceState={initialWorkspaceState}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+      renderActivity={(content) => (
+        <div data-testid="restored-activity">
+          {content?.toolCallId ?? "none"}
+        </div>
+      )}
+    />,
+  );
+  expect(
+    screen.queryByText("Agent activity appears here when tools run."),
+  ).not.toBeInTheDocument();
+
+  // Once messages arrive, lock onto the exact saved toolCallId (not the latest tool).
+  rerender(
+    <ComputerWorkspace
+      {...props}
+      messages={toolMessages as any}
+      selection={null}
+      openRequest={2}
+      initialWorkspaceState={initialWorkspaceState}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+      renderActivity={(content) => (
+        <div data-testid="restored-activity">
+          {content?.toolCallId ?? "none"}
+        </div>
+      )}
+    />,
+  );
+  expect(screen.getByTestId("restored-activity")).toHaveTextContent("tc-first");
+  expect(onWorkspaceStateChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      activeTab: "activity",
+      activityToolCallId: "tc-first",
+      activityIndex: 0,
+    }),
+  );
+});
+
+it("restores Files tab at Workspace source and exact directory path without clobbering on initial openRequest", async () => {
+  (global.fetch as jest.Mock).mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      path: "recon/nmap",
+      entries: [],
+      total: 0,
+      nextOffset: null,
+    }),
+  });
+  const onWorkspaceStateChange = jest.fn();
+  const { rerender } = render(
+    <ComputerWorkspace
+      {...props}
+      selection={null}
+      openRequest={4}
+      initialWorkspaceState={{
+        open: true,
+        updatedAt: 1,
+        activeTab: "files",
+        filesSource: "workspace",
+        workspacePath: "recon/nmap",
+        workspaceTree: false,
+        workspaceGrid: true,
+      }}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+    />,
+  );
+
+  expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const fileSources = screen.getByRole("group", { name: "File sources" });
+  expect(
+    within(fileSources).getByRole("button", { name: "Workspace" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() =>
+    expect(global.fetch).toHaveBeenCalledWith(
+      "/api/workspace-files",
+      expect.objectContaining({
+        body: expect.stringContaining('"path":"recon/nmap"'),
+      }),
+    ),
+  );
+  expect(onWorkspaceStateChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      activeTab: "files",
+      filesSource: "workspace",
+      workspacePath: "recon/nmap",
+      workspaceTree: false,
+      workspaceGrid: true,
+    }),
+  );
+
+  // A subsequent explicit Files openRequest still returns to This chat.
+  rerender(
+    <ComputerWorkspace
+      {...props}
+      selection={files}
+      openRequest={5}
+      initialWorkspaceState={{
+        open: true,
+        updatedAt: 1,
+        activeTab: "files",
+        filesSource: "workspace",
+        workspacePath: "recon/nmap",
+        workspaceTree: false,
+        workspaceGrid: true,
+      }}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "This chat" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+});
+
+it("does not re-emit workspace persistence on streaming chunks for the same active tool", () => {
+  const onWorkspaceStateChange = jest.fn();
+  const makeStreamingMessages = (chunkCount: number): ChatMessage[] => [
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-run_terminal_cmd",
+          toolCallId: "tc-stream",
+          state: "input-available",
+          input: { command: "tail -f log" },
+        } as any,
+        ...Array.from({ length: chunkCount }, (_, i) => ({
+          type: "data-terminal",
+          data: { toolCallId: "tc-stream", terminal: `line ${i}\n` },
+        })),
+      ],
+    } as ChatMessage,
+  ];
+
+  const { rerender } = render(
+    <ComputerWorkspace
+      {...props}
+      messages={makeStreamingMessages(1)}
+      selection={null}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+    />,
+  );
+  expect(onWorkspaceStateChange).toHaveBeenCalledTimes(1);
+
+  for (let chunk = 2; chunk <= 6; chunk += 1) {
+    rerender(
+      <ComputerWorkspace
+        {...props}
+        messages={makeStreamingMessages(chunk)}
+        selection={null}
+        onWorkspaceStateChange={onWorkspaceStateChange}
+      />,
+    );
+  }
+
+  expect(onWorkspaceStateChange).toHaveBeenCalledTimes(1);
 });

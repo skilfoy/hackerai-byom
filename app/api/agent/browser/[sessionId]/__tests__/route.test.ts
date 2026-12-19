@@ -49,6 +49,11 @@ let mockState = "recovery";
 let mockRunActive = true;
 let mockPaused = true;
 let mockFailure = "capture";
+let mockLoginSavePending = false;
+let mockSavedLoginsEnabled = true;
+const mockRequestLoginSave = jest.fn(
+  async (_args: unknown): Promise<string> => "requested",
+);
 const mockMutation = jest.fn(
   async (name: string, args: { paused?: boolean }) => {
     if (name === "saveExitNoteForBackend") {
@@ -59,6 +64,8 @@ const mockMutation = jest.fn(
         runActive: mockRunActive,
       };
     }
+    if (name === "requestLoginSaveForBackend")
+      return mockRequestLoginSave(args);
     if (name === "beginTakeoverForBackend") return true;
     if (name === "finishTakeoverForBackend") return mockFailure !== "claim";
     if (name === "abortTakeoverForBackend")
@@ -72,15 +79,45 @@ const mockPause = jest.fn(
     mockPaused = paused;
   },
 );
-jest.mock("next/server", () => ({
-  after: jest.fn(),
-  NextResponse: {
-    json: (body: unknown, init: { status: number }) => ({
-      status: init.status,
-      json: async () => body,
-    }),
-  },
-}));
+jest.mock("next/server", () => {
+  class MockNextResponse {
+    status: number;
+    headers: Headers;
+    private readonly bodyText: string;
+
+    constructor(
+      body: BodyInit | null,
+      init?: { status?: number; headers?: Record<string, string> },
+    ) {
+      this.status = init?.status ?? 200;
+      this.headers = new Headers(init?.headers);
+      this.bodyText = typeof body === "string" ? body : "";
+    }
+
+    async text() {
+      return this.bodyText;
+    }
+
+    async json() {
+      return JSON.parse(this.bodyText);
+    }
+
+    static json(
+      body: unknown,
+      init: { status: number; headers?: Record<string, string> },
+    ) {
+      return {
+        status: init.status,
+        headers: new Headers(init.headers),
+        json: async () => body,
+      };
+    }
+  }
+  return {
+    after: jest.fn(),
+    NextResponse: MockNextResponse,
+  };
+});
 jest.mock("@/convex/_generated/api", () => ({
   api: { browserHandoffs: new Proxy({}, { get: (_target, name) => name }) },
 }));
@@ -105,10 +142,14 @@ jest.mock("@/lib/db/convex-client", () => ({
         state: mockState,
         runActive: mockRunActive,
         controlledSessionName: "default",
+        ...(mockLoginSavePending && { loginSavePending: true }),
       };
     },
     mutation: mockMutation,
   }),
+}));
+jest.mock("@/lib/saved-logins/shared/policy", () => ({
+  isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), info: jest.fn(), flush: jest.fn() },
@@ -123,6 +164,7 @@ jest.mock("@/lib/ai/browser-handoff/server", () => ({
   browserRelayStopFailureContext: (error: unknown) => mockStopContext(error),
   browserRelayRenewFailureContext: (error: unknown) => mockRenewContext(error),
   browserSandboxIdentityFailureContext: () => undefined,
+  browserSandboxLookupFailureContext: () => undefined,
   browserSessionReadFailureContext: () =>
     mockFailure === "read-active"
       ? {
@@ -179,6 +221,9 @@ beforeEach(() => {
   mockRunActive = true;
   mockPaused = true;
   mockFailure = "capture";
+  mockLoginSavePending = false;
+  mockSavedLoginsEnabled = true;
+  mockRequestLoginSave.mockResolvedValue("requested");
 });
 
 const jsonBody = (value: unknown) =>
@@ -195,11 +240,13 @@ const preview = (
   fresh: boolean,
   requestId = previewRequestId,
   diagnosticQuery = "",
+  extraHeaders: Record<string, string> = {},
 ) =>
   get(
     {
       headers: new Headers({
         "x-vercel-id": requestId,
+        ...extraHeaders,
       }),
       nextUrl: new URL(
         `https://preview.example/api/agent/browser/test?${fresh ? "fresh=1&" : ""}${diagnosticQuery}`,
@@ -207,6 +254,111 @@ const preview = (
     } as NextRequest,
     { params: Promise.resolve({ sessionId: mockSessionId }) },
   );
+
+describe("status success sample", () => {
+  const sampleId = "iad1::qa123-1794060000000-abcdef123450";
+  const control = {
+    script: "staged_shm",
+    progress: "write_success",
+    ack: "lt1s",
+    elapsed: "lt3s",
+    entry_delivery: "lt1s",
+    write_delivery: "lt3s",
+  };
+  function deliver(fields: Record<string, unknown>) {
+    mockCapture.mockImplementationOnce(async (...args) => {
+      const options = args[6] as {
+        onStatusSuccess?: (fields: unknown) => void;
+        onOwnedStatusSuccess?: (fields: unknown) => void;
+      };
+      options.onStatusSuccess?.(fields);
+      options.onOwnedStatusSuccess?.(fields);
+      return { image: "fresh" };
+    });
+  }
+  it("logs only fixed fields for a sampled fresh status without disclosing the selector", async () => {
+    const prior = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "A".repeat(40);
+    try {
+      deliver({ ...control, extra: "PRIVATE" });
+      const result = await preview(true, sampleId);
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ frame: { image: "fresh" } });
+      expect(phLogger.info).toHaveBeenCalledTimes(1);
+      expect(phLogger.info).toHaveBeenCalledWith(
+        "agent_browser_status_success_sampled",
+        { diagnostic_version: 1, web_build_commit: "a".repeat(40), ...control },
+      );
+      expect(after).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prior === undefined)
+        delete process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+      else process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = prior;
+    }
+  });
+  it("isolates a sampled owned-port control and omits request and extra fields", async () => {
+    deliver({ ...control, extra: "PRIVATE" });
+    expect((await preview(false, sampleId)).status).toBe(200);
+    expect(mockCapture.mock.calls[0][6]).not.toHaveProperty("onStatusSuccess");
+    expect(phLogger.info).toHaveBeenCalledTimes(1);
+    expect(phLogger.info).toHaveBeenCalledWith(
+      "agent_browser_owned_status_success_sampled",
+      expect.objectContaining(control),
+    );
+    expect(JSON.stringify(jest.mocked(phLogger.info).mock.calls)).not.toMatch(
+      /PRIVATE|qa123/,
+    );
+    expect(after).toHaveBeenCalledTimes(1);
+  });
+  it.each(Object.keys(control))(
+    "drops invalid owned status %s without affecting the frame",
+    async (key) => {
+      deliver({ ...control, [key]: "PRIVATE" });
+      expect((await preview(false, sampleId)).status).toBe(200);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    [false, previewRequestId],
+    [false, "malformed0"],
+    [false, ""],
+    [true, previewRequestId],
+    [true, "malformed0"],
+    [true, ""],
+  ] as const)(
+    "does not request a control outside the sample (fresh %s, id %s)",
+    async (fresh, id) => {
+      deliver(control);
+      expect((await preview(fresh, id)).status).toBe(200);
+      expect(mockCapture.mock.calls[0][6]).not.toHaveProperty(
+        "onStatusSuccess",
+      );
+      expect(mockCapture.mock.calls[0][6]).not.toHaveProperty(
+        "onOwnedStatusSuccess",
+      );
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it.each(Object.keys(control))(
+    "drops an invalid %s without affecting the frame",
+    async (key) => {
+      deliver({ ...control, [key]: "PRIVATE" });
+      expect((await preview(true, sampleId)).status).toBe(200);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it.each([true, false])(
+    "keeps the frame when telemetry throws (fresh %s)",
+    async (fresh) => {
+      deliver(control);
+      jest.mocked(phLogger.info).mockImplementationOnce(() => {
+        throw new Error("offline");
+      });
+      expect((await preview(fresh, sampleId)).status).toBe(200);
+      expect(phLogger.info).toHaveBeenCalledTimes(1);
+    },
+  );
+});
 
 it.each([false, true])(
   "honors an authenticated fresh screenshot request (fresh: %s)",
@@ -223,7 +375,12 @@ it.each([false, true])(
       fresh,
       undefined,
       expect.any(Function),
-      { recognizeClosed: true, observeStatusProgress: true },
+      {
+        recognizeClosed: true,
+        observeStatusProgress: true,
+        observeFreshStat: true,
+        observeFrameBridgeSdkPhase: true,
+      },
     );
   },
 );
@@ -502,6 +659,8 @@ it("defers only a negotiated refresh on the active Agent browser", async () => {
     deferDuringWait: true,
     recognizeClosed: true,
     observeStatusProgress: true,
+    observeFreshStat: true,
+    observeFrameBridgeSdkPhase: true,
     freshScreenshotOnly: true,
   });
   expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
@@ -539,6 +698,8 @@ it("identifies a negotiated OPEN deferral without changing WAIT responses", asyn
     deferDuringOpen: true,
     recognizeClosed: true,
     observeStatusProgress: true,
+    observeFreshStat: true,
+    observeFrameBridgeSdkPhase: true,
     freshScreenshotOnly: true,
   });
   expect(phLogger.info).toHaveBeenCalledTimes(1);
@@ -682,6 +843,830 @@ it.each([
   },
 );
 
+// 58 filler fields leave room for both close fields; 59 only for the proof code.
+it.each([
+  [0, "proof_absent", true, true],
+  [58, "proof_absent", true, true],
+  [59, "proof_absent", true, false],
+  [60, "proof_absent", false, false],
+  [0, "selection_superseded", true, false],
+  [0, undefined, false, false],
+] as const)(
+  "logs the close proof decision last, in spare budget only (%s filler, proof %s)",
+  async (filler, closeProofFailure, keepsProof, keepsDecision) => {
+    mockState = "agent";
+    const captureFields = Object.fromEntries(
+      Array.from({ length: filler }, (_, i) => ["field_" + i, i]),
+    );
+    mockCapture.mockImplementationOnce(async (...args) => {
+      const report = args.at(-2) as (context: Record<string, unknown>) => void;
+      report({
+        ...captureFields,
+        capture_close_proof_failure_v1: closeProofFailure,
+        capture_close_proof_publication_v1: "socket_missing",
+      });
+      throw new Error("PRIVATE capture failure");
+    });
+
+    const response = await preview(true, undefined, "deferOpen=1");
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "disconnected" });
+    expect(phLogger.info).toHaveBeenCalledTimes(1);
+    const fields = jest.mocked(phLogger.info).mock.calls[0][1] ?? {};
+    expect(fields).toMatchObject({
+      ...captureFields,
+      capture_negotiated_deferrals_v1: "open",
+      request_id: previewRequestId,
+    });
+    expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+    expect("capture_close_proof_failure_v1" in fields).toBe(keepsProof);
+    if (keepsDecision)
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_close_proof_publication_v1",
+        "socket_missing",
+      ]);
+    else
+      expect(fields).not.toHaveProperty("capture_close_proof_publication_v1");
+    expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+  },
+);
+
+/** The helper's typed failed-OPEN status deadline, with its delivered progress. */
+const failedOpenContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "command_exit",
+  capture_command_exit_code: 3,
+  capture_deadline_diagnostic_version: 1,
+  capture_deadline_phase: "awaiting_response",
+  capture_wrapper_receipt_version: 1,
+  capture_wrapper_action: "other",
+  capture_wrapper_phase: "started",
+  capture_wrapper_exit_code: "none",
+  capture_wrapper_session_matches: true,
+  capture_wrapper_age: "lt10s",
+  capture_wrapper_process_version: 1,
+  capture_wrapper_process_visibility: "same_incarnation_visible",
+  capture_open_receipt_version: 1,
+  capture_open_receipt_status: "recorded",
+  capture_open_phase: "completed",
+  capture_open_exit_code: 1,
+  capture_open_session_matches: true,
+  capture_open_age: "lt60s",
+  capture_sdk_delivered_exit_progress_v1: "write_deadline",
+  capture_failed_open_listener_queue_v1: "pending_only",
+};
+/** One fresh opted-in GET whose capture reports this context, then fails. */
+const failedOpenGet = async (
+  context: Record<string, unknown>,
+  query = "deferOpen=1&deferWait=1",
+  fresh = true,
+) => {
+  mockState = "agent";
+  mockCapture.mockImplementationOnce(async (...args) => {
+    const report = args.at(-2) as (context: Record<string, unknown>) => void;
+    report(context);
+    throw new Error("PRIVATE capture failure");
+  });
+  const response = await preview(fresh, undefined, query);
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ state: "disconnected" });
+  expect(phLogger.info).toHaveBeenCalledTimes(1);
+  const [event, fields] = jest.mocked(phLogger.info).mock.calls[0];
+  expect(event).toBe("agent_browser_preview_get_unavailable");
+  expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+  return fields ?? {};
+};
+
+it("logs the failed-OPEN queue state in the final spare slot only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(failedOpenContext);
+  expect(Object.entries(base).at(-1)).toEqual([
+    "capture_failed_open_listener_queue_v1",
+    "pending_only",
+  ]);
+  expect(base).toMatchObject({
+    capture_negotiated_deferrals_v1: "both",
+    capture_sdk_delivered_exit_progress_v1: "write_deadline",
+  });
+  // Every other field, without the code, as the route logged it before.
+  const others = Object.keys(base).length - 1;
+  for (const [count, keeps] of [
+    [71 - others, true],
+    [72 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet({
+      ...filler(count),
+      ...failedOpenContext,
+    });
+    expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_negotiated_deferrals_v1: "both",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      request_id: previewRequestId,
+    });
+    if (keeps) {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_failed_open_listener_queue_v1",
+        "pending_only",
+      ]);
+    } else {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).not.toHaveProperty(
+        "capture_failed_open_listener_queue_v1",
+      );
+    }
+  }
+});
+
+/** An SDK rpc_deadline status wait rejection beside its sampled marker. */
+const statusScriptContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "timeout",
+  capture_command_exit_code: "none",
+  capture_sdk_command_diagnostic_version: 1,
+  capture_sdk_command_phase: "wait",
+  capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+  capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+  capture_status_script_v1: "staged_tmp",
+};
+
+it.each<[string, Record<string, unknown>]>([
+  ["a different error", { capture_error_kind: "other_error" }],
+  ["an unknown selection", { capture_status_script_v1: "PRIVATE_PATH" }],
+  ["no logged marker", { capture_sdk_wait_progress_v1: undefined }],
+  ["a start rejection", { capture_sdk_command_phase: "start" }],
+  ["another origin", { capture_sdk_wait_timeout_origin_v1: "rpc_canceled" }],
+  ["another stage", { capture_stage: "frame_bridge" }],
+])("omits the status script selection for %s", async (_case, overrides) => {
+  const fields = await failedOpenGet(
+    { ...statusScriptContext, ...overrides },
+    "",
+    false,
+  );
+  expect(fields).toHaveProperty("failure_stage", "capture_frame");
+  expect(fields).not.toHaveProperty("capture_status_script_v1");
+});
+
+it("logs the status script selection in the final spare slot only", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(statusScriptContext, "", false);
+  expect(Object.entries(base).at(-1)).toEqual([
+    "capture_status_script_v1",
+    "staged_tmp",
+  ]);
+  const others = Object.keys(base).length - 1;
+  for (const [count, keeps] of [
+    [71 - others, true],
+    [72 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...statusScriptContext },
+      "",
+      false,
+    );
+    expect(Object.keys(fields)).toHaveLength(72);
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+      request_id: previewRequestId,
+    });
+    expect("capture_status_script_v1" in fields).toBe(keeps);
+  }
+});
+
+/** The helper's typed completed-OPEN status deadline, with its delivered progress. */
+const completedOpenContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "command_exit",
+  capture_command_exit_code: 3,
+  capture_deadline_diagnostic_version: 1,
+  capture_deadline_phase: "awaiting_response",
+  capture_wrapper_receipt_version: 1,
+  capture_wrapper_action: "other",
+  capture_wrapper_phase: "completed",
+  capture_wrapper_exit_code: 1,
+  capture_wrapper_session_matches: true,
+  capture_wrapper_age: "older",
+  capture_open_receipt_version: 1,
+  capture_open_receipt_status: "recorded",
+  capture_open_phase: "completed",
+  capture_open_exit_code: 0,
+  capture_open_session_matches: true,
+  capture_open_age: "older",
+  capture_daemon_socket_queue_version: 1,
+  capture_daemon_socket_pending_count: 2,
+  capture_daemon_socket_held_count: 1,
+  capture_sdk_delivered_exit_progress_v1: "write_deadline",
+  capture_completed_open_preconnect_held_v1: "absent",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the completed-OPEN pre-connect state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(completedOpenContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_completed_open_preconnect_held_v1",
+      "absent",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_daemon_socket_held_count: 1,
+    });
+    // Every other field, without the code, as the route logged it before.
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...completedOpenContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_completed_open_preconnect_held_v1",
+          "absent",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_completed_open_preconnect_held_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_completed_open_preconnect_held_v1: "PRIVATE" },
+    true,
+  ],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a lt5m OPEN", { capture_open_age: "lt5m" }, true],
+  ["a latest wrapper that exited 0", { capture_wrapper_exit_code: 0 }, true],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  [
+    "a still-started latest wrapper",
+    { capture_wrapper_phase: "started", capture_wrapper_exit_code: "none" },
+    true,
+  ],
+  ["two held connections", { capture_daemon_socket_held_count: 2 }, true],
+  ["none pending", { capture_daemon_socket_pending_count: 0 }, true],
+  ["a connecting deadline", { capture_deadline_phase: "connecting" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the completed-OPEN pre-connect state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...completedOpenContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty(
+      "capture_completed_open_preconnect_held_v1",
+    );
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
+/** The helper's typed live-other status deadline, with its delivered progress. */
+const liveOtherContext: Partial<BrowserCaptureFailureContext> = {
+  ...completedOpenContext,
+  capture_wrapper_phase: "started",
+  capture_wrapper_exit_code: "none",
+  capture_wrapper_age: "lt60s",
+  capture_wrapper_process_version: 1,
+  capture_wrapper_process_visibility: "same_incarnation_visible",
+  capture_wrapper_command_version: 1,
+  capture_wrapper_command_class: "other",
+  capture_completed_open_preconnect_held_v1: undefined,
+  capture_live_other_preconnect_held_v1: "present",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the live-other pre-connect state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(liveOtherContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_live_other_preconnect_held_v1",
+      "present",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_wrapper_command_class: "other",
+      capture_daemon_socket_held_count: 1,
+    });
+    expect(base).not.toHaveProperty(
+      "capture_completed_open_preconnect_held_v1",
+    );
+    // Every other field, without the code, as the route logged it before.
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...liveOtherContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_live_other_preconnect_held_v1",
+          "present",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_live_other_preconnect_held_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_live_other_preconnect_held_v1: "PRIVATE" },
+    true,
+  ],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a still-started OPEN", { capture_open_phase: "started" }, true],
+  ["another session's OPEN", { capture_open_session_matches: false }, true],
+  [
+    "a completed latest wrapper",
+    { capture_wrapper_phase: "completed", capture_wrapper_exit_code: 1 },
+    true,
+  ],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  ["a latest OPEN wrapper", { capture_wrapper_action: "open" }, true],
+  [
+    "another session's wrapper",
+    { capture_wrapper_session_matches: false },
+    true,
+  ],
+  [
+    "a wrapper no longer visible",
+    { capture_wrapper_process_visibility: "not_found" },
+    true,
+  ],
+  ["a declared WAIT", { capture_wrapper_command_class: "wait" }, true],
+  ["no declared class", { capture_wrapper_command_class: undefined }, true],
+  ["two held connections", { capture_daemon_socket_held_count: 2 }, true],
+  ["none pending", { capture_daemon_socket_pending_count: 0 }, true],
+  ["no queue counts", { capture_daemon_socket_queue_version: undefined }, true],
+  ["a connecting deadline", { capture_deadline_phase: "connecting" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the live-other pre-connect state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...liveOtherContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
+it("keeps the completed-OPEN pre-connect state exactly as before beside a stray live-other code", async () => {
+  const before = await failedOpenGet(completedOpenContext, "");
+  jest.mocked(phLogger.info).mockClear();
+  const fields = await failedOpenGet(
+    {
+      ...completedOpenContext,
+      capture_live_other_preconnect_held_v1: "present",
+    },
+    "",
+  );
+  expect(fields).toEqual(before);
+});
+
+/** The helper's typed multi-held live-other status deadline: none pending, three held. */
+const multiHeldContext: Partial<BrowserCaptureFailureContext> = {
+  ...liveOtherContext,
+  capture_daemon_process_version: 1,
+  capture_daemon_pid_status: "recorded",
+  capture_daemon_process_visibility: "same_uid",
+  capture_daemon_socket_pending_count: 0,
+  capture_daemon_socket_held_count: 3,
+  capture_live_other_preconnect_held_v1: undefined,
+  capture_multiheld_preconnect_overlap_v1: "some",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the multi-held overlap state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(multiHeldContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_multiheld_preconnect_overlap_v1",
+      "some",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_daemon_socket_pending_count: 0,
+      capture_daemon_socket_held_count: 3,
+    });
+    expect(base).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...multiHeldContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_multiheld_preconnect_overlap_v1",
+          "some",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_multiheld_preconnect_overlap_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_multiheld_preconnect_overlap_v1: "PRIVATE" },
+    true,
+  ],
+  ["one pending", { capture_daemon_socket_pending_count: 1 }, true],
+  ["one held", { capture_daemon_socket_held_count: 1 }, true],
+  ["five held", { capture_daemon_socket_held_count: 5 }, true],
+  [
+    "a daemon PID not visible",
+    { capture_daemon_process_visibility: "not_found" },
+    true,
+  ],
+  ["no daemon PID record", { capture_daemon_pid_status: "missing" }, true],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  ["a declared WAIT", { capture_wrapper_command_class: "wait" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the multi-held overlap state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...multiHeldContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty(
+      "capture_multiheld_preconnect_overlap_v1",
+    );
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
+/**
+ * The status exit2 missing-socket packet whose close proof mismatched beside a
+ * just-completed selected CLOSE. These requests carry no signal, so the owner
+ * reread's existing prerequisites fail and it is skipped.
+ */
+const selectedCloseContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "command_exit",
+  capture_command_exit_code: 2,
+  capture_precondition_reason: "socket_stat",
+  capture_precondition_error: "missing",
+  capture_close_proof_failure_v1: "proof_mismatch",
+  capture_close_receipt_version: 1,
+  capture_close_receipt_status: "recorded",
+  capture_close_scope: "selected_session",
+  capture_close_phase: "completed",
+  capture_close_exit_code: 0,
+  capture_close_age: "lt10s",
+};
+
+it("logs the skipped selected-CLOSE reread last in spare budget only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(selectedCloseContext, "");
+  expect(Object.entries(base).at(-1)).toEqual([
+    "capture_selected_close_reread_v1",
+    "skipped",
+  ]);
+  expect(base).toMatchObject({
+    fresh_requested: true,
+    capture_close_proof_failure_v1: "proof_mismatch",
+  });
+  // Every other field, without the outcome, as the route logged it before.
+  const others = Object.keys(base).length - 1;
+  for (const [count, keeps] of [
+    [71 - others, true],
+    [72 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...selectedCloseContext },
+      "",
+    );
+    expect(Object.keys(fields)).toHaveLength(72);
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_close_proof_failure_v1: "proof_mismatch",
+      request_id: previewRequestId,
+    });
+    if (keeps)
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_selected_close_reread_v1",
+        "skipped",
+      ]);
+    else expect(fields).not.toHaveProperty("capture_selected_close_reread_v1");
+  }
+});
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  // The higher-priority optional field displaces the proof it would sit beside.
+  ["an active eval", { capture_active_other_command_v1: "eval" }, true],
+  ["an absent proof", { capture_close_proof_failure_v1: "proof_absent" }, true],
+  ["an older CLOSE", { capture_close_age: "lt60s" }, true],
+])(
+  "omits the selected-CLOSE reread outcome for %s",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...selectedCloseContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty("capture_selected_close_reread_v1");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+    });
+  },
+);
+
+/** A fresh GET capture's SDK stat rejection with its closed group. */
+const freshStatContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "fresh_stat",
+  capture_error_kind: "other_error",
+  capture_command_exit_code: "none",
+  capture_fresh_stat_v1: "sdk_rejected",
+  capture_fresh_stat_error_kind: "other_error",
+  capture_fresh_stat_http_status: "none",
+  capture_fresh_stat_type_error_signal: "fetch_failed",
+  capture_fresh_stat_transport_code: "ECONNRESET",
+};
+const freshStatGroup = Object.entries(freshStatContext).slice(3);
+
+it("logs the whole fresh_stat group last in spare budget only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(freshStatContext);
+  expect(Object.entries(base).slice(-freshStatGroup.length)).toEqual(
+    freshStatGroup,
+  );
+  // Every other field, without the group, as the route logged it before.
+  const others = Object.keys(base).length - freshStatGroup.length;
+  for (const [count, keeps] of [
+    [72 - others - freshStatGroup.length, true],
+    [73 - others - freshStatGroup.length, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet({
+      ...filler(count),
+      ...freshStatContext,
+    });
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_stage: "fresh_stat",
+      capture_negotiated_deferrals_v1: "both",
+      request_id: previewRequestId,
+    });
+    const group = Object.keys(fields).filter((key) =>
+      key.startsWith("capture_fresh_stat_"),
+    );
+    if (keeps) {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(Object.entries(fields).slice(-freshStatGroup.length)).toEqual(
+        freshStatGroup,
+      );
+    } else {
+      expect(Object.keys(fields).length).toBeLessThan(72);
+      expect(group).toEqual([]);
+    }
+  }
+});
+
+it.each<[string, Record<string, unknown>]>([
+  ["another capture stage", { capture_stage: "fresh_read" }],
+  ["an unsupported outcome", { capture_fresh_stat_v1: "size_too_small" }],
+  ["a missing outcome", { capture_fresh_stat_v1: undefined }],
+])("omits the whole fresh_stat group for %s", async (_case, overrides) => {
+  const fields = await failedOpenGet({ ...freshStatContext, ...overrides });
+  expect(
+    Object.keys(fields).filter((key) => key.startsWith("capture_fresh_stat_")),
+  ).toEqual([]);
+  expect(fields).toHaveProperty("capture_error_kind", "other_error");
+});
+
+/** A nonfresh GET capture's frame_bridge SDK timeout with its closed pair. */
+const bridgeTimeoutContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "frame_bridge",
+  capture_error_kind: "timeout",
+  capture_command_exit_code: "none",
+  capture_frame_bridge_sdk_phase_v1: "wait",
+  capture_frame_bridge_timeout_origin_v1: "rpc_deadline",
+};
+const bridgeTimeoutPair = Object.entries(bridgeTimeoutContext).slice(3);
+const bridgeTimeoutKeys = (fields: Record<string, unknown>) =>
+  Object.keys(fields).filter((key) => key.startsWith("capture_frame_bridge_"));
+
+it("logs the whole frame_bridge SDK timeout pair last in spare budget only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(bridgeTimeoutContext, "", false);
+  expect(Object.entries(base).slice(-2)).toEqual(bridgeTimeoutPair);
+  // Every other field, without the pair, as the route logged it before.
+  const others = Object.keys(base).length - 2;
+  for (const [count, keeps] of [
+    [70 - others, true],
+    [71 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...bridgeTimeoutContext },
+      "",
+      false,
+    );
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_stage: "frame_bridge",
+      capture_error_kind: "timeout",
+      request_id: previewRequestId,
+    });
+    if (keeps) {
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(Object.entries(fields).slice(-2)).toEqual(bridgeTimeoutPair);
+    } else {
+      expect(Object.keys(fields)).toHaveLength(71);
+      expect(bridgeTimeoutKeys(fields)).toEqual([]);
+    }
+  }
+});
+
+it.each<[string, Record<string, unknown>]>([
+  ["another capture stage", { capture_stage: "stream_status" }],
+  ["a command exit", { capture_error_kind: "command_exit" }],
+  ["an unsupported phase", { capture_frame_bridge_sdk_phase_v1: "PRIVATE" }],
+  [
+    "an unsupported origin",
+    { capture_frame_bridge_timeout_origin_v1: "PRIVATE" },
+  ],
+  ["a missing phase", { capture_frame_bridge_sdk_phase_v1: undefined }],
+  ["a missing origin", { capture_frame_bridge_timeout_origin_v1: undefined }],
+])(
+  "omits the whole frame_bridge SDK timeout pair for %s",
+  async (_case, overrides) => {
+    const context = { ...bridgeTimeoutContext, ...overrides };
+    const fields = await failedOpenGet(context, "", false);
+    expect(bridgeTimeoutKeys(fields)).toEqual([]);
+    expect(fields).toHaveProperty(
+      "capture_error_kind",
+      context.capture_error_kind,
+    );
+  },
+);
+
+it.each<[string, Record<string, unknown>, string, boolean]>([
+  ["a WAIT-only negotiation", {}, "deferWait=1", true],
+  ["no negotiation", {}, "", true],
+  ["a nonfresh GET", {}, "deferOpen=1&deferWait=1", false],
+  ["a successful OPEN", { capture_open_exit_code: 0 }, "deferOpen=1", true],
+  ["an OPEN that exited 2", { capture_open_exit_code: 2 }, "deferOpen=1", true],
+  ["a lt5m OPEN", { capture_open_age: "lt5m" }, "deferOpen=1", true],
+  ["a lt5m wrapper", { capture_wrapper_age: "lt5m" }, "deferOpen=1", true],
+  [
+    "another session's OPEN",
+    { capture_open_session_matches: false },
+    "deferOpen=1",
+    true,
+  ],
+  [
+    "a latest OPEN wrapper",
+    { capture_wrapper_action: "open" },
+    "deferOpen=1",
+    true,
+  ],
+  [
+    "a changed wrapper incarnation",
+    { capture_wrapper_process_visibility: "incarnation_changed" },
+    "deferOpen=1",
+    true,
+  ],
+  [
+    "a connecting deadline",
+    { capture_deadline_phase: "connecting" },
+    "deferOpen=1",
+    true,
+  ],
+  ["another exit", { capture_command_exit_code: 6 }, "deferOpen=1", true],
+  [
+    "the fresh screenshot",
+    { capture_stage: "fresh_screenshot" },
+    "deferOpen=1",
+    true,
+  ],
+])(
+  "omits the failed-OPEN queue state for %s, keeping the event otherwise unchanged",
+  async (_case, override, query, fresh) => {
+    const fields = await failedOpenGet(
+      { ...failedOpenContext, ...override },
+      query,
+      fresh,
+    );
+    expect(fields).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      ...override,
+    });
+  },
+);
+
 // Only a fresh GET on the active Agent browser skips the frame bridge; it
 // is display-only, and its deferrals still need their own valid negotiation.
 it.each([
@@ -705,6 +1690,8 @@ it.each([
     expect(mockCapture.mock.calls[0].at(-1)).toEqual({
       recognizeClosed: true,
       observeStatusProgress: true,
+      observeFreshStat: true,
+      observeFrameBridgeSdkPhase: true,
       ...(screenshotOnly && { freshScreenshotOnly: true }),
     });
     expect(await response.json()).toMatchObject({ frame: { image: "fresh" } });
@@ -811,6 +1798,164 @@ it.each(["", "read-active"])(
     );
   },
 );
+
+describe("GET ETag 304, ifFrameHash, completion verification, and single-capture POST", () => {
+  const bigImage = `data:image/jpeg;base64,${"A".repeat(120_000)}`;
+  const fullFrame = {
+    image: bigImage,
+    width: 1280,
+    height: 720,
+    capturedAt: 1_700_000_000_000,
+    browserSessionName: "default",
+  };
+
+  it("verifies active-session after capture and emits ETag + frameHash", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const response = await preview(false);
+    expect(response.status).toBe(200);
+    expect(getActiveBrowserSessionName).toHaveBeenCalledTimes(2);
+    expect(response.headers.get("etag")).toMatch(/^"[a-f0-9]{32}"$/);
+    expect(response.headers.get("cache-control")).toBe("private, no-cache");
+    const body = await response.json();
+    expect(body).toMatchObject({
+      state: "agent",
+      frame: fullFrame,
+      frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      now: expect.any(Number),
+    });
+  });
+
+  it("returns 409 stale instead of 200/304 if active-session switches during capture", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    const firstBody = await first.json();
+
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    jest
+      .mocked(getActiveBrowserSessionName)
+      .mockResolvedValueOnce("default")
+      .mockResolvedValueOnce("another-browser");
+    const stale = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${firstBody.frameHash}`,
+      { "if-none-match": etag },
+    );
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ state: "stale" });
+  });
+
+  it("returns 304 Not Modified on matching If-None-Match (strong or weak) with 0 body bytes", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    expect(etag).toBeTruthy();
+
+    for (const headerValue of [etag, `W/${etag}`, `"other", ${etag}`]) {
+      mockCapture.mockResolvedValueOnce(fullFrame);
+      const cached = await preview(false, previewRequestId, "", {
+        "if-none-match": headerValue,
+      });
+      expect(cached.status).toBe(304);
+      expect(cached.headers.get("etag")).toBe(etag);
+      expect(cached.headers.get("cache-control")).toBe("private, no-cache");
+      expect(await cached.text()).toBe("");
+    }
+  });
+
+  it("omits base64 image payload (>95% byte cut) when ?ifFrameHash matches, even if state changed", async () => {
+    mockFailure = "";
+    mockState = "agent";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+
+    const first = await preview(false);
+    const etag = first.headers.get("etag")!;
+    const firstBody = await first.json();
+    const fullBytes = Buffer.byteLength(JSON.stringify(firstBody));
+
+    // State changes from agent -> waiting while pixels stay identical:
+    // ETag no longer matches (no 304), but ifFrameHash matches -> frameUnchanged: true without image!
+    mockState = "waiting";
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const second = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${firstBody.frameHash}`,
+      { "if-none-match": etag },
+    );
+    expect(second.status).toBe(200);
+    expect(second.headers.get("etag")).not.toBe(etag);
+    const secondBody = await second.json();
+    expect(secondBody).toEqual({
+      state: "waiting",
+      frame: {
+        width: 1280,
+        height: 720,
+        capturedAt: 1_700_000_000_000,
+        browserSessionName: "default",
+      },
+      frameHash: firstBody.frameHash,
+      frameUnchanged: true,
+      now: expect.any(Number),
+    });
+    expect(secondBody.frame).not.toHaveProperty("image");
+
+    const unchangedBytes = Buffer.byteLength(JSON.stringify(secondBody));
+    expect(unchangedBytes).toBeLessThan(fullBytes * 0.05);
+
+    // Mismatched or invalid ifFrameHash still returns the full frame
+    mockCapture.mockResolvedValueOnce(fullFrame);
+    const mismatch = await preview(
+      false,
+      previewRequestId,
+      `ifFrameHash=${"0".repeat(64)}`,
+    );
+    expect(mismatch.status).toBe(200);
+    expect(await mismatch.json()).toMatchObject({
+      frame: fullFrame,
+      frameHash: firstBody.frameHash,
+    });
+  });
+
+  it("passes freshScreenshotOnly: true in POST take and resume for single frame capture", async () => {
+    mockFailure = "";
+    mockState = "waiting";
+    mockCapture.mockResolvedValueOnce({ ...fullFrame, capturedAt: Date.now() });
+
+    expect((await take()).status).toBe(200);
+    expect(mockCapture).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "default",
+      true,
+      1234,
+      expect.any(Function),
+      { freshScreenshotOnly: true },
+    );
+
+    mockState = "recovery";
+    mockCapture.mockResolvedValueOnce({ ...fullFrame, capturedAt: Date.now() });
+    expect((await exitTakeover()).status).toBe(200);
+    expect(mockCapture).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      "default",
+      true,
+      undefined,
+      expect.any(Function),
+      { freshScreenshotOnly: true },
+    );
+  });
+});
 
 it("does not add a failure diagnostic to an already closed browser", async () => {
   mockCapture.mockRejectedValueOnce(new BrowserPreviewUnavailable("closed"));
@@ -1219,6 +2364,144 @@ const exitTakeover = (note: unknown = "") =>
     } as NextRequest,
     { params: Promise.resolve({ sessionId: mockSessionId }) },
   );
+
+const saveLogin = {
+  name: "Staging admin",
+  accountRole: "admin",
+  origins: ["https://staging.example.test"],
+  checkPath: "/account",
+  identityMarker: "admin@example.test",
+  scope: "personal",
+};
+const exitAndSave = (save: unknown = saveLogin) =>
+  post(
+    {
+      url: "https://preview.example/api/agent/browser/test",
+      headers: new Headers({
+        origin: "https://preview.example",
+        "content-type": "application/json",
+      }),
+      body: jsonBody({
+        action: "resume",
+        requestId: "11111111-1111-4111-8111-111111111111",
+        browserSessionName: "default",
+        grant: "g".repeat(32),
+        note: "",
+        saveLogin: save,
+      }),
+    } as NextRequest,
+    { params: Promise.resolve({ sessionId: mockSessionId }) },
+  );
+const mutationNames = () => mockMutation.mock.calls.map(([name]) => name);
+
+it("records the save request with the live grant before the Agent resumes", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ loginSave: "requested" });
+  expect(mockRequestLoginSave).toHaveBeenCalledWith({
+    serviceKey: "test-only-service-key",
+    userId: "owner",
+    sessionId: mockSessionId,
+    grant: "g".repeat(32),
+    ...saveLogin,
+  });
+  expect(mutationNames().indexOf("requestLoginSaveForBackend")).toBeLessThan(
+    mutationNames().indexOf("beginResumeForBackend"),
+  );
+});
+
+it("creates no save request when saved logins are off for the user", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockSavedLoginsEnabled = false;
+  const result = await exitAndSave();
+  expect(result.status).toBe(403);
+  expect(await result.json()).toMatchObject({ saveLoginRejected: true });
+  expect(mockRequestLoginSave).not.toHaveBeenCalled();
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+  expect(mockPause).not.toHaveBeenCalled();
+});
+
+it("rejects a malformed save before touching the handoff", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  for (const save of [
+    "Staging admin",
+    { ...saveLogin, origins: "https://staging.example.test" },
+    { ...saveLogin, scope: "team" },
+    { ...saveLogin, checkPath: 7 },
+  ]) {
+    expect((await exitAndSave(save)).status).toBe(400);
+  }
+  expect(mockMutation).not.toHaveBeenCalled();
+});
+
+it("returns the backend's validation message without resuming", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  const { ConvexError } = jest.requireActual("convex/values");
+  mockRequestLoginSave.mockRejectedValueOnce(
+    new ConvexError({
+      code: "VALIDATION_ERROR",
+      message: "This chat is not in a project",
+    }),
+  );
+  const result = await exitAndSave({ ...saveLogin, scope: "project" });
+  expect(result.status).toBe(400);
+  expect(await result.json()).toEqual({
+    error: "This chat is not in a project",
+    saveLoginRejected: true,
+  });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+});
+
+it("treats a lost grant as a stale exit and keeps control with the user", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockRequestLoginSave.mockResolvedValueOnce("unavailable");
+  const result = await exitAndSave();
+  expect(result.status).toBe(409);
+  expect(await result.json()).toEqual({ state: "stale" });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+});
+
+it("refuses a save when the run started before saved logins were on", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockRequestLoginSave.mockResolvedValueOnce("not_taken");
+  const result = await exitAndSave();
+  expect(result.status).toBe(409);
+  expect(await result.json()).toEqual({
+    error: "This Agent run cannot save logins. Save it during a new run.",
+    saveLoginRejected: true,
+  });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+  expect(mockPause).not.toHaveBeenCalled();
+});
+
+it("keeps an earlier attempt's save request when the exit is retried", async () => {
+  mockState = "recovery";
+  mockFailure = "none";
+  mockLoginSavePending = true;
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ loginSave: "pending" });
+  expect(mockRequestLoginSave).not.toHaveBeenCalled();
+});
+
+it("saves the note but reports the login as unsaved once the run has ended", async () => {
+  mockRunActive = false;
+  mockFailure = "none";
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({
+    restart: true,
+    loginSave: "unavailable",
+  });
+  expect(mutationNames()).toEqual(["saveExitNoteForBackend"]);
+});
 
 it("releases a disconnected fallback pointer before the resume snapshot", async () => {
   mockFailure = "none";

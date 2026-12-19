@@ -30,19 +30,33 @@ it("allows a long Agent prompt while reserving output and compaction headroom", 
   expect(getSummarizationThresholdTokens(budget)).toBeGreaterThan(300_000);
 });
 
-it("bounds the whole transparent fallback route by its smallest member", () => {
+it("bounds the whole transparent fallback route by its smallest member and price cliff", () => {
   const budget = getAgentContextBudget({
     ...route,
-    fallbackModelIds: ["moonshotai/kimi-k3", "x-ai/grok-4.6"],
+    fallbackModelIds: ["deepseek/deepseek-v4.1-flash-1017", "x-ai/grok-4.6"],
   });
-  expect(budget).toBe(234_000);
-  expect(getSummarizationThresholdTokens(budget)).toBe(214_000);
+  // Grok 4.6 doubles pricing above 200K tokens; cap at 195K -> 175.5K compaction.
+  expect(budget).toBe(195_000);
+  expect(getSummarizationThresholdTokens(budget)).toBe(175_500);
   expect(
     getAgentContextBudget({
       ...route,
       fallbackModelIds: ["deepseek/deepseek-v4-pro-0813"],
     }),
   ).toBe(496_000);
+});
+
+it("caps Grok 4.6 below its 200K price cliff in Ask and baseline Agent modes", () => {
+  for (const mode of ["ask", "agent"] as const) {
+    const budget = getAgentContextBudget({
+      policy: "baseline",
+      mode,
+      subscription: "pro",
+      modelId: "x-ai/grok-4.6",
+    });
+    expect(budget).toBe(195_000);
+    expect(getSummarizationThresholdTokens(budget)).toBe(175_500);
+  }
 });
 
 it.each([
@@ -70,14 +84,19 @@ it.each(["free", "pro"] as const)(
   },
 );
 
-it("uses the exact Inference capacity rather than the OpenRouter DeepSeek limit", () => {
-  const inference = { ...route, modelId: "deepseek-v4.1-flash-1017-cyber" };
-  const budget = getAgentContextBudget(inference);
-  expect(budget).toBe(504_000);
-  expect(getSummarizationThresholdTokens(budget)).toBe(484_000);
-  expect(getAgentContextBudget({ ...inference, enabled: false })).toBe(276_000);
-  expect(getAgentContextBudget({ ...inference, mode: "ask" })).toBe(276_000);
-});
+it.each(["deepseek-v4.1-flash-1214-cyber", "deepseek-v4.1-flash-1017-cyber"])(
+  "uses the exact Inference capacity for %s",
+  (modelId) => {
+    const inference = { ...route, modelId };
+    const budget = getAgentContextBudget(inference);
+    expect(budget).toBe(504_000);
+    expect(getSummarizationThresholdTokens(budget)).toBe(484_000);
+    expect(getAgentContextBudget({ ...inference, enabled: false })).toBe(
+      276_000,
+    );
+    expect(getAgentContextBudget({ ...inference, mode: "ask" })).toBe(276_000);
+  },
+);
 
 it.each(["free", "pro", "pro-plus", "ultra", "team"] as const)(
   "loads the %s baseline history and reserves 20k tokens before compaction",
@@ -122,7 +141,7 @@ describe("paid 480K treatment budget", () => {
     const budget = getAgentContextBudget({
       ...treatment,
       modelId: "x-ai/grok-4.5",
-      fallbackModelIds: ["moonshotai/kimi-k3"],
+      fallbackModelIds: ["deepseek/deepseek-v4.1-flash-1017"],
     });
     expect(budget).toBe(500_000 - MAX_OUTPUT_TOKENS);
     expect(getSummarizationThresholdTokens(budget)).toBe(448_000);
@@ -155,7 +174,7 @@ describe("paid 480K treatment budget", () => {
   });
 });
 
-describe("paid 480K treatment on real Auto and Standard routes", () => {
+describe("paid 480K treatment on real Auto and Fast routes", () => {
   const routeBudget = (modelName: string, selected?: SelectedModel) => {
     const modelId = myProvider.languageModel(modelName).modelId;
     const fallbackModelIds = getFallbackSlugs(modelName, "agent", {
@@ -190,8 +209,8 @@ describe("paid 480K treatment on real Auto and Standard routes", () => {
   it.each([
     [undefined, "pro"],
     ["auto", "ultra"],
-    ["hackerai-standard", "team"],
-    ["hackerai-standard", "pro-plus"],
+    ["hackerai-fast", "team"],
+    ["hackerai-fast", "pro-plus"],
   ] as const)(
     "reaches the exact 480K trigger for %s text on %s",
     (selected, subscription) => {
@@ -215,22 +234,42 @@ describe("paid 480K treatment on real Auto and Standard routes", () => {
     expectEveryMemberFits(members, budget);
   });
 
-  it("keeps every DeepSeek Pro disconnect recovery model within capacity", () => {
-    const original = "model-deepseek-v4-pro-0813";
-    const first = getNextProviderDisconnectRetryModel({
-      originalModel: original,
-      failedModel: original,
-      completedRetryCount: 0,
-    });
-    const second = getNextProviderDisconnectRetryModel({
-      originalModel: original,
-      failedModel: first!,
-      completedRetryCount: 1,
-    });
-    for (const modelName of [original, first!, second!]) {
-      const { budget, members } = routeBudget(modelName, "auto");
-      expect(budget).toBeGreaterThan(276_000);
-      expectEveryMemberFits(members, budget);
-    }
-  });
+  it.each([false, true])(
+    "keeps every paid DeepSeek recovery model within capacity (media %s)",
+    (needsVision) => {
+      const chain = [selectModel("agent", "pro", "auto")];
+      for (;;) {
+        const next = getNextProviderDisconnectRetryModel({
+          failedModel: chain.at(-1)!,
+          completedRetryCount: chain.length,
+          recoveryLeg: chain.length,
+          subscription: "pro",
+          paidDeepSeekRecovery: {
+            providerSkipAvailable: false,
+            needsVision,
+            fits: () => true,
+          },
+        });
+        if (!next) break;
+        chain.push(next);
+      }
+      expect(chain.slice(1)).toEqual(
+        needsVision
+          ? ["model-grok-4.6-bedrock"]
+          : ["model-ergo-1.0-bedrock", "model-grok-4.6-bedrock"],
+      );
+      for (const modelName of chain) {
+        const { budget, members } = routeBudget(modelName, "auto");
+        if (
+          members.includes("x-ai/grok-4.6") ||
+          modelName === "model-ergo-1.0-bedrock"
+        ) {
+          expect(budget).toBe(195_000);
+        } else {
+          expect(budget).toBeGreaterThan(276_000);
+        }
+        expectEveryMemberFits(members, budget);
+      }
+    },
+  );
 });

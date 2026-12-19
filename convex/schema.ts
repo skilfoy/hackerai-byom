@@ -1,4 +1,8 @@
-import { reportRun, reportTiming } from "./findingReportValidators";
+import {
+  agentRunTemplate,
+  reportRun,
+  reportTiming,
+} from "./findingReportValidators";
 import { userInputQuestionsValidator } from "./lib/userInputQuestions";
 import { queuedMessageSettingsValidator } from "./lib/queuedMessageSettings";
 import {
@@ -29,6 +33,10 @@ import {
 } from "./influencerValidators";
 import { v } from "convex/values";
 import {
+  browserLoginSaveRequestValidator,
+  browserLoginSaveResultValidator,
+} from "./lib/savedLoginFields";
+import {
   newPayerEnforcementCategoryValidator,
   newPayerEnforcementHoldValidator,
   newPayerEnforcementRequestLabelValidator,
@@ -41,7 +49,13 @@ import {
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
   newPayerStatedAuthorizationValidator,
+  newPayerReviewExplanationValidator,
+  newPayerShadowComparisonValidator,
 } from "./lib/newPayerEnforcementValidators";
+import {
+  paymentRiskShadowOutcomeValidator,
+  paymentRiskShadowSourceValidator,
+} from "./lib/paymentRiskShadowValidators";
 import {
   abuseCaseFields,
   abuseEventFields,
@@ -66,6 +80,7 @@ import {
   huntEnvironmentValidator,
   huntStoredCandidateValidator,
 } from "./findingHuntValidators";
+import { bountyStoredSecretValidator } from "./findingBountyReportValidators";
 import {
   researchCohortReportValidator,
   researchCoverageValidator,
@@ -137,6 +152,14 @@ const activeAgentApprovalRequestValidator = v.object({
       ),
     }),
   ),
+  runPermissionMode: v.optional(
+    v.union(
+      v.literal("ask_approval"),
+      v.literal("auto_review"),
+      v.literal("full_access"),
+    ),
+  ),
+  isHostSafetyCheck: v.optional(v.boolean()),
 });
 
 const agentApprovalTargetGrantValidator = v.union(
@@ -187,6 +210,7 @@ const findingClosureReasonValidator = v.union(
   v.literal("already_fixed"),
   v.literal("wont_fix"),
   v.literal("false_positive"),
+  v.literal("out_of_scope"),
 );
 
 const cvss31BreakdownValidator = v.object({
@@ -335,10 +359,16 @@ export default defineSchema({
     file_id: v.id("files"),
     s3_key: v.string(),
     scheduled_function_id: v.optional(v.id("_scheduled_functions")),
+    // Set while an evidence hold keeps the object, to when the hold may end.
+    // Nothing is scheduled until evidenceHolds.releaseHeldFileDeletions
+    // confirms the account is no longer held.
+    held_until: v.optional(v.number()),
   })
     .index("by_user", ["user_id"])
     .index("by_user_chat", ["user_id", "chat_id"])
-    .index("by_file", ["file_id"]),
+    .index("by_file", ["file_id"])
+    .index("by_held_until", ["held_until"])
+    .index("by_user_and_held_until", ["user_id", "held_until"]),
 
   projects: defineTable({
     user_id: v.string(),
@@ -433,6 +463,8 @@ export default defineSchema({
     agent_approval_grants: v.optional(
       v.array(agentApprovalTargetGrantValidator),
     ),
+    // Up to 2 saved logins the worker loads for this chat's runs.
+    saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     canceled_at: v.optional(v.number()),
     deletion_started_at: v.optional(v.number()),
     default_model_slug: v.optional(
@@ -485,6 +517,7 @@ export default defineSchema({
       "active_trigger_run_id",
     ])
     .index("by_user_and_pinned", ["user_id", "pinned_at"])
+    .index("by_user_and_share_date", ["user_id", "share_date"])
     .index("by_share_id", ["share_id"])
     .searchIndex("search_title", {
       searchField: "title",
@@ -518,6 +551,12 @@ export default defineSchema({
     input_id: v.optional(v.string()),
     input_expires_at: v.optional(v.number()),
     exit_note_ids: v.optional(v.array(v.string())),
+    // Set when the registering worker installed a save handler at run start.
+    accepts_login_saves: v.optional(v.boolean()),
+    // A "Save this login" request from the takeover exit, taken by the worker.
+    login_save_request: v.optional(browserLoginSaveRequestValidator),
+    login_save_claimed_at: v.optional(v.number()),
+    login_save_result: v.optional(browserLoginSaveResultValidator),
     exposed_at: v.optional(v.number()),
     // Receipt that the owning parent run stopped for an abandoned handoff.
     abandoned_at: v.optional(v.number()),
@@ -525,7 +564,53 @@ export default defineSchema({
     updated_at: v.number(),
   })
     .index("by_session_id", ["session_id"])
-    .index("by_chat_and_agent", ["chat_id", "agent_id"]),
+    .index("by_chat_and_agent", ["chat_id", "agent_id"])
+    .index("by_user_id", ["user_id"]),
+
+  // Encrypted browser state for authorized test accounts. Only the Trigger
+  // worker holds SAVED_LOGIN_KEYS: Convex stores and deletes the envelope but
+  // never decrypts it and never returns it to a client. Metadata and envelope
+  // live in separate tables so the reactive list never reads ciphertext.
+  saved_logins: defineTable({
+    user_id: v.string(),
+    scope: v.union(v.literal("project"), v.literal("personal")),
+    project_id: v.optional(v.id("projects")),
+    name: v.string(),
+    account_role: v.string(),
+    // 1 to 5 exact origins, bound in the envelope's AAD. The first one is
+    // where the check path resolves.
+    origins: v.array(v.string()),
+    check_path: v.optional(v.string()),
+    identity_marker: v.optional(v.string()),
+    status: v.union(
+      v.literal("verified"),
+      v.literal("logged_out"),
+      v.literal("unknown"),
+    ),
+    // Sizes measured by the worker after filtering; domains only, no values.
+    cookie_count: v.number(),
+    storage_origin_count: v.number(),
+    state_bytes: v.number(),
+    dropped_cookie_domains: v.optional(v.array(v.string())),
+    last_verified_at: v.optional(v.number()),
+    last_used_at: v.optional(v.number()),
+    // Durable per-save-request idempotency key so retrying an accepted save
+    // after a lost finish mutation never creates a duplicate or fails.
+    save_request_id: v.optional(v.string()),
+    created_at: v.number(),
+    updated_at: v.number(),
+  })
+    // project_id undefined selects the personal rows; a user_id prefix
+    // selects every row of the user.
+    .index("by_user_and_project", ["user_id", "project_id"])
+    // updated_at is the purge fallback for rows that were never used.
+    .index("by_last_used", ["last_used_at", "updated_at"]),
+
+  saved_login_envelopes: defineTable({
+    user_id: v.string(),
+    saved_login_id: v.id("saved_logins"),
+    envelope: v.string(),
+  }).index("by_user_and_saved_login", ["user_id", "saved_login_id"]),
 
   // Backend-only bounded replay state. Never copied into shared/branched chats.
   model_history: defineTable({
@@ -636,6 +721,13 @@ export default defineSchema({
     // The chat that receives this schedule's reports, and when it last did.
     chat_id: v.optional(v.string()),
     posted_at: v.optional(v.number()),
+    // Set on a retest reminder: runs post the prepared retest request into
+    // this finding's source chat instead of a Findings report.
+    finding_id: v.optional(v.string()),
+    // Set on an Agent task: each run sends this prompt to chat_id (created on
+    // the first run when absent) and starts an Agent run there.
+    prompt: v.optional(v.string()),
+    agent_run: v.optional(agentRunTemplate),
   })
     .index("by_user_and_state", ["user_id", "state"])
     .index("by_state_and_next_at", ["state", "next_at"]),
@@ -924,6 +1016,9 @@ export default defineSchema({
     limitations: v.optional(v.array(v.string())),
     environment: v.optional(agentRetestEnvironmentValidator),
     result_key: v.optional(v.string()),
+    // When this finding's retest reminder was last posted before the retest
+    // started. Saved at start so attribution survives a deleted schedule.
+    reminder_posted_at: v.optional(v.number()),
   })
     .index("by_finding_and_started", ["finding_id", "started_at"])
     .index("by_finding_and_message", ["finding_id", "assistant_message_id"])
@@ -957,6 +1052,28 @@ export default defineSchema({
     .index("by_finding_and_started", ["finding_id", "started_at"])
     .index("by_finding_and_message", ["finding_id", "assistant_message_id"])
     .index("by_user_and_started", ["user_id", "started_at"])
+    .index("by_user_and_chat", ["user_id", "chat_id"]),
+
+  // Versions of a finding's bug bounty report. Each compose inserts an
+  // immutable version; only a secret's Redact or Keep decision changes. The
+  // report and Markdown hold placeholders, never a secret value.
+  finding_bounty_reports: defineTable({
+    user_id: v.string(),
+    chat_id: v.string(),
+    finding_id: v.string(),
+    assistant_message_id: v.string(),
+    trigger_run_id: v.optional(v.string()),
+    version: v.number(),
+    kept_versions: v.optional(v.array(v.number())),
+    finding_updated_at: v.number(),
+    schema_version: v.literal(1),
+    created_at: v.number(),
+    report: v.string(),
+    markdown: v.string(),
+    secrets: v.array(bountyStoredSecretValidator),
+  })
+    .index("by_finding_and_version", ["finding_id", "version"])
+    .index("by_user_and_created", ["user_id", "created_at"])
     .index("by_user_and_chat", ["user_id", "chat_id"]),
 
   // Legacy executable HTTP retest data from Preview. Hidden and read-only:
@@ -1009,11 +1126,20 @@ export default defineSchema({
     content: v.optional(v.string()),
     auxiliary_vision_description: v.optional(v.string()),
     auxiliary_vision_model: v.optional(v.string()),
+    image_validated: v.optional(v.boolean()),
+    validated_media_type: v.optional(v.string()),
     is_attached: v.boolean(),
+    upload_reservation_id: v.optional(v.id("file_upload_reservations")),
   })
     .index("by_user_id", ["user_id"])
     .index("by_is_attached", ["is_attached"])
     .index("by_s3_key", ["s3_key"]),
+
+  // Count only outstanding reservations without indexing historical files
+  // or loading their contents. Released on confirmation or file deletion.
+  file_upload_reservations: defineTable({
+    user_id: v.string(),
+  }).index("by_user_id", ["user_id"]),
 
   task_outcome_surveys: defineTable(taskOutcomeFields)
     .index("by_survey_kind_and_selected_at", ["survey_kind", "selected_at"])
@@ -1338,6 +1464,10 @@ export default defineSchema({
     // A saved product preference, not consent or eligibility for a data export.
     predictions_enabled: v.optional(v.boolean()),
     require_manual_desktop_resume: v.optional(v.boolean()),
+    // Applies when a cloud workspace is created or resumes; missing is standard.
+    cloud_workspace_size: v.optional(
+      v.union(v.literal("standard"), v.literal("performance")),
+    ),
     model_improvement_enabled: v.optional(v.boolean()),
     model_improvement_updated_at: v.optional(v.number()),
     // Legacy MAX Mode flag retained on historical rows. The feature was
@@ -1664,6 +1794,79 @@ export default defineSchema({
     started_at: v.number(),
   }).index("by_user_id", ["user_id"]),
 
+  // Evidence holds placed by an operator, for example on a preservation
+  // request. Bans and flagged reviews hold accounts without a row here; see
+  // convex/lib/evidenceHolds.ts.
+  data_holds: defineTable({
+    user_id: v.string(),
+    reference: v.string(),
+    reason: v.string(),
+    actor: v.string(),
+    started_at: v.number(),
+    expires_at: v.number(),
+  })
+    .index("by_user_id", ["user_id"])
+    .index("by_reference", ["reference"]),
+
+  // Short leases taken by account and Cloud workspace deletion in the same
+  // transaction as a final hold check, just before they destroy data outside
+  // Convex. An operator hold cannot be placed while a lease is live, so a hold
+  // either refuses the deletion or is placed after that step has finished.
+  evidence_deletion_claims: defineTable({
+    user_id: v.string(),
+    expires_at: v.number(),
+  }).index("by_user_and_expires_at", ["user_id", "expires_at"]),
+
+  // An operator decision that holds starting before released_at no longer
+  // apply, for example a ban issued by mistake. An active suspension still
+  // holds until it is resolved.
+  data_hold_releases: defineTable({
+    user_id: v.string(),
+    released_at: v.number(),
+    actor: v.string(),
+    reason: v.string(),
+  }).index("by_user_and_released_at", ["user_id", "released_at"]),
+
+  // Copies of a held account's rows taken just before they were deleted or
+  // overwritten, purged once no hold covers the account. A large copy is
+  // split into parts.
+  data_hold_archive: defineTable({
+    user_id: v.string(),
+    table: v.string(),
+    document_id: v.string(),
+    change: v.union(v.literal("deleted"), v.literal("overwritten")),
+    archived_at: v.number(),
+    archived_by: v.string(),
+    temporary: v.optional(v.literal(true)),
+    preserve_until: v.number(),
+    part: v.number(),
+    parts: v.number(),
+    // Set on every part after the first, which identifies the copy.
+    first_part: v.optional(v.id("data_hold_archive")),
+    // UTF-8 JSON of convexToJson(document), so every value type round-trips.
+    data: v.bytes(),
+  })
+    .index("by_user_and_archived_at", ["user_id", "archived_at"])
+    .index("by_user_table_change_archived_at", [
+      "user_id",
+      "table",
+      "change",
+      "archived_at",
+    ])
+    .index("by_first_part", ["first_part", "part"])
+    .index("by_preserve_until", ["preserve_until"]),
+
+  // Proof that an account agreed to a Terms version in the app. Kept after
+  // account deletion as a dispute record; holds no user content.
+  terms_acceptances: defineTable({
+    user_id: v.string(),
+    terms_version: v.string(),
+    kind: v.union(v.literal("new_account"), v.literal("updated_terms")),
+    authorized_testing_confirmed: v.boolean(),
+    surface: v.union(v.literal("web"), v.literal("desktop")),
+    accepted_at: v.number(),
+  }).index("by_user_id_and_accepted_at", ["user_id", "accepted_at"]),
+
   user_suspensions: defineTable({
     user_id: v.string(),
     status: v.union(v.literal("active"), v.literal("resolved")),
@@ -1685,6 +1888,9 @@ export default defineSchema({
     source_created_at: v.optional(v.number()),
     resolved_at: v.optional(v.number()),
     resolved_reason: v.optional(v.string()),
+    // Resolution and the release in force at that point determine retention.
+    hold_release_at: v.optional(v.number()),
+    hold_until: v.optional(v.number()),
     // Ban notice email, at most one per suspension row. See suspensionNotices.ts.
     notice_status: v.optional(
       v.union(
@@ -1728,8 +1934,65 @@ export default defineSchema({
       "category",
       "source_created_at",
     ])
+    .index("by_status_release_user_deadline", [
+      "status",
+      "hold_release_at",
+      "user_id",
+      "hold_until",
+      "category",
+      "source_created_at",
+      "created_at",
+    ])
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
+
+  // One reminder per expired, unpaid subscription Checkout Session; skipped
+  // sessions keep a canceled row with the reason. See checkoutRecovery.ts.
+  checkout_recovery_emails: defineTable({
+    user_id: v.string(),
+    stripe_checkout_session_id: v.string(),
+    stripe_customer_id: v.string(),
+    requested_plan: v.string(),
+    // Origin of the session's success_url, so the email links back to the
+    // deployment that created it.
+    app_url: v.string(),
+    unsubscribe_token: v.string(),
+    promotions_consent: v.optional(
+      v.union(v.literal("opt_in"), v.literal("opt_out")),
+    ),
+    // Holdout arm, set once when an eligible reminder is assigned.
+    variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
+    // Set only on a reminder queued while the session was still open, after
+    // a bank verification failure: when it failed and a SHA-256 digest of
+    // that payment attempt. Absent on reminders for expired sessions.
+    early_auth: v.optional(
+      v.object({ failed_at: v.number(), payment_attempt_sha256: v.string() }),
+    ),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sending"),
+      v.literal("sent"),
+      v.literal("failed"),
+      v.literal("uncertain"),
+      v.literal("canceled"),
+    ),
+    attempts: v.number(),
+    error: v.optional(v.string()),
+    created_at: v.number(),
+    updated_at: v.number(),
+    sent_at: v.optional(v.number()),
+  })
+    .index("by_session", ["stripe_checkout_session_id"])
+    .index("by_user_and_created", ["user_id", "created_at"])
+    .index("by_unsubscribe_token", ["unsubscribe_token"])
+    .index("by_user_and_promotions_consent", ["user_id", "promotions_consent"]),
+
+  // Users who unsubscribed from lifecycle email such as checkout reminders.
+  email_opt_outs: defineTable({
+    user_id: v.string(),
+    kind: v.literal("lifecycle"),
+    created_at: v.number(),
+  }).index("by_user_and_kind", ["user_id", "kind"]),
 
   // One row per verified first paid start registered by the Stripe webhook
   // while automatic new-payer enforcement is configured; also its receipt.
@@ -1748,6 +2011,16 @@ export default defineSchema({
       v.literal("applied"),
     ),
     enrolled_at: v.number(),
+    // Short-lived scoring inputs, never a suspension or a general hold.
+    evidence_window: v.optional(
+      v.object({
+        run_id: v.string(),
+        started_at: v.number(),
+        amount_cents: v.number(),
+        payment_points: v.number(),
+        used_before: v.boolean(),
+      }),
+    ),
     trigger_run_id: v.optional(v.string()),
     nominated_categories: v.optional(
       v.array(newPayerEnforcementCategoryValidator),
@@ -1794,10 +2067,63 @@ export default defineSchema({
         truncated: v.boolean(),
       }),
     ),
+    // Paired shadow comparison, written at most once by the same run.
+    shadow_comparison: v.optional(newPayerShadowComparisonValidator),
+    // Automatic explanation of a flagged or unanswered review, sealed to the
+    // operator key and written at most once.
+    explanation: v.optional(newPayerReviewExplanationValidator),
   })
     .index("by_invoice", ["stripe_invoice_id"])
     .index("by_user", ["user_id"])
     .index("by_reviewed_at", ["reviewed_at"]),
+
+  // Shadow payment-risk rule (convex/paymentRiskShadow.ts): one row per
+  // distinct qualifying personal auto-reload invoice, verified against
+  // Stripe. Identifiers, amount and paid time only. Expired by `crons.ts`.
+  payment_risk_shadow_payments: defineTable({
+    stripe_invoice_id: v.string(),
+    stripe_customer_id: v.string(),
+    user_id: v.string(),
+    paid_at: v.number(),
+    // America/Chicago calendar day of paid_at, YYYY-MM-DD.
+    chicago_day: v.string(),
+    amount_cents: v.number(),
+    source: paymentRiskShadowSourceValidator,
+    recorded_at: v.number(),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_customer_day", ["stripe_customer_id", "chicago_day", "paid_at"])
+    .index("by_user", ["user_id"])
+    .index("by_recorded_at", ["recorded_at"]),
+
+  // At most one row per Stripe customer and Chicago day that reached the
+  // shadow rule's threshold: the review's state, and its closed labels,
+  // grounded closed request facts, coverage counts and reported model cost.
+  // Never message text, citations or model prose. Expired by `crons.ts`.
+  payment_risk_shadow_reviews: defineTable({
+    stripe_customer_id: v.string(),
+    chicago_day: v.string(),
+    user_id: v.string(),
+    rule_version: v.string(),
+    source: paymentRiskShadowSourceValidator,
+    // Reads stop at the paid time of the day's fifth invoice.
+    trigger_at: v.number(),
+    created_at: v.number(),
+    state: v.union(
+      v.literal("pending"),
+      v.literal("running"),
+      v.literal("recorded"),
+      // An adjacent day already has a paid review; no model was called.
+      v.literal("suppressed_adjacent"),
+    ),
+    trigger_run_id: v.optional(v.string()),
+    claimed_at: v.optional(v.number()),
+    model_reserved_at: v.optional(v.number()),
+    outcome: v.optional(paymentRiskShadowOutcomeValidator),
+  })
+    .index("by_customer_day", ["stripe_customer_id", "chicago_day"])
+    .index("by_user", ["user_id"])
+    .index("by_created_at", ["created_at"]),
 
   notes: defineTable({
     user_id: v.string(),
@@ -1921,6 +2247,8 @@ export default defineSchema({
         commandStdin: v.optional(v.boolean()),
         privateArtifactNamespace: v.optional(v.string()),
         operationChannels: v.optional(v.boolean()),
+        // A CLI host that answers session challenges and retains command output.
+        sessionRecovery: v.optional(v.boolean()),
       }),
     ),
     // Initial timestamp and fallback for sessions created before heartbeat separation.
@@ -1945,6 +2273,11 @@ export default defineSchema({
     // A reconnect with both unchanged is the same Desktop session.
     native_launch_id: v.optional(v.string()),
     native_page_generation: v.optional(v.number()),
+    // Desktop only, set by `connectDesktop` from the verified token's WorkOS
+    // session (see lib/auth/session-binding.ts). Never the raw session ID and
+    // never returned to clients. Absent on older rows: such a connection can
+    // never continue a stopped run automatically.
+    auth_session_binding: v.optional(v.string()),
   })
     .index("by_user_id", ["user_id"])
     .index("by_connection_id", ["connection_id"])
@@ -1971,6 +2304,8 @@ export default defineSchema({
     previous_balance_points: v.union(v.number(), v.null()),
     new_balance_points: v.union(v.number(), v.null()),
     created_at: v.number(),
+    debit_month: v.optional(v.string()),
+    refunded_points: v.optional(v.number()),
     result: walletDebitResult,
   })
     .index("by_operation_id_and_sequence", ["operation_id", "sequence"])
@@ -2393,6 +2728,12 @@ export default defineSchema({
       agentAutoReviewConversationContextValidator,
     ),
     selected_model: v.optional(v.string()),
+    selected_model_override: v.optional(v.string()),
+    // Optional only for rows queued before billing classification was stored.
+    // The worker fails those legacy rows closed before any provider request.
+    billing_policy: v.optional(
+      v.union(v.literal("included_or_extra"), v.literal("extra_only")),
+    ),
     subscription: v.union(
       v.literal("free"),
       v.literal("pro"),
@@ -2616,6 +2957,14 @@ export default defineSchema({
     environment_id: v.optional(v.string()),
     native_launch_id: v.optional(v.string()),
     native_page_generation: v.optional(v.number()),
+    /**
+     * The stopped run's own connection's sign-in session binding, copied
+     * from that connection only. Server-only. Without it, the stop can only
+     * be resumed manually.
+     */
+    auth_session_binding: v.optional(v.string()),
+    /** The exact ready connection, of that same session, that claimed it. */
+    claimed_connection_id: v.optional(v.string()),
     /** The stopped run's settings, reused by the continuation. */
     sandbox_preference: v.optional(v.string()),
     agent_permission_mode: v.optional(v.string()),
@@ -2635,6 +2984,13 @@ export default defineSchema({
     .index("by_user_environment_state_stopped_at", [
       "user_id",
       "environment_id",
+      "state",
+      "stopped_at",
+    ])
+    .index("by_user_environment_session_state_stopped_at", [
+      "user_id",
+      "environment_id",
+      "auth_session_binding",
       "state",
       "stopped_at",
     ]),

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import {
   Settings,
   X,
@@ -13,34 +14,146 @@ import {
   Server,
   ChartNoAxesCombined,
   Gauge,
+  KeyRound,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { ManageNotesDialog } from "@/app/components/ManageNotesDialog";
-import { CustomizeHackerAIDialog } from "@/app/components/CustomizeHackerAIDialog";
 import { PersonalizationTab } from "@/app/components/PersonalizationTab";
-import { AccountTab } from "@/app/components/AccountTab";
-import { DataControlsTab } from "@/app/components/DataControlsTab";
-import { TeamTab } from "@/app/components/TeamTab";
-import { AgentsTab } from "@/app/components/AgentsTab";
-import { RemoteControlTab } from "@/app/components/RemoteControlTab";
-import { UsageTab } from "@/app/components/UsageTab";
-import { ExtraUsageSection } from "@/app/components/ExtraUsageSection";
-import { TeamExtraUsageSection } from "@/app/components/TeamExtraUsageSection";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useSavedLogins } from "@/app/hooks/useSavedLogins";
+import { SavedLoginsTab } from "@/app/components/saved-logins/SavedLoginsTab";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 
-// Keep the widget runtime and its vendor styles out of the initial app bundle.
+function TabLoadingStatus({ label }: { label: string }) {
+  return (
+    <div role="status" className="text-sm text-muted-foreground">
+      {label}
+    </div>
+  );
+}
+
+// Keep non-default settings tabs, vendor widgets, and sub-dialogs out of the
+// initial SettingsDialog chunk.
 const SecurityTab = dynamic(
   () => import("./SecurityTab").then((module) => module.SecurityTab),
   {
     ssr: false,
-    loading: () => (
-      <div role="status" className="text-sm text-muted-foreground">
-        Loading security settings…
-      </div>
-    ),
+    loading: () => <TabLoadingStatus label="Loading security settings…" />,
   },
 );
+
+const DataControlsTab = dynamic(
+  () => import("./DataControlsTab").then((module) => module.DataControlsTab),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading data controls…" />,
+  },
+);
+
+const AgentsTab = dynamic(
+  () => import("./AgentsTab").then((module) => module.AgentsTab),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading agent settings…" />,
+  },
+);
+
+const RemoteControlTab = dynamic(
+  () => import("./RemoteControlTab").then((module) => module.RemoteControlTab),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading remote control…" />,
+  },
+);
+
+const UsageTab = dynamic(
+  () => import("./UsageTab").then((module) => module.UsageTab),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading usage…" />,
+  },
+);
+
+const ExtraUsageSection = dynamic(
+  () =>
+    import("./ExtraUsageSection").then((module) => module.ExtraUsageSection),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading extra usage…" />,
+  },
+);
+
+const TeamExtraUsageSection = dynamic(
+  () =>
+    import("./TeamExtraUsageSection").then(
+      (module) => module.TeamExtraUsageSection,
+    ),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading team extra usage…" />,
+  },
+);
+
+const TeamTab = dynamic(
+  () => import("./TeamTab").then((module) => module.TeamTab),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading team settings…" />,
+  },
+);
+
+const AccountTab = dynamic(
+  () => import("./AccountTab").then((module) => module.AccountTab),
+  {
+    ssr: false,
+    loading: () => <TabLoadingStatus label="Loading account settings…" />,
+  },
+);
+
+const ManageNotesDialog = dynamic(
+  () =>
+    import("./ManageNotesDialog").then((module) => module.ManageNotesDialog),
+  { ssr: false },
+);
+
+const CustomizeHackerAIDialog = dynamic(
+  () =>
+    import("./CustomizeHackerAIDialog").then(
+      (module) => module.CustomizeHackerAIDialog,
+    ),
+  { ssr: false },
+);
+
+const preloadSettingsTabChunk = (tabId: string, isTeam: boolean) => {
+  switch (tabId) {
+    case "Security":
+      void import("./SecurityTab");
+      break;
+    case "Data controls":
+      void import("./DataControlsTab");
+      break;
+    case "Agents":
+      void import("./AgentsTab");
+      break;
+    case "Remote Control":
+      void import("./RemoteControlTab");
+      break;
+    case "Usage":
+      void import("./UsageTab");
+      break;
+    case "Extra Usage":
+      void (isTeam
+        ? import("./TeamExtraUsageSection")
+        : import("./ExtraUsageSection"));
+      break;
+    case "Members":
+      void import("./TeamTab");
+      break;
+    case "Account":
+      void import("./AccountTab");
+      break;
+  }
+};
 
 interface SettingsDialogProps {
   open: boolean;
@@ -56,32 +169,51 @@ const SettingsDialog = ({
   const [activeTab, setActiveTab] = useState("Personalization");
   const [prevOpen, setPrevOpen] = useState(false);
   const [showCustomizeDialog, setShowCustomizeDialog] = useState(false);
+  const [hasOpenedCustomizeDialog, setHasOpenedCustomizeDialog] =
+    useState(false);
   const [showNotesDialog, setShowNotesDialog] = useState(false);
+  const [hasOpenedNotesDialog, setHasOpenedNotesDialog] = useState(false);
   const isMobile = useIsMobile();
   const { subscription } = useGlobalState();
-  const [isTeamAdmin, setIsTeamAdmin] = useState<boolean | null>(null);
+  const { user, organizationId, role, roles } = useAuth();
+  const roleScope = `${user?.id ?? ""}:${organizationId ?? ""}`;
+  const roleIsAdmin =
+    subscription === "team" &&
+    (role === "admin" || Boolean(roles?.includes("admin")));
+  const [refreshedTeamAdmin, setRefreshedTeamAdmin] = useState<{
+    scope: string;
+    isAdmin: boolean;
+  } | null>(null);
+  const savedLogins = useSavedLogins(open);
 
+  // Re-check current membership role via lightweight endpoint when Settings
+  // opens for team users so mid-session promotions/demotions take effect
+  // without issuing the heavy /api/team/members roster + Stripe fan-out.
   useEffect(() => {
-    // Only consulted when subscription === "team"; tabs() condition gates
-    // any other read, so a stale value after switching tier is harmless and
-    // will be overwritten the next time the user becomes a team member.
     if (!open || subscription !== "team") return;
     const controller = new AbortController();
 
-    fetch("/api/team/members", { signal: controller.signal })
-      .then((res) => res.json())
+    fetch("/api/team/role", { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!controller.signal.aborted) {
-          setIsTeamAdmin(data.isAdmin ?? false);
+        if (!controller.signal.aborted && typeof data?.isAdmin === "boolean") {
+          setRefreshedTeamAdmin({ scope: roleScope, isAdmin: data.isAdmin });
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setIsTeamAdmin(false);
+        // Keep seeded session role on transient error; server routes enforce admin.
       });
 
     return () => controller.abort();
-  }, [open, subscription]);
+  }, [open, subscription, roleScope]);
 
+  const isTeamAdmin =
+    subscription === "team" &&
+    (refreshedTeamAdmin?.scope === roleScope
+      ? refreshedTeamAdmin.isAdmin
+      : roleIsAdmin);
+
+  const billingEnabled = useBillingEnabled();
   // Base tabs visible to all users
   const baseTabs = [
     { id: "Personalization", label: "Personalization", icon: Settings },
@@ -91,6 +223,11 @@ const SettingsDialog = ({
 
   // Shared tabs for all users with agent mode access
   const agentsTab = { id: "Agents", label: "Agents", icon: Infinity };
+  // Existing logins stay listed (and deletable) with the flag off.
+  const savedLoginsTabs =
+    savedLogins.enabled || savedLogins.logins?.length
+      ? [{ id: "Saved logins", label: "Saved logins", icon: KeyRound }]
+      : [];
   const localSandboxTab = {
     id: "Remote Control",
     label: "Remote Control",
@@ -106,14 +243,16 @@ const SettingsDialog = ({
   const membersTab = { id: "Members", label: "Members", icon: Users };
   const accountTab = { id: "Account", label: "Account", icon: CircleUserRound };
 
+  // Extra Usage sells credits, so it needs a deployment that can bill.
   const tabs =
     subscription === "team"
       ? [
           ...baseTabs,
           agentsTab,
+          ...savedLoginsTabs,
           localSandboxTab,
           usageTab,
-          ...(isTeamAdmin ? [extraUsageTab] : []),
+          ...(isTeamAdmin && billingEnabled ? [extraUsageTab] : []),
           membersTab,
           accountTab,
         ]
@@ -121,30 +260,38 @@ const SettingsDialog = ({
         ? [
             ...baseTabs,
             agentsTab,
+            ...savedLoginsTabs,
             localSandboxTab,
             usageTab,
-            extraUsageTab,
+            ...(billingEnabled ? [extraUsageTab] : []),
             accountTab,
           ]
-        : [...baseTabs, agentsTab, localSandboxTab, accountTab];
+        : [
+            ...baseTabs,
+            agentsTab,
+            ...savedLoginsTabs,
+            localSandboxTab,
+            accountTab,
+          ];
 
-  const canShowInitialTab = initialTab
-    ? tabs.some((t) => t.id === initialTab)
+  const normalizedInitialTab = initialTab ?? null;
+  const canShowInitialTab = normalizedInitialTab
+    ? tabs.some((t) => t.id === normalizedInitialTab)
     : false;
   const [prevInitialTab, setPrevInitialTab] = useState<string | null>(null);
   const [prevCanShowInitialTab, setPrevCanShowInitialTab] = useState(false);
 
   if (
-    initialTab &&
+    normalizedInitialTab &&
     canShowInitialTab &&
     ((open && !prevOpen) ||
-      (open && initialTab !== prevInitialTab) ||
+      (open && normalizedInitialTab !== prevInitialTab) ||
       (open && canShowInitialTab !== prevCanShowInitialTab))
   ) {
-    setActiveTab(initialTab);
+    setActiveTab(normalizedInitialTab);
   }
-  if (initialTab !== prevInitialTab) {
-    setPrevInitialTab(initialTab ?? null);
+  if (normalizedInitialTab !== prevInitialTab) {
+    setPrevInitialTab(normalizedInitialTab);
   }
   if (canShowInitialTab !== prevCanShowInitialTab) {
     setPrevCanShowInitialTab(canShowInitialTab);
@@ -154,6 +301,7 @@ const SettingsDialog = ({
   }
 
   const handleCustomInstructions = () => {
+    setHasOpenedCustomizeDialog(true);
     setShowCustomizeDialog(true);
   };
 
@@ -162,6 +310,7 @@ const SettingsDialog = ({
   // };
 
   const handleManageNotes = () => {
+    setHasOpenedNotesDialog(true);
     setShowNotesDialog(true);
   };
 
@@ -214,6 +363,18 @@ const SettingsDialog = ({
                           key={tab.id}
                           data-testid={`settings-tab-${tab.id.toLowerCase().replace(/\s+/g, "-")}`}
                           type="button"
+                          onPointerEnter={() =>
+                            preloadSettingsTabChunk(
+                              tab.id,
+                              subscription === "team",
+                            )
+                          }
+                          onFocus={() =>
+                            preloadSettingsTabChunk(
+                              tab.id,
+                              subscription === "team",
+                            )
+                          }
                           onClick={() => setActiveTab(tab.id)}
                           className={`group flex items-center gap-1.5 px-1 py-2 text-sm leading-5 max-md:whitespace-nowrap md:h-12 md:gap-2.5 md:self-stretch md:px-4 md:rounded-lg hover:bg-muted transition-colors ${
                             activeTab === tab.id
@@ -248,54 +409,69 @@ const SettingsDialog = ({
                 </div>
               )}
               <div className="flex-1 self-stretch items-start overflow-y-auto px-4 pt-4 pb-4 md:px-6 md:pt-4 min-h-0">
-                {activeTab === "Personalization" && (
-                  <PersonalizationTab
-                    onCustomInstructions={handleCustomInstructions}
-                    // onManageMemories={handleManageMemories}
-                    onManageNotes={handleManageNotes}
-                    subscription={subscription}
-                  />
-                )}
+                <div
+                  key={activeTab}
+                  className="animate-in fade-in-0 duration-150 motion-reduce:animate-none"
+                >
+                  {activeTab === "Personalization" && (
+                    <PersonalizationTab
+                      onCustomInstructions={handleCustomInstructions}
+                      // onManageMemories={handleManageMemories}
+                      onManageNotes={handleManageNotes}
+                      subscription={subscription}
+                    />
+                  )}
 
-                {activeTab === "Security" && <SecurityTab />}
+                  {activeTab === "Security" && <SecurityTab />}
 
-                {activeTab === "Data controls" && <DataControlsTab />}
+                  {activeTab === "Data controls" && <DataControlsTab />}
 
-                {activeTab === "Agents" && <AgentsTab />}
+                  {activeTab === "Agents" && <AgentsTab />}
 
-                {activeTab === "Remote Control" && <RemoteControlTab />}
+                  {activeTab === "Saved logins" && (
+                    <SavedLoginsTab onClose={() => onOpenChange(false)} />
+                  )}
 
-                {activeTab === "Usage" && <UsageTab />}
+                  {activeTab === "Remote Control" && <RemoteControlTab />}
 
-                {activeTab === "Extra Usage" && (
-                  <div className="space-y-2">
-                    {subscription === "team" ? (
-                      <TeamExtraUsageSection />
-                    ) : (
-                      <ExtraUsageSection />
-                    )}
-                  </div>
-                )}
+                  {activeTab === "Usage" && <UsageTab />}
 
-                {activeTab === "Members" && <TeamTab />}
+                  {activeTab === "Extra Usage" && (
+                    <div className="space-y-2">
+                      {subscription === "team" ? (
+                        <TeamExtraUsageSection />
+                      ) : (
+                        <ExtraUsageSection />
+                      )}
+                    </div>
+                  )}
 
-                {activeTab === "Account" && <AccountTab />}
+                  {activeTab === "Members" && <TeamTab />}
+
+                  {activeTab === "Account" && (
+                    <AccountTab teamAdminOverride={isTeamAdmin} />
+                  )}
+                </div>
               </div>
             </div>
           </div>
         </DialogContent>
       </Dialog>
 
-      <ManageNotesDialog
-        open={showNotesDialog}
-        onOpenChange={setShowNotesDialog}
-      />
+      {hasOpenedNotesDialog && (
+        <ManageNotesDialog
+          open={showNotesDialog}
+          onOpenChange={setShowNotesDialog}
+        />
+      )}
 
       {/* Customize HackerAI Dialog */}
-      <CustomizeHackerAIDialog
-        open={showCustomizeDialog}
-        onOpenChange={setShowCustomizeDialog}
-      />
+      {hasOpenedCustomizeDialog && (
+        <CustomizeHackerAIDialog
+          open={showCustomizeDialog}
+          onOpenChange={setShowCustomizeDialog}
+        />
+      )}
     </>
   );
 };

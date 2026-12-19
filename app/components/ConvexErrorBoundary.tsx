@@ -9,6 +9,7 @@ import {
   getIdentifiedAnalyticsUserId,
   getPermittedAnalyticsUserId,
 } from "@/lib/analytics/client";
+import { getMarkdownDirectionFailureContext } from "@/lib/chat/markdown-direction";
 import {
   NULL_REMOVE_CHILD_MESSAGE,
   recordReactBoundaryCatch,
@@ -23,11 +24,14 @@ interface Props {
   fallback?: ReactNode;
   /** Static label for failure context; never derived from the error. */
   diagnosticScope?: DiagnosticScope;
+  /** Changing this key clears an active error fallback without remounting healthy children. */
+  resetKey?: string;
 }
 
 interface State {
   hasError: boolean;
   error: Error | null;
+  errorResetKey?: string;
 }
 
 export class ConvexErrorBoundary extends Component<Props, State> {
@@ -37,11 +41,32 @@ export class ConvexErrorBoundary extends Component<Props, State> {
 
   constructor(props: Props) {
     super(props);
-    this.state = { hasError: false, error: null };
+    this.state = {
+      hasError: false,
+      error: null,
+      errorResetKey: props.resetKey,
+    };
   }
 
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error): Partial<State> {
     return { hasError: true, error };
+  }
+
+  static getDerivedStateFromProps(
+    props: Props,
+    state: State,
+  ): Partial<State> | null {
+    if (props.resetKey === state.errorResetKey) {
+      return null;
+    }
+    if (state.hasError) {
+      return {
+        hasError: false,
+        error: null,
+        errorResetKey: props.resetKey,
+      };
+    }
+    return { errorResetKey: props.resetKey };
   }
 
   componentDidMount() {
@@ -103,9 +128,10 @@ export class ConvexErrorBoundary extends Component<Props, State> {
 
   /**
    * Record that this boundary caught the observed React DOM null-removeChild
-   * family. Reads only the closed name/message predicate: no stack, component
-   * stack, DOM or URL. Neither the event nor the recent catch is linked to the
-   * retained exception.
+   * family, or an exception the Markdown direction pass tagged by identity.
+   * Reads only the closed name/message predicate or that fixed tag: no stack,
+   * component stack, DOM, URL or text. Neither event nor the recent catch is
+   * linked to the retained exception.
    */
   private captureFailureContext(error: unknown) {
     try {
@@ -115,9 +141,11 @@ export class ConvexErrorBoundary extends Component<Props, State> {
         this.reportedFailures.has(error)
       )
         return;
+      const direction = getMarkdownDirectionFailureContext(error);
       if (
-        (error as Error).name !== "TypeError" ||
-        (error as Error).message !== NULL_REMOVE_CHILD_MESSAGE
+        !direction &&
+        ((error as Error).name !== "TypeError" ||
+          (error as Error).message !== NULL_REMOVE_CHILD_MESSAGE)
       )
         return;
       // captureAuthenticatedEvent does not check ownership itself.
@@ -125,6 +153,18 @@ export class ConvexErrorBoundary extends Component<Props, State> {
       if (!owner || getPermittedAnalyticsUserId() !== owner) return;
       this.reportedFailures.add(error);
       const scope = this.props.diagnosticScope;
+      if (direction) {
+        // Not a recent catch: that nearby context describes null-removeChild.
+        captureAuthenticatedEvent("react_boundary_failure_context", {
+          version: 1,
+          failure_family: "markdown_direction",
+          boundary_scope: toReactBoundaryDiagnosticScope(scope),
+          markdown_direction_phase: direction.phase,
+          markdown_direction_prose_length: direction.proseLength,
+          markdown_direction_word_length: direction.wordLength,
+        });
+        return;
+      }
       recordReactBoundaryCatch(scope);
       captureAuthenticatedEvent("react_boundary_failure_context", {
         version: 1,

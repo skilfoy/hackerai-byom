@@ -21,6 +21,7 @@ import {
   NotEnoughSpaceError,
   NotFoundError,
   RateLimitError,
+  SandboxNotRunningError,
   TimeoutError,
 } from "./e2b-errors";
 import { classifySandboxReadinessFailureSignal } from "./sandbox-readiness-failure";
@@ -30,6 +31,83 @@ const sandboxHealthLogger = createRetryLogger("sandbox-health");
 const CPU_WARNING_THRESHOLD = 95; // percentage
 const MEM_WARNING_THRESHOLD = 90; // percentage
 const FAILURE_METRICS_TIMEOUT_MS = 1000;
+const HEALTH_PROBE_REQUEST_TIMEOUT_MS = 5_000;
+export const SANDBOX_READINESS_CACHE_TTL_MS = 60_000;
+export const SANDBOX_METRICS_SAMPLE_INTERVAL_MS = 60_000;
+
+const lastReadyAt = new WeakMap<object, number>();
+const lastMetricsSampledAt = new WeakMap<object, number>();
+const metricsRefreshInFlight = new WeakMap<object, Promise<void>>();
+
+/** Record that an E2B sandbox just proved responsive to command execution. */
+export function markSandboxReady(sandbox: AnySandbox): void {
+  if (!isE2BSandbox(sandbox)) return;
+  lastReadyAt.set(sandbox, Date.now());
+}
+
+/** Clear cached readiness and metrics timestamps after failure or client reset. */
+export function invalidateSandboxReadiness(
+  sandbox: AnySandbox | null | undefined,
+): void {
+  if (!sandbox || typeof sandbox !== "object") return;
+  lastReadyAt.delete(sandbox);
+  lastMetricsSampledAt.delete(sandbox);
+}
+
+/** True when this E2B SDK instance verified command readiness within the cache TTL. */
+export function isSandboxRecentlyReady(sandbox: AnySandbox): boolean {
+  if (!isE2BSandbox(sandbox)) return false;
+  return (
+    Date.now() - (lastReadyAt.get(sandbox) ?? -Infinity) <
+    SANDBOX_READINESS_CACHE_TTL_MS
+  );
+}
+
+function reportMetricsSample(
+  metrics: (SandboxResourceMetrics & { warning: string | null }) | null,
+  onResourceMetrics?: SandboxResourceMetricsObserver,
+): void {
+  if (metrics) {
+    notifyResourceObserver(onResourceMetrics, {
+      kind: "health_sample",
+      source: "pre_command_health_check",
+      metrics: stripWarning(metrics)!,
+    });
+  }
+  if (metrics?.warning) {
+    console.warn(
+      `[Sandbox Health] Resource pressure detected: ${metrics.warning}`,
+    );
+  }
+}
+
+function sampleMetricsInBackground(
+  sandbox: AnySandbox,
+  onResourceMetrics?: SandboxResourceMetricsObserver,
+): void {
+  if (!onResourceMetrics || !isE2BSandbox(sandbox)) return;
+  if (
+    Date.now() - (lastMetricsSampledAt.get(sandbox) ?? -Infinity) <
+    SANDBOX_METRICS_SAMPLE_INTERVAL_MS
+  ) {
+    return;
+  }
+  if (metricsRefreshInFlight.has(sandbox)) return;
+  lastMetricsSampledAt.set(sandbox, Date.now());
+  const sample = checkSandboxMetrics(sandbox)
+    .then((metrics) => {
+      reportMetricsSample(metrics, onResourceMetrics);
+    })
+    .catch(() => {
+      // Background metrics sampling must never disrupt command execution.
+    })
+    .finally(() => {
+      if (metricsRefreshInFlight.get(sandbox) === sample) {
+        metricsRefreshInFlight.delete(sandbox);
+      }
+    });
+  metricsRefreshInFlight.set(sandbox, sample);
+}
 
 /**
  * Check sandbox resource metrics and return a diagnostic summary.
@@ -37,6 +115,7 @@ const FAILURE_METRICS_TIMEOUT_MS = 1000;
  */
 async function checkSandboxMetrics(
   sandbox: AnySandbox,
+  options?: { requestTimeoutMs?: number; signal?: AbortSignal },
 ): Promise<(SandboxResourceMetrics & { warning: string | null }) | null> {
   if (!isE2BSandbox(sandbox)) return null;
 
@@ -44,7 +123,14 @@ async function checkSandboxMetrics(
     // Keep health diagnostics scoped to recent activity, not the sandbox's lifetime.
     const end = new Date(Date.now());
     const start = new Date(end.getTime() - 5 * 60_000);
-    const metrics = await sandbox.getMetrics({ start, end });
+    const metrics = await sandbox.getMetrics({
+      start,
+      end,
+      ...(options?.requestTimeoutMs !== undefined
+        ? { requestTimeoutMs: options.requestTimeoutMs }
+        : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
     if (!metrics.length) return null;
 
     const latest = metrics[metrics.length - 1];
@@ -110,6 +196,32 @@ function stripWarning(
   };
 }
 
+async function checkSandboxMetricsWithTimeout(
+  sandbox: AnySandbox,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<(SandboxResourceMetrics & { warning: string | null }) | null> {
+  if (!isE2BSandbox(sandbox) || signal?.aborted) return null;
+
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      checkSandboxMetrics(sandbox, { requestTimeoutMs: timeoutMs, signal }),
+      new Promise<null>((resolve) => {
+        timeout = setTimeout(() => resolve(null), timeoutMs);
+        if (signal) {
+          onAbort = () => resolve(null);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function observeSandboxResourceFailure(
   sandbox: AnySandbox,
   observer: SandboxResourceMetricsObserver | undefined,
@@ -129,15 +241,10 @@ export async function observeSandboxResourceFailure(
 ): Promise<void> {
   if (!observer || !isE2BSandbox(sandbox)) return;
 
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const metrics = await Promise.race([
-    checkSandboxMetrics(sandbox),
-    new Promise<null>((resolve) => {
-      timeout = setTimeout(() => resolve(null), FAILURE_METRICS_TIMEOUT_MS);
-    }),
-  ]).finally(() => {
-    if (timeout) clearTimeout(timeout);
-  });
+  const metrics = await checkSandboxMetricsWithTimeout(
+    sandbox,
+    FAILURE_METRICS_TIMEOUT_MS,
+  );
   notifyResourceObserver(observer, {
     kind: "failure",
     source,
@@ -219,8 +326,13 @@ export function inferSandboxLifecycleState(
  */
 export async function getSandboxDiagnostics(
   sandbox: AnySandbox,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const metrics = await checkSandboxMetrics(sandbox);
+  const metrics = await checkSandboxMetricsWithTimeout(
+    sandbox,
+    FAILURE_METRICS_TIMEOUT_MS,
+    signal,
+  );
   if (!metrics) return "metrics unavailable";
   return `CPU: ${metrics.cpuPct.toFixed(0)}%, Memory: ${metrics.memPct.toFixed(0)}%, Disk: ${metrics.diskPct.toFixed(0)}%`;
 }
@@ -244,6 +356,14 @@ export async function waitForSandboxReady(
   onResourceMetrics?: SandboxResourceMetricsObserver,
   readinessStage: SandboxReadinessStage = "initial",
 ): Promise<void> {
+  if (readinessStage === "reconnect") {
+    invalidateSandboxReadiness(sandbox);
+  } else if (isSandboxRecentlyReady(sandbox)) {
+    signal?.throwIfAborted();
+    sampleMetricsInBackground(sandbox, onResourceMetrics);
+    return;
+  }
+
   try {
     await retryWithBackoff(
       async () => {
@@ -254,7 +374,10 @@ export async function waitForSandboxReady(
         if (isE2BSandbox(sandbox)) {
           let running = false;
           try {
-            running = await sandbox.isRunning();
+            running = await sandbox.isRunning({
+              requestTimeoutMs: HEALTH_PROBE_REQUEST_TIMEOUT_MS,
+              ...(signal ? { signal } : {}),
+            });
           } catch {
             // A transient control-plane status failure should not prevent the
             // command path from proving that the sandbox is usable.
@@ -263,54 +386,53 @@ export async function waitForSandboxReady(
           if (running) {
             // Check resource metrics for early warning without making metrics
             // availability part of the readiness decision.
-            const metrics = await checkSandboxMetrics(sandbox);
-            if (metrics) {
-              observedMetrics = true;
-              notifyResourceObserver(onResourceMetrics, {
-                kind: "health_sample",
-                source: "pre_command_health_check",
-                metrics: stripWarning(metrics)!,
-              });
-            }
-            if (metrics?.warning) {
-              console.warn(
-                `[Sandbox Health] Resource pressure detected: ${metrics.warning}`,
-              );
-            }
+            const metrics = await checkSandboxMetricsWithTimeout(
+              sandbox,
+              FAILURE_METRICS_TIMEOUT_MS,
+              signal,
+            );
+            lastMetricsSampledAt.set(sandbox, Date.now());
+            if (metrics) observedMetrics = true;
+            reportMetricsSample(metrics, onResourceMetrics);
           }
         }
 
         // Verify it can actually execute commands with a simple test
         try {
           await sandbox.commands.run("echo ready", {
-            timeoutMs: 5000, // 5 second timeout for health check (envd can be slow under CPU pressure)
+            timeoutMs: HEALTH_PROBE_REQUEST_TIMEOUT_MS, // 5 second timeout for health check (envd can be slow under CPU pressure)
             // Hide from local CLI output (empty string = hide)
             displayName: "",
-          } as { timeoutMs: number; displayName?: string });
+            ...(isE2BSandbox(sandbox)
+              ? {
+                  requestTimeoutMs: HEALTH_PROBE_REQUEST_TIMEOUT_MS,
+                  ...(signal ? { signal } : {}),
+                }
+              : {}),
+          } as {
+            timeoutMs: number;
+            displayName?: string;
+            requestTimeoutMs?: number;
+            signal?: AbortSignal;
+          });
 
           // If the status probe saw a paused sandbox (or failed), the command
           // above is the operation that can auto-resume it. Sample metrics only
           // after that succeeds so a paused state is not treated as a failure.
           if (isE2BSandbox(sandbox) && !observedMetrics) {
-            const metrics = await checkSandboxMetrics(sandbox);
-            if (metrics) {
-              notifyResourceObserver(onResourceMetrics, {
-                kind: "health_sample",
-                source: "pre_command_health_check",
-                metrics: stripWarning(metrics)!,
-              });
-            }
-            if (metrics?.warning) {
-              console.warn(
-                `[Sandbox Health] Resource pressure detected: ${metrics.warning}`,
-              );
-            }
+            const metrics = await checkSandboxMetricsWithTimeout(
+              sandbox,
+              FAILURE_METRICS_TIMEOUT_MS,
+              signal,
+            );
+            lastMetricsSampledAt.set(sandbox, Date.now());
+            reportMetricsSample(metrics, onResourceMetrics);
           }
         } catch (error) {
           // Enrich error with metrics context for debugging
           let metricsContext = "";
           try {
-            metricsContext = ` [${await getSandboxDiagnostics(sandbox)}]`;
+            metricsContext = ` [${await getSandboxDiagnostics(sandbox, signal)}]`;
           } catch {
             // Don't let metrics failure mask the real error
           }
@@ -331,10 +453,21 @@ export async function waitForSandboxReady(
         baseDelayMs: 1000, // 1s, 2s, 4s, 8s, 16s (~31s total for 5 retries)
         jitterMs: 100,
         isPermanentError: (error: unknown) => {
-          // Auth and template errors will never recover by retrying health checks
+          // Auth, template, invalid-argument, and confirmed gone/killed
+          // sandboxes will never recover by retrying health checks on the same
+          // sandbox instance (SandboxUnreachableError remains retryable while
+          // envd finishes booting).
           if (error instanceof AuthenticationError) return true;
           if (error instanceof TemplateError) return true;
           if (error instanceof InvalidArgumentError) return true;
+          if (error instanceof NotFoundError) return true;
+          if (
+            typeof SandboxNotRunningError === "function" &&
+            error instanceof SandboxNotRunningError &&
+            error.cause === undefined
+          ) {
+            return true;
+          }
           return false; // All other errors: keep retrying - sandbox might be starting
         },
         logger: (message, error) => {
@@ -346,7 +479,9 @@ export async function waitForSandboxReady(
         signal,
       },
     );
+    markSandboxReady(sandbox);
   } catch (error) {
+    invalidateSandboxReadiness(sandbox);
     const wasAborted =
       signal?.aborted ||
       (error instanceof DOMException && error.name === "AbortError");

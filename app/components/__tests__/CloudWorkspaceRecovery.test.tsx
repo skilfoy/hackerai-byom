@@ -6,6 +6,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { CloudWorkspaceRecovery } from "../CloudWorkspaceRecovery";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { shutdownIntercomSession } from "@/lib/intercom/client";
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
 }));
@@ -118,6 +120,38 @@ it("shows live completion but does not repeat it after reload or a chat change",
       expect(fetchMock).toHaveBeenCalledTimes(previousReads + 1);
       expect(container).toBeEmptyDOMElement();
     }
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it("dismisses Workspace ready across a chatId switch without remounting or refetching", async () => {
+  jest.useFakeTimers();
+  try {
+    fetchMock
+      .mockResolvedValueOnce(
+        respond({ status: "recovering", step: "backup_created" }),
+      )
+      .mockResolvedValue(respond({ status: "recovered" }));
+    const { rerender, container } = render(
+      <CloudWorkspaceRecovery chatId="chat-a" surface="workspace_status" />,
+    );
+    expect(
+      await screen.findByText(/Saving the recovered environment/),
+    ).toBeVisible();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText(/Workspace ready/)).toBeVisible();
+
+    const readsBeforeSwitch = fetchMock.mock.calls.length;
+    await act(async () => {
+      rerender(
+        <CloudWorkspaceRecovery chatId="chat-b" surface="workspace_status" />,
+      );
+    });
+    expect(container).toBeEmptyDOMElement();
+    expect(fetchMock).toHaveBeenCalledTimes(readsBeforeSwitch);
   } finally {
     jest.useRealTimers();
   }
@@ -294,6 +328,40 @@ it("renders informed consent without submitting or replaying a task", async () =
   ).toBeEnabled();
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
+it.each([
+  [{ failureReason: "guest_agent_unresponsive" }, "guest_agent_unresponsive"],
+  [{}, undefined],
+])(
+  "records one exposure for a displayed offer, attributed to its rollout: %j",
+  async (offer, failureReason) => {
+    jest.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValue(
+        respond({ status: "offered", token, ...offer }),
+      );
+      render(<CloudWorkspaceRecovery />);
+      await act(async () => {});
+      expect(
+        screen.getByRole("button", { name: "Recover workspace" }),
+      ).toBeEnabled();
+      // Later status polls of the same offer are not new exposures.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(11000);
+      });
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledTimes(1);
+      const [event, properties] = jest.mocked(captureAuthenticatedEvent).mock
+        .calls[0];
+      expect(event).toBe("cloud_workspace_customer_recovery_exposed");
+      expect(properties).toEqual({
+        surface: "cloud_connection_error",
+        ...(failureReason && { failure_reason: failureReason }),
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
 it("submits explicit consent once, then renders progress and verified completion", async () => {
   jest.useFakeTimers();
   fetchMock
@@ -391,8 +459,21 @@ it("offers actionable support and a reference without transmitting customer cont
     configurable: true,
     value: intercom,
   });
-  fetchMock.mockResolvedValue(
-    respond({ status: "support", reference: "CR-example" }),
+  fetchMock.mockImplementation((url: string) =>
+    Promise.resolve(
+      respond(
+        url === "/api/intercom/identity"
+          ? {
+              identity: {
+                appId: "wjc8uwt3",
+                apiBase: "https://api-iam.intercom.io",
+                userId: "user-1",
+                userJwt: "signed.jwt",
+              },
+            }
+          : { status: "support", reference: "CR-example" },
+      ),
+    ),
   );
   render(<CloudWorkspaceRecovery />);
   expect(await screen.findByText("Reference: CR-example")).toBeInTheDocument();
@@ -400,6 +481,10 @@ it("offers actionable support and a reference without transmitting customer cont
     "href",
     "https://help.hackerai.co/",
   );
+  // Intercom identity is never fetched until the user clicks Contact support.
+  expect(
+    fetchMock.mock.calls.filter(([url]) => url === "/api/intercom/identity"),
+  ).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Contact support" }));
   await waitFor(() =>
     expect(intercom).toHaveBeenCalledWith(
@@ -408,9 +493,76 @@ it("offers actionable support and a reference without transmitting customer cont
     ),
   );
   expect(
+    fetchMock.mock.calls.filter(([url]) => url === "/api/intercom/identity"),
+  ).toHaveLength(1);
+  expect(
     fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST"),
   ).toHaveLength(0);
   delete (window as Window & { Intercom?: unknown }).Intercom;
+});
+
+it("falls back to the help center and shows a clickable link when popup opening is blocked", async () => {
+  const openSpy = jest.spyOn(window, "open").mockImplementation(() => null);
+  try {
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(
+        respond(
+          url === "/api/intercom/identity"
+            ? { identity: null }
+            : { status: "support", reference: "CR-fallback" },
+        ),
+      ),
+    );
+    render(<CloudWorkspaceRecovery />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Contact support" }),
+    );
+    await waitFor(() =>
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://help.hackerai.co/",
+        "_blank",
+        "noopener,noreferrer",
+      ),
+    );
+    const fallbackLink = await screen.findByRole("link", {
+      name: "Open help center",
+    });
+    expect(fallbackLink).toHaveAttribute("href", "https://help.hackerai.co/");
+  } finally {
+    openSpy.mockRestore();
+  }
+});
+
+it("ignores cancelled support opens without triggering the help-center fallback", async () => {
+  const openSpy = jest.spyOn(window, "open").mockImplementation(() => null);
+  try {
+    let identityPending = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === "/api/intercom/identity") {
+        identityPending = true;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(
+        respond({ status: "support", reference: "CR-cancelled" }),
+      );
+    });
+    render(<CloudWorkspaceRecovery />);
+    const supportButton = await screen.findByRole("button", {
+      name: "Contact support",
+    });
+    fireEvent.click(supportButton);
+    await waitFor(() => expect(identityPending).toBe(true));
+
+    shutdownIntercomSession();
+
+    await waitFor(() => expect(supportButton).toBeEnabled());
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("link", { name: "Open help center" }),
+    ).not.toBeInTheDocument();
+  } finally {
+    openSpy.mockRestore();
+  }
 });
 
 it("finds a delayed failure record after the timed-out stream has already closed", async () => {

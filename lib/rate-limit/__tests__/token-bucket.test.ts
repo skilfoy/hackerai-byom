@@ -17,6 +17,7 @@ import {
   extraUsagePointsToIncludedPoints,
   isUserRateLimitKey,
   POINTS_PER_DOLLAR,
+  usesCanonicalTokenBilling,
 } from "../token-bucket";
 
 /**
@@ -109,17 +110,6 @@ describe("token-bucket", () => {
           modelName: "x-ai/grok-4.5",
         }),
       ).toBeCloseTo(1.4);
-    });
-
-    it("prices Kimi K3 cached input at OpenRouter's $0.30/M rate", () => {
-      expect(
-        calculateRawModelUsageCostDollars({
-          inputTokens: 1_000_000,
-          outputTokens: 100_000,
-          cacheReadTokens: 800_000,
-          modelName: "moonshotai/kimi-k3-20260715",
-        }),
-      ).toBeCloseTo(2.34);
     });
 
     it("prices DeepSeek V4 Flash 0731 cached input at OpenRouter's $0.0028/M rate", () => {
@@ -383,6 +373,21 @@ describe("token-bucket", () => {
       ).toBe(true);
       expect(isUserRateLimitKey(`free_run_lock:${userId}`, userId)).toBe(true);
       expect(
+        isUserRateLimitKey(`free_agent_activation:v1:${userId}`, userId),
+      ).toBe(true);
+      expect(
+        isUserRateLimitKey(
+          `free_agent_activation_assignment:v1:${userId}`,
+          userId,
+        ),
+      ).toBe(true);
+      expect(
+        isUserRateLimitKey(
+          `free_agent_activation_assignment:v2:${userId}`,
+          userId,
+        ),
+      ).toBe(true);
+      expect(
         isUserRateLimitKey(`team:debt_applied:org_123:${userId}`, userId),
       ).toBe(true);
     });
@@ -395,6 +400,17 @@ describe("token-bucket", () => {
       expect(isUserRateLimitKey(`usage:monthly:user_456:pro`, userId)).toBe(
         false,
       );
+      expect(
+        isUserRateLimitKey(`free_agent_activation:v1:${userId}_other`, userId),
+      ).toBe(false);
+      for (const key of [
+        `free_agent_activation_assignment:v1:${userId}_other`,
+        `free_agent_activation_assignment:v1:other_${userId}`,
+        `free_agent_activation_assignment:vx:${userId}`,
+        `free_agent_activation_assignment:${userId}`,
+      ]) {
+        expect(isUserRateLimitKey(key, userId)).toBe(false);
+      }
     });
   });
 
@@ -649,19 +665,57 @@ describe("token-bucket", () => {
       },
     );
 
+    it("enables canonical token billing only for multi-provider DeepSeek V4.1 Flash and Ergo 1.0 models", () => {
+      for (const canonicalModel of [
+        "model-deepseek-v4.1-flash-1017-pro",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-20261017",
+        "model-deepseek-v4-flash-vision",
+        "model-deepseek-v4-flash-vision-pro",
+        "agent-model-free",
+        "ask-model-free",
+        "ask-model-free-deepseek-v41",
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-20260910",
+        "model-ergo-1.0-bedrock",
+        "amazon/ergo-1.0",
+        "amazon/ergo-1.0-20261201",
+      ]) {
+        expect(usesCanonicalTokenBilling(canonicalModel)).toBe(true);
+      }
+
+      for (const providerBilledModel of [
+        undefined,
+        "model-grok-4.6-bedrock",
+        "x-ai/grok-4.6",
+        "model-inference-cyber",
+        "deepseek-v4.1-flash-1017-cyber",
+        "model-glm-5.3-flash",
+        "z-ai/glm-5.3-flash",
+        "anthropic/claude-opus-4.6",
+      ]) {
+        expect(usesCanonicalTokenBilling(providerBilledModel)).toBe(false);
+      }
+    });
+
+    it.each([
+      "deepseek-v4.1-flash-1214-cyber",
+      "deepseek-v4.1-flash-1017-cyber",
+    ])("prices uncached, cached and output tokens on %s", (modelName) => {
+      expect(
+        calculateRawModelUsageCostDollars({
+          inputTokens: 2_000_000,
+          cacheReadTokens: 1_000_000,
+          outputTokens: 1_000_000,
+          modelName,
+        }),
+      ).toBeCloseTo(1.307, 6);
+    });
+
     it("preserves historical experimental vision pricing", () => {
       const modelName = "deepseek/deepseek-v4-flash-vision-exp";
       expect(calculateTokenCost(1_000_000, "input", modelName)).toBe(5280);
       expect(calculateTokenCost(1_000_000, "output", modelName)).toBe(15840);
-    });
-
-    it("should use Kimi K3 pricing ($3.00/$15.00)", () => {
-      expect(calculateTokenCost(1_000_000, "input", "model-kimi-k3")).toBe(
-        36000,
-      );
-      expect(calculateTokenCost(1_000_000, "output", "model-kimi-k3")).toBe(
-        180000,
-      );
     });
 
     it.each([
@@ -738,14 +792,14 @@ describe("token-bucket", () => {
       // Typical conversation: 2000 input + 500 output tokens
       const defaultCost =
         calculateTokenCost(2000, "input") + calculateTokenCost(500, "output");
-      const kimiK3Cost =
-        calculateTokenCost(2000, "input", "model-kimi-k3") +
-        calculateTokenCost(500, "output", "model-kimi-k3");
+      const grokCost =
+        calculateTokenCost(2000, "input", "model-grok-4.6") +
+        calculateTokenCost(500, "output", "model-grok-4.6");
 
       const defaultConversations = Math.floor(monthlyBudget / defaultCost);
-      const kimiK3Conversations = Math.floor(monthlyBudget / kimiK3Cost);
+      const grokConversations = Math.floor(monthlyBudget / grokCost);
 
-      expect(defaultConversations).toBeGreaterThan(kimiK3Conversations);
+      expect(defaultConversations).toBeGreaterThan(grokConversations);
     });
   });
 

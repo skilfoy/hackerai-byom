@@ -1,7 +1,51 @@
+import {
+  DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+} from "../experiments/paid-deepseek-1017";
+import {
+  ERGO_1_CANONICAL_SLUG,
+  ERGO_1_SLUG,
+  MAX_ERGO_MODEL_KEY,
+} from "../experiments/max-ergo-keys";
+
 /** Points per dollar (1 point = $0.0001). */
 export const POINTS_PER_DOLLAR = 10_000;
 
-/** Standard monthly allowances, in points, independent of the billing interval. */
+/**
+ * Multi-provider OpenRouter models billed from deterministic canonical token
+ * rates in `MODEL_PRICING_MAP` rather than fluctuating upstream wholesale
+ * invoices. Observed COGS telemetry still records actual provider spend.
+ */
+const CANONICAL_TOKEN_BILLED_MODEL_IDS: ReadonlySet<string> = new Set([
+  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
+  "model-deepseek-v4-flash-vision",
+  "model-deepseek-v4-flash-vision-pro",
+  "agent-model-free",
+  "ask-model-free",
+  "ask-model-free-deepseek-v41",
+  "deepseek/deepseek-v4.1-flash",
+  "deepseek/deepseek-v4.1-flash-20260910",
+  MAX_ERGO_MODEL_KEY,
+  ERGO_1_SLUG,
+  ERGO_1_CANONICAL_SLUG,
+]);
+
+export const usesCanonicalTokenBilling = (modelName?: string): boolean =>
+  typeof modelName === "string" &&
+  CANONICAL_TOKEN_BILLED_MODEL_IDS.has(modelName);
+
+/**
+ * Default monthly allowances, in points, used whenever a bucket does not
+ * record an explicit price-specific allocation. Keeps grandfathered and annual
+ * Pro buckets fail-closed at $25 instead of silently upgrading them to $29.
+ */
 export const MONTHLY_CREDITS: Record<string, number> = {
   free: 0,
   pro: 250_000,
@@ -9,6 +53,20 @@ export const MONTHLY_CREDITS: Record<string, number> = {
   ultra: 2_000_000,
   team: 400_000,
 };
+
+/**
+ * Maximum monthly allowances, in points, permitted for price-specific tier
+ * variants (currently $29/month Pro). Stored `cycleAllocation` values are
+ * clamped to this ceiling while missing allocations fall back to
+ * `MONTHLY_CREDITS[tier]`.
+ */
+export const MAX_MONTHLY_CREDITS: Record<string, number> = {
+  ...MONTHLY_CREDITS,
+  pro: 290_000,
+};
+
+export const getMaxMonthlyCredits = (subscription: string): number =>
+  MAX_MONTHLY_CREDITS[subscription] ?? MONTHLY_CREDITS[subscription] ?? 0;
 
 /**
  * Request usage pricing multiplier applied to raw provider and tool cost before

@@ -13,23 +13,41 @@
  * process loss advances the generation (and fences that page's commands).
  * Binaries without these fields can never answer, so their hosts keep the
  * existing fail-closed departure behavior.
+ *
+ * A CLI host that advertises `sessionRecovery` answers the same challenge
+ * with an ID minted once per process and generation 0 (see
+ * packages/local/src/session-proof.ts). Older CLI hosts never answer.
  */
 
 import type {
   LocalOperationKind,
   LocalUnreconciledCause,
 } from "@/lib/chat/local-connection-stop";
+import {
+  MAX_RECONCILED_COMMANDS,
+  SESSION_CHALLENGE,
+  SESSION_ENDED,
+  SESSION_PROOF,
+} from "../../packages/local/src/session-proof";
 
-export const DESKTOP_SESSION_CHALLENGE = "desktop_session_challenge";
-export const DESKTOP_SESSION_PROOF = "desktop_session_proof";
+// The CLI host answers the same challenge, so its package owns the wire names.
+// A relative path: Convex bundles this module too.
+export { MAX_RECONCILED_COMMANDS };
+export const DESKTOP_SESSION_CHALLENGE = SESSION_CHALLENGE;
+export const DESKTOP_SESSION_PROOF = SESSION_PROOF;
 /**
- * Published by a bridge that is stopping on purpose (sign-out, quit, switch
- * off). It can only end a run sooner, never keep or revive one.
+ * Published by a host that is stopping on purpose (sign-out, switch off, or
+ * a CLI shutting down). It can only end a run sooner, never keep or revive
+ * one.
  */
-export const DESKTOP_SESSION_ENDED = "desktop_session_ended";
-
-/** Bounds one challenge's command list; a run never has this many in flight. */
-export const MAX_RECONCILED_COMMANDS = 64;
+export const DESKTOP_SESSION_ENDED = SESSION_ENDED;
+/**
+ * Published by a Desktop page that is unloading (a reload, a navigation, or a
+ * window closing) rather than stopping on purpose. The page's commands are
+ * fenced and its connection will not return, so the run ends now, but as a
+ * departure: the same launch's next page may continue it.
+ */
+export const DESKTOP_PAGE_UNLOADED = "desktop_page_unloaded";
 /** The host's bound on its native identity read. */
 export const NATIVE_SESSION_READ_TIMEOUT_MS = 2_000;
 
@@ -82,7 +100,7 @@ export interface PublishedDesktopCommand {
    * stays recorded as unknown. Called by the observer before readiness
    * resumes; it must not report back to the gate.
    */
-  abandon(): void;
+  abandon(namedInChallenge?: boolean): void;
 }
 
 /** A published execution whose outcome became unknown; content-free. */
@@ -103,16 +121,16 @@ export interface DesktopDispatchGate {
    * it recorded as unknown, and no later dispatch is admitted until the same
    * native session proves itself again. A host that never proved its session
    * cannot, so the run stops for manual Resume. A no-op once monitoring
-   * ended, keeping the first cause. Absent for CLI hosts, which keep their
-   * behavior.
+   * ended, keeping the first cause. Absent for hosts that cannot prove their
+   * session (an older CLI), which keep their behavior.
    */
   reportUncertainExecution?(execution: UncertainExecution): void;
 }
 
 /**
- * Only a watched Desktop run continues past an execution whose outcome is
- * unknown. Its results must say so, and nothing may send that execution
- * again. Ask, CLI and other hosts keep their results.
+ * Only a watched run on a session-proving host continues past an execution
+ * whose outcome is unknown. Its results must say so, and nothing may send
+ * that execution again. Ask and other hosts keep their results.
  */
 export const continuesPastUnknownOutcome = (
   gate: DesktopDispatchGate | undefined,
@@ -295,18 +313,22 @@ export async function answerDesktopSessionChallenge(
 }
 
 /**
- * Whether a publication is the selected connection's own end notice. Only the
- * relay's record of the publisher counts as authority, as for proofs.
+ * The selected connection's own notice that it is going away: an intentional
+ * end, or its page unloading. Only the relay's record of the publisher counts
+ * as authority, as for proofs.
  */
-export function isDesktopSessionEnded(
+export function readDesktopDepartureNotice(
   data: unknown,
   info: unknown,
   connectionId: string,
-): boolean {
+): "ended" | "page_unloaded" | undefined {
   const message = record(data);
-  return (
-    message?.type === DESKTOP_SESSION_ENDED &&
-    message.connectionId === connectionId &&
-    readPublisherConnectionId(info) === connectionId
-  );
+  if (
+    message?.connectionId !== connectionId ||
+    readPublisherConnectionId(info) !== connectionId
+  )
+    return undefined;
+  if (message.type === DESKTOP_SESSION_ENDED) return "ended";
+  if (message.type === DESKTOP_PAGE_UNLOADED) return "page_unloaded";
+  return undefined;
 }

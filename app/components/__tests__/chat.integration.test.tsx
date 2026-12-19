@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom";
 import {
   afterAll,
+  afterEach,
   beforeEach,
   describe,
   expect,
@@ -23,9 +24,20 @@ import {
   isGoalWorkspaceSelectionRefusal,
 } from "@/lib/chat/goal-submission";
 import { toast } from "sonner";
+import type { FileMessagePart } from "@/types/file";
 
 jest.mock("uuid", () => ({
   v4: jest.fn(() => "queued-message-id"),
+  // Queued analytics derive their event UUID from v5.
+  v5: jest.requireActual<typeof import("uuid")>("uuid").v5,
+}));
+const mockPostHogCapture = jest.fn();
+jest.mock("posthog-js", () => ({
+  __esModule: true,
+  default: {
+    __loaded: true,
+    capture: (...args: unknown[]) => mockPostHogCapture(...args),
+  },
 }));
 
 // ===== IMPORTANT: Mock all dependencies BEFORE importing Chat =====
@@ -92,6 +104,8 @@ let mockRestoredChat:
       };
     }
   | undefined;
+// Set to return an exact chat subscription result, including null or undefined.
+let mockChatQueryResult: { value: unknown } | undefined;
 let mockDesktopState: Partial<
   ReturnType<typeof import("@/app/contexts/GlobalState").useGlobalState>
 > = {};
@@ -130,6 +144,11 @@ jest.mock("convex/react", () => {
         ].includes(getFunctionName(query))
       )
         return mockLocalConnections;
+      if (
+        mockChatQueryResult &&
+        getFunctionName(query) === "chats:getChatByIdFromClient"
+      )
+        return mockChatQueryResult.value;
       return getFunctionName(query) === "chats:getChatByIdFromClient" &&
         mockRestoredChat
         ? mockRestoredChat
@@ -166,10 +185,6 @@ jest.mock("next/navigation", () => ({
     refresh: jest.fn(),
     prefetch: jest.fn(),
   })),
-}));
-
-jest.mock("react-hotkeys-hook", () => ({
-  useHotkeys: jest.fn(),
 }));
 
 jest.mock("@/hooks/use-mobile", () => ({
@@ -276,11 +291,14 @@ jest.mock("../MemoizedMarkdown", () => ({
 }));
 
 jest.mock("../Messages", () => ({
-  Messages: ({ messages, onBranchMessage }: any) => (
+  Messages: ({ messages, onBranchMessage, onRetry }: any) => (
     <div data-testid="messages-component">
       {messages.length} messages
       <button type="button" onClick={() => onBranchMessage("assistant-1")}>
         Branch message
+      </button>
+      <button type="button" onClick={() => void onRetry()}>
+        Retry
       </button>
     </div>
   ),
@@ -317,9 +335,11 @@ jest.mock("../ComputerSidebar", () => ({
   ComputerSidebar: ({
     onBrowserContinue,
     continueGoal,
+    initialWorkspaceState,
   }: {
     onBrowserContinue: typeof mockBrowserContinue;
     continueGoal: typeof mockContinueGoal;
+    initialWorkspaceState?: { activeTab?: string; workspacePath?: string };
   }) => {
     mockBrowserContinue = onBrowserContinue;
     mockContinueGoal = continueGoal;
@@ -328,7 +348,11 @@ jest.mock("../ComputerSidebar", () => ({
       require("@/app/contexts/GlobalState").useGlobalState();
     if (!sidebarOpen) return null;
     return (
-      <div data-testid="computer-sidebar">
+      <div
+        data-testid="computer-sidebar"
+        data-initial-tab={initialWorkspaceState?.activeTab ?? ""}
+        data-initial-path={initialWorkspaceState?.workspacePath ?? ""}
+      >
         Sidebar
         <div hidden>
           <button role="tab" aria-selected="true">
@@ -414,9 +438,13 @@ const {
   Chat,
   getExistingChatLoadState,
   getStoredAgentApprovalRequest,
+  shouldAppendToSharedDataStream,
   useStreamedChatTitle,
   useServerMessages,
 } = jest.requireActual<typeof import("../chat")>("../chat");
+const { useDataStreamParts } = jest.requireActual<
+  typeof import("../DataStreamProvider")
+>("../DataStreamProvider");
 const { ChatLayout } =
   jest.requireActual<typeof import("../ChatLayout")>("../ChatLayout");
 const { TestWrapper } =
@@ -495,10 +523,26 @@ const DisconnectedQueueHarness = () => {
   );
 };
 
+// Queues an Ask follow-up; the test controls mode/status via mockDesktopState.
+const AskQueueHarness = () => {
+  const { setSandboxPreference, queueMessage, messageQueue } = useGlobalState();
+  useEffect(() => {
+    setSandboxPreference("desktop");
+  }, [setSandboxPreference]);
+  return (
+    <>
+      <button onClick={() => queueMessage("continue")}>Queue continue</button>
+      <output data-testid="pending-queue">{messageQueue.length}</output>
+    </>
+  );
+};
+
 const QueueEditingHarness = ({
   mode = "agent",
+  files,
 }: {
   mode?: "agent" | "ask";
+  files?: FileMessagePart[];
 }) => {
   const {
     messageQueue,
@@ -511,9 +555,9 @@ const QueueEditingHarness = ({
 
   useEffect(() => {
     setChatMode(mode);
-    queueMessage("original queued message");
+    queueMessage("original queued message", files);
     setEditingQueuedMessageId("queued-message-id");
-  }, [queueMessage, setEditingQueuedMessageId, setChatMode, mode]);
+  }, [queueMessage, setEditingQueuedMessageId, setChatMode, mode, files]);
 
   useEffect(() => {
     if (messageQueue[0] && !hasSetActualEditingId.current) {
@@ -608,6 +652,7 @@ describe("Chat Component Integration", () => {
     convexReact.resetMockConvexQueries?.();
     mockRouteParams = {};
     mockRestoredChat = undefined;
+    mockChatQueryResult = undefined;
     mockDesktopState = {};
     mockIsAtBottom = true;
     mockLocalConnections = undefined;
@@ -1365,6 +1410,38 @@ describe("Chat Component Integration", () => {
         })?.autoReview,
       ).toBeUndefined();
     });
+
+    it("keeps the run's recorded permission mode and drops an unknown one", () => {
+      const storedRunMode = (runPermissionMode: unknown) =>
+        getStoredAgentApprovalRequest({
+          active_agent_approval_pending: true,
+          active_agent_approval_request: {
+            approvalId: "approval-1",
+            toolCallId: "tool-1",
+            operation: "terminal_execute",
+            runPermissionMode,
+          },
+        })?.runPermissionMode;
+
+      // The approval card compares this with the selector's next-message mode.
+      expect(storedRunMode("ask_approval")).toBe("ask_approval");
+      expect(storedRunMode("bypass_everything")).toBeUndefined();
+    });
+
+    it("keeps the explicit host safety-check marker", () => {
+      const stored = getStoredAgentApprovalRequest({
+        active_agent_approval_pending: true,
+        active_agent_approval_request: {
+          approvalId: "approval-1",
+          toolCallId: "tool-1",
+          operation: "terminal_execute",
+          runPermissionMode: "full_access",
+          isHostSafetyCheck: true,
+        },
+      });
+
+      expect(stored?.isHostSafetyCheck).toBe(true);
+    });
   });
 
   it.each([true, false])(
@@ -2058,6 +2135,65 @@ describe("Chat Component Integration", () => {
       expect(sessionStorage.getItem("autoSendChatId")).toBeNull();
     });
 
+    it("never auto-sends a fork once the activation gate held it, even after a computer connects", async () => {
+      mockUseRealChatHandlers = true;
+      mockRouteParams = { id: "gated-fork" };
+      mockRestoredChat = {
+        id: "gated-fork",
+        sandbox_type: "desktop",
+        default_model_slug: "agent",
+      };
+      mockLocalConnections = [];
+      mockDesktopState = { freeAgentGateActive: true };
+      sessionStorage.setItem("autoSendChatId", "gated-fork");
+      mockUseChat.mockReturnValue({
+        messages: [
+          {
+            id: "original",
+            role: "user",
+            parts: [{ type: "text", text: "original task" }],
+          },
+        ],
+        sendMessage: mockSendMessage,
+        setMessages: mockSetMessages,
+        status: "ready",
+        stop: mockStop,
+        error: null,
+        regenerate: mockRegenerate,
+        resumeStream: mockResumeStream,
+      });
+      const view = () => (
+        <TestWrapper>
+          <ForkDraftSetter />
+          <Chat autoResume={false} />
+          <RecoveryDraftProbe />
+        </TestWrapper>
+      );
+      try {
+        const { rerender } = render(view());
+        expect(sessionStorage.getItem("autoSendChatId")).toBeNull();
+
+        // Connecting, and even the gate lifting, must not release the intent.
+        mockLocalConnections = [
+          {
+            connectionId: "desktop-row",
+            isDesktop: true,
+            lastSeen: Date.now(),
+          },
+        ];
+        await act(async () => rerender(view()));
+        mockDesktopState = {};
+        await act(async () => rerender(view()));
+
+        expect(mockSendMessage).not.toHaveBeenCalled();
+        expect(screen.getByTestId("recovery-draft")).toHaveTextContent(
+          "continue",
+        );
+      } finally {
+        sessionStorage.removeItem("autoSendChatId");
+      }
+    });
+
     it("holds queued sends and rejects direct dispatch until the selected computer reconnects", async () => {
       mockLocalConnections = [];
       const view = () => (
@@ -2089,6 +2225,146 @@ describe("Chat Component Integration", () => {
         ),
       );
       expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+    });
+
+    it("keeps a queued message waiting after the activation gate until Send now, even once a computer connects", async () => {
+      mockUseRealChatHandlers = true;
+      mockLocalConnections = [];
+      const view = () => (
+        <TestWrapper>
+          <DisconnectedQueueHarness />
+          <Chat autoResume={false} />
+        </TestWrapper>
+      );
+      const { rerender } = render(view());
+      fireEvent.click(screen.getByRole("button", { name: "Queue continue" }));
+      expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+
+      // The third Ask reply activates the gate while the computer is offline.
+      mockDesktopState = { freeAgentGateActive: true };
+      await act(async () => rerender(view()));
+      mockLocalConnections = [
+        { connectionId: "desktop-row", isDesktop: true, lastSeen: Date.now() },
+      ];
+      await act(async () => rerender(view()));
+
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+
+      // Only an explicit Send now releases it, after setup.
+      await act(async () => {
+        await mockChatInputProps.onSendNow("queued-message-id");
+      });
+      await waitFor(() =>
+        expect(mockSendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            parts: [{ type: "text", text: "continue" }],
+          }),
+          expect.objectContaining({
+            body: expect.objectContaining({ sandboxPreference: "desktop" }),
+          }),
+        ),
+      );
+    });
+
+    it("fences the queue once a durable run that was active at gate entry finishes", async () => {
+      mockUseRealChatHandlers = true;
+      mockRouteParams = { id: "gated-run-chat" };
+      mockLocalConnections = [];
+      mockRestoredChat = {
+        id: "gated-run-chat",
+        sandbox_type: "desktop",
+        default_model_slug: "agent",
+        active_trigger_run_id: "run-before-gate",
+      };
+      const view = () => (
+        <TestWrapper>
+          <DisconnectedQueueHarness />
+          <Chat autoResume={false} />
+        </TestWrapper>
+      );
+      const { rerender } = render(view());
+      fireEvent.click(screen.getByRole("button", { name: "Queue continue" }));
+
+      // The gate activates mid-run; the run keeps going.
+      mockDesktopState = { freeAgentGateActive: true };
+      await act(async () => rerender(view()));
+      expect(mockStop).not.toHaveBeenCalled();
+      delete mockRestoredChat.active_trigger_run_id;
+      await act(async () => rerender(view()));
+      mockLocalConnections = [
+        { connectionId: "desktop-row", isDesktop: true, lastSeen: Date.now() },
+      ];
+      await act(async () => rerender(view()));
+
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+
+      await act(async () => {
+        await mockChatInputProps.onSendNow("queued-message-id");
+      });
+      await waitFor(() =>
+        expect(mockSendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            parts: [{ type: "text", text: "continue" }],
+          }),
+          expect.objectContaining({
+            body: expect.objectContaining({
+              mode: "agent",
+              sandboxPreference: "desktop",
+            }),
+          }),
+        ),
+      );
+    });
+
+    it("lets an explicit send during that run cancel the pending fence", async () => {
+      mockUseRealChatHandlers = true;
+      mockRouteParams = { id: "gated-steer-chat" };
+      mockLocalConnections = [
+        { connectionId: "desktop-row", isDesktop: true, lastSeen: Date.now() },
+      ];
+      mockRestoredChat = {
+        id: "gated-steer-chat",
+        sandbox_type: "desktop",
+        default_model_slug: "agent",
+        active_trigger_run_id: "run-before-gate",
+      };
+      mockUseChat.mockReturnValue({ ...mockUseChat(), status: "streaming" });
+      const view = () => (
+        <TestWrapper>
+          <DisconnectedQueueHarness />
+          <ForkDraftSetter />
+          <Chat autoResume={false} />
+        </TestWrapper>
+      );
+      const { rerender } = render(view());
+      mockDesktopState = { freeAgentGateActive: true };
+      await act(async () => rerender(view()));
+
+      // The user explicitly submits during the authorized run; it is queued.
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Submit test message" }),
+        );
+      });
+      expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+      expect(mockSendMessage).not.toHaveBeenCalled();
+
+      // The run finishing must not re-pause that fresh, explicit request.
+      delete mockRestoredChat.active_trigger_run_id;
+      mockUseChat.mockReturnValue({ ...mockUseChat(), status: "ready" });
+      await act(async () => rerender(view()));
+      await waitFor(() =>
+        expect(mockSendMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            parts: [{ type: "text", text: "continue" }],
+          }),
+          expect.objectContaining({
+            body: expect.objectContaining({ sandboxPreference: "desktop" }),
+          }),
+        ),
+      );
     });
 
     it("shows Goal input while browser takeover holds the run, then returns to pursuing", async () => {
@@ -2352,7 +2628,7 @@ describe("Chat Component Integration", () => {
         </TestWrapper>,
       );
       await expect(
-        mockChatHandlerArgs.sendGoalMessage!(
+        mockChatHandlerArgs.sendAdmittedMessage!(
           { text: "Use blue" },
           { body: { goal: { action: "resume", expectedGeneration: 4 } } },
         ),
@@ -2383,7 +2659,7 @@ describe("Chat Component Integration", () => {
         );
         mockSetMessages.mockClear();
         await expect(
-          mockChatHandlerArgs.sendGoalMessage!(
+          mockChatHandlerArgs.sendAdmittedMessage!(
             { text: "Use blue" },
             { body: { goal: { action: "resume" } } },
           ),
@@ -2391,6 +2667,140 @@ describe("Chat Component Integration", () => {
         expect(mockSetMessages).not.toHaveBeenCalled();
       },
     );
+
+    it("attributes each persistence check's server failure to its caller", async () => {
+      const analytics = require("@/lib/analytics/client");
+      const previousKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+      try {
+        process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+        await analytics.loadPostHogClient();
+        analytics.setAuthenticatedAnalyticsUserId("user_a");
+        analytics.confirmAuthenticatedAnalyticsUserId("user_a");
+        mockDesktopState = { chatMode: "agent" };
+        const failure = new Error(
+          "[CONVEX Q(messages:isUserMessagePersisted)] [Request ID: 0123456789abcdef] Server Error\n  Called by client",
+        );
+        const query = require("convex/react").useConvex().query;
+        query.mockRejectedValueOnce(failure);
+        render(
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>,
+        );
+        // A failed lookup still leaves the outcome unknown.
+        await expect(
+          mockChatHandlerArgs.sendAdmittedMessage!({ text: "Use blue" }),
+        ).rejects.toBeInstanceOf(GoalSubmissionUnconfirmedError);
+        // The retry check throws a cached failure synchronously, unchanged.
+        query.mockImplementationOnce(() => {
+          throw failure;
+        });
+        expect(() =>
+          mockChatHandlerArgs.isUserMessagePersisted!("msg_saved"),
+        ).toThrow(failure);
+        await act(async () => {});
+
+        expect(query.mock.calls.map(([, args]) => args)).toEqual([
+          { chatId: expect.any(String), messageId: expect.any(String) },
+          { chatId: expect.any(String), messageId: "msg_saved" },
+        ]);
+        expect(
+          mockPostHogCapture.mock.calls
+            .filter(([event]) => event === "chat_persistence_check_rejected")
+            .map(([, properties]) => properties),
+        ).toEqual([
+          expect.objectContaining({
+            caller: "failed_admission",
+            convex_request_id: "0123456789abcdef",
+          }),
+          expect.objectContaining({
+            caller: "retry",
+            convex_request_id: "0123456789abcdef",
+          }),
+        ]);
+      } finally {
+        act(() => analytics.setAuthenticatedAnalyticsUserId(null));
+        if (previousKey === undefined)
+          delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+        else process.env.NEXT_PUBLIC_POSTHOG_KEY = previousKey;
+      }
+    });
+
+    it("holds Retry's saved-request check until session loading finishes", async () => {
+      const AUTH_LOADING_MESSAGE =
+        "Your session is still loading. Please try again in a moment.";
+      const convexReact = require("convex/react");
+      const { getFunctionName } = require("convex/server");
+      const toastError = jest.spyOn(toast, "error");
+      const query = convexReact.useConvex().query;
+      try {
+        mockUseRealChatHandlers = true;
+        mockRouteParams = { id: "retry-chat" };
+        mockRestoredChat = { id: "retry-chat", default_model_slug: "ask" };
+        mockUseChat.mockReturnValue({
+          ...mockUseChat(),
+          messages: [
+            {
+              id: "user-1",
+              role: "user",
+              parts: [{ type: "text", text: "Scan the target" }],
+            },
+          ],
+          error: new Error("Send failed"),
+        });
+        query.mockImplementation(async (fn: unknown) =>
+          getFunctionName(fn) === "messages:isUserMessagePersisted"
+            ? true
+            : undefined,
+        );
+        const persistenceChecks = () =>
+          query.mock.calls.filter(
+            ([fn]: [unknown]) =>
+              getFunctionName(fn) === "messages:isUserMessagePersisted",
+          );
+        convexReact.setMockConvexAuth({
+          isLoading: true,
+          isAuthenticated: false,
+        });
+        const view = () => (
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>
+        );
+        const { rerender } = render(view());
+        mockSetMessages.mockClear();
+
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        });
+        expect(toastError).toHaveBeenCalledWith(AUTH_LOADING_MESSAGE);
+        expect(persistenceChecks()).toEqual([]);
+        expect(mockSetMessages).not.toHaveBeenCalled();
+        expect(mockRegenerate).not.toHaveBeenCalled();
+
+        convexReact.setMockConvexAuth({
+          isLoading: false,
+          isAuthenticated: true,
+        });
+        await act(async () => rerender(view()));
+        expect(persistenceChecks()).toEqual([]);
+
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        });
+        await waitFor(() => expect(mockRegenerate).toHaveBeenCalledTimes(1));
+        expect(
+          persistenceChecks().map(([, args]: [unknown, unknown]) => args),
+        ).toEqual([{ chatId: "retry-chat", messageId: "user-1" }]);
+        expect(mockRegenerate).toHaveBeenCalledWith({
+          body: expect.objectContaining({ regenerate: true }),
+        });
+      } finally {
+        // clearAllMocks keeps implementations; later tests expect the default.
+        query.mockReset();
+        toastError.mockRestore();
+      }
+    });
 
     it("preserves server guidance when goal admission is rejected", async () => {
       mockDesktopState = { chatMode: "agent" };
@@ -2416,7 +2826,7 @@ describe("Chat Component Integration", () => {
       });
       await act(async () => {
         await expect(
-          mockChatHandlerArgs.sendGoalMessage!({ text: "Use blue" }),
+          mockChatHandlerArgs.sendAdmittedMessage!({ text: "Use blue" }),
         ).rejects.toThrow("The goal changed. Reload before resuming.");
       });
     });
@@ -2442,7 +2852,7 @@ describe("Chat Component Integration", () => {
       let rejection: unknown;
       try {
         await act(async () => {
-          rejection = await mockChatHandlerArgs.sendGoalMessage!({
+          rejection = await mockChatHandlerArgs.sendAdmittedMessage!({
             text: "Map the lab",
           }).catch((error: unknown) => error);
         });
@@ -2477,7 +2887,7 @@ describe("Chat Component Integration", () => {
         );
         mockSetMessages.mockClear();
         let settled = false;
-        const rejection = mockChatHandlerArgs.sendGoalMessage!({
+        const rejection = mockChatHandlerArgs.sendAdmittedMessage!({
           text: "Use blue",
         }).catch((error: Error) => {
           settled = true;
@@ -2495,7 +2905,7 @@ describe("Chat Component Integration", () => {
         expect(mockSetMessages).not.toHaveBeenCalled();
         expect(mockClearError).toHaveBeenCalled();
         await expect(
-          mockChatHandlerArgs.sendGoalMessage!({ text: "Try again" }),
+          mockChatHandlerArgs.sendAdmittedMessage!({ text: "Try again" }),
         ).rejects.toBeInstanceOf(GoalSubmissionUnconfirmedError);
         expect(mockSendMessage).toHaveBeenCalledTimes(2);
       } finally {
@@ -2520,7 +2930,7 @@ describe("Chat Component Integration", () => {
       query.mockClear();
       await act(async () => {
         await expect(
-          mockChatHandlerArgs.sendGoalMessage!(
+          mockChatHandlerArgs.sendAdmittedMessage!(
             { text: "Use blue" },
             { body: { goal: { action: "resume" } } },
           ),
@@ -2567,7 +2977,7 @@ describe("Chat Component Integration", () => {
       });
       await act(async () => {
         await expect(
-          mockChatHandlerArgs.sendGoalMessage!({ text: "Use blue" }),
+          mockChatHandlerArgs.sendAdmittedMessage!({ text: "Use blue" }),
         ).resolves.toBeUndefined();
       });
       expect(mockSendMessage).toHaveBeenCalledTimes(1);
@@ -2611,7 +3021,7 @@ describe("Chat Component Integration", () => {
         mockSetMessages.mockClear();
         await act(async () => {
           await expect(
-            mockChatHandlerArgs.sendGoalMessage!({ text: "Use blue" }),
+            mockChatHandlerArgs.sendAdmittedMessage!({ text: "Use blue" }),
           ).rejects.toBeInstanceOf(GoalSubmissionUnconfirmedError);
         });
         expect(mockSetMessages).not.toHaveBeenCalled();
@@ -2659,7 +3069,7 @@ describe("Chat Component Integration", () => {
           }
         });
         await act(async () => {
-          const sending = mockChatHandlerArgs.sendGoalMessage!({
+          const sending = mockChatHandlerArgs.sendAdmittedMessage!({
             text: "Use blue",
           });
           if (stopped)
@@ -2686,7 +3096,7 @@ describe("Chat Component Integration", () => {
       );
       let resolved = false;
       const sending = Promise.resolve(
-        mockChatHandlerArgs.sendGoalMessage!(
+        mockChatHandlerArgs.sendAdmittedMessage!(
           { text: "Use blue" },
           { body: { goal: { action: "resume", expectedGeneration: 4 } } },
         ),
@@ -2727,6 +3137,554 @@ describe("Chat Component Integration", () => {
           await sending;
         });
       }
+    });
+
+    describe("free Ask admission for the activation gate", () => {
+      const askTransport = () =>
+        mockUseChat.mock.calls.at(-1)![0] as {
+          transport: {
+            fetch: (url: string, init: RequestInit) => Promise<Response>;
+          };
+          onError: (error: Error) => void;
+        };
+      const postAsk = (payload: unknown) =>
+        askTransport().transport.fetch("/api/chat", {
+          method: "POST",
+          body: JSON.stringify({
+            chatId: "queued-message-id",
+            messages: [payload],
+          }),
+        });
+      const originalFetch = global.fetch;
+      afterEach(() => {
+        global.fetch = originalFetch;
+      });
+
+      it("resolves at HTTP OK without waiting for the reply stream", async () => {
+        mockDesktopState = { chatMode: "ask", subscription: "free" };
+        global.fetch = jest.fn(async () => ({
+          ok: true,
+          status: 200,
+        })) as unknown as typeof fetch;
+        let finish!: () => void;
+        mockSendMessage.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              finish = resolve;
+            }),
+        );
+        render(
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>,
+        );
+        let resolved = false;
+        const sending = mockChatHandlerArgs.sendAdmittedMessage!(
+          { text: "Explain SSRF" },
+          undefined,
+          "ask",
+        ).then(() => {
+          resolved = true;
+        });
+        const payload = (
+          mockSendMessage.mock.calls.at(-1) as unknown as [unknown]
+        )[0];
+        try {
+          await act(async () => {
+            await postAsk(payload);
+          });
+          expect(resolved).toBe(true);
+        } finally {
+          await act(async () => {
+            finish();
+            await sending;
+          });
+        }
+      });
+
+      it.each([false, true])(
+        "runs onAdmitted before the SDK reads the reply and never serializes it (callback throws: %s)",
+        async (callbackThrows) => {
+          const log = jest.spyOn(console, "error").mockImplementation(() => {});
+          mockDesktopState = { chatMode: "ask", subscription: "free" };
+          global.fetch = jest.fn(async () => ({
+            ok: true,
+            status: 200,
+          })) as unknown as typeof fetch;
+          const onAdmitted = jest.fn(() => {
+            if (callbackThrows) throw new Error("cleanup failed");
+          });
+          let admittedBeforeRead: boolean | undefined;
+          let finish!: () => void;
+          mockSendMessage.mockImplementationOnce(async (...args: unknown[]) => {
+            await postAsk(args[0]);
+            admittedBeforeRead = onAdmitted.mock.calls.length === 1;
+            await new Promise<void>((resolve) => {
+              finish = resolve;
+            });
+          });
+          render(
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>,
+          );
+          const body = { mode: "ask" };
+          let sending!: Promise<void>;
+          try {
+            await act(async () => {
+              sending = mockChatHandlerArgs.sendAdmittedMessage!(
+                { text: "Explain SSRF" },
+                { body, onAdmitted },
+                "ask",
+              );
+              await sending;
+            });
+            expect(admittedBeforeRead).toBe(true);
+            expect(
+              (mockSendMessage.mock.calls.at(-1) as unknown as unknown[])[1],
+            ).toEqual({ body });
+          } finally {
+            await act(async () => {
+              finish?.();
+              await sending;
+            });
+            log.mockRestore();
+          }
+        },
+      );
+
+      // `false` is a known control/null snapshot that is stale: the flag can
+      // turn on mid-session, so the client must not trust it to retire items.
+      describe.each([true, false])(
+        "queued free Ask while the activation status may lag (snapshot awaits admission: %s)",
+        (awaitsAdmission) => {
+          const askQueueView = () => (
+            <TestWrapper>
+              <AskQueueHarness />
+              <Chat autoResume={false} />
+            </TestWrapper>
+          );
+          const apiChatFetch = (response: Record<string, unknown>) =>
+            jest.fn(async (url: unknown) =>
+              String(url) === "/api/chat"
+                ? response
+                : { ok: true, status: 200, json: async () => ({}) },
+            ) as unknown as typeof fetch;
+          const gateRefusal = {
+            ok: false,
+            status: 403,
+            clone: () => ({
+              json: async () => ({
+                code: "forbidden:chat",
+                cause: "Continue with Agent to keep going.",
+                metadata: { free_agent_activation_required: true },
+              }),
+            }),
+          };
+          const sendThroughTransport = () =>
+            mockSendMessage.mockImplementationOnce(
+              async (...args: unknown[]) => {
+                try {
+                  await postAsk(args[0]);
+                } catch (error) {
+                  askTransport().onError(error as Error);
+                }
+              },
+            );
+
+          it("keeps a gate-refused queued Ask, never auto-sends it after setup, and sends it on Send now", async () => {
+            mockUseRealChatHandlers = true;
+            mockLocalConnections = [];
+            const refreshFreeAgentActivation = jest.fn();
+            // The third reply finished, but status still reports two.
+            mockDesktopState = {
+              chatMode: "ask",
+              subscription: "free",
+              freeAskAwaitsAdmission: awaitsAdmission,
+              refreshFreeAgentActivation,
+            };
+            require("convex/react")
+              .useConvex()
+              .query.mockResolvedValueOnce(false);
+            global.fetch = apiChatFetch(gateRefusal);
+            sendThroughTransport();
+            const { rerender } = render(askQueueView());
+            mockSetMessages.mockClear();
+
+            fireEvent.click(
+              screen.getByRole("button", { name: "Queue continue" }),
+            );
+            await waitFor(() => expect(mockClearError).toHaveBeenCalled());
+
+            expect(mockSendMessage).toHaveBeenCalledTimes(1);
+            expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+            expect(refreshFreeAgentActivation).toHaveBeenCalled();
+            // The confirmed-unsaved optimistic bubble is removed, not left failed.
+            const payload = (
+              mockSendMessage.mock.calls[0] as unknown as [{ id: string }]
+            )[0];
+            const update = mockSetMessages.mock.calls.at(-1)![0] as (
+              messages: { id: string }[],
+            ) => { id: string }[];
+            expect(update([{ id: payload.id }, { id: "saved" }])).toEqual([
+              { id: "saved" },
+            ]);
+
+            // Send now while still in Ask is refused the same way; it stays queued.
+            require("convex/react")
+              .useConvex()
+              .query.mockResolvedValueOnce(false);
+            sendThroughTransport();
+            await act(async () => {
+              await mockChatInputProps.onSendNow("queued-message-id");
+            });
+            expect(mockSendMessage).toHaveBeenCalledTimes(2);
+            expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+            // Send now has a short re-entry guard before it can be used again.
+            await waitFor(() =>
+              expect(mockChatHandlerArgs.isSendingNowRef.current).toBe(false),
+            );
+
+            // Status catches up and the user connects a computer.
+            mockDesktopState = {
+              chatMode: "agent",
+              subscription: "free",
+              freeAgentGateActive: true,
+              freeAskAwaitsAdmission: true,
+            };
+            await act(async () => rerender(askQueueView()));
+            mockLocalConnections = [
+              {
+                connectionId: "desktop-row",
+                isDesktop: true,
+                lastSeen: Date.now(),
+              },
+            ];
+            await act(async () => rerender(askQueueView()));
+            expect(mockSendMessage).toHaveBeenCalledTimes(2);
+            expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+
+            await act(async () => {
+              await mockChatInputProps.onSendNow("queued-message-id");
+            });
+            await waitFor(() =>
+              expect(mockSendMessage).toHaveBeenLastCalledWith(
+                expect.objectContaining({
+                  parts: [{ type: "text", text: "continue" }],
+                }),
+                expect.objectContaining({
+                  body: expect.objectContaining({
+                    mode: "agent",
+                    sandboxPreference: "desktop",
+                  }),
+                }),
+              ),
+            );
+          });
+
+          it("retires an admitted queued Ask only at admission, not at stream end", async () => {
+            mockDesktopState = {
+              chatMode: "ask",
+              subscription: "free",
+              freeAskAwaitsAdmission: awaitsAdmission,
+            };
+            global.fetch = apiChatFetch({ ok: true, status: 200 });
+            let queueBeforeAdmission: string | null = null;
+            let finish: (() => void) | undefined;
+            mockSendMessage.mockImplementationOnce(
+              async (...args: unknown[]) => {
+                queueBeforeAdmission =
+                  screen.getByTestId("pending-queue").textContent;
+                await postAsk(args[0]);
+                await new Promise<void>((resolve) => {
+                  finish = resolve;
+                });
+              },
+            );
+            render(askQueueView());
+
+            fireEvent.click(
+              screen.getByRole("button", { name: "Queue continue" }),
+            );
+            await waitFor(() =>
+              expect(screen.getByTestId("pending-queue")).toHaveTextContent(
+                "0",
+              ),
+            );
+
+            expect(queueBeforeAdmission).toBe("1");
+            // The reply stream is still open when the item is retired.
+            expect(finish).toBeDefined();
+            await act(async () => finish?.());
+          });
+
+          it("keeps a queued Ask and holds automatic delivery after an uncertain failure", async () => {
+            mockDesktopState = {
+              chatMode: "ask",
+              subscription: "free",
+              freeAskAwaitsAdmission: awaitsAdmission,
+            };
+            global.fetch = apiChatFetch({
+              ok: false,
+              status: 500,
+              clone: () => ({
+                json: async () => ({ code: "bad_request:api", cause: "Boom" }),
+              }),
+            });
+            sendThroughTransport();
+            const { rerender } = render(askQueueView());
+
+            fireEvent.click(
+              screen.getByRole("button", { name: "Queue continue" }),
+            );
+            await waitFor(() =>
+              expect(mockSendMessage).toHaveBeenCalledTimes(1),
+            );
+            await act(async () => rerender(askQueueView()));
+            await act(async () => rerender(askQueueView()));
+
+            expect(screen.getByTestId("pending-queue")).toHaveTextContent("1");
+            expect(mockSendMessage).toHaveBeenCalledTimes(1);
+          });
+        },
+      );
+
+      it.each([
+        ["free", true],
+        ["pro", false],
+      ])(
+        "refreshes activation after a %s Ask reply even with a known no-gate snapshot",
+        (subscription, refreshes) => {
+          const refreshFreeAgentActivation = jest.fn();
+          mockDesktopState = {
+            chatMode: "ask",
+            subscription: subscription as "free" | "pro",
+            freeAskAwaitsAdmission: false,
+            refreshFreeAgentActivation,
+          };
+          render(
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>,
+          );
+          const options = mockUseChat.mock.calls.at(-1)![0];
+          act(() =>
+            options.onFinish({
+              isAbort: false,
+              isError: false,
+              message: {
+                id: "answer",
+                role: "assistant",
+                parts: [{ type: "text", text: "Done" }],
+              },
+              messages: [],
+            }),
+          );
+          expect(refreshFreeAgentActivation).toHaveBeenCalledTimes(
+            refreshes ? 1 : 0,
+          );
+        },
+      );
+
+      it("rejects a gate refusal, drops the unsaved bubble and refreshes status", async () => {
+        const refreshFreeAgentActivation = jest.fn();
+        mockDesktopState = {
+          chatMode: "ask",
+          subscription: "free",
+          refreshFreeAgentActivation,
+        };
+        require("convex/react").useConvex().query.mockResolvedValueOnce(false);
+        global.fetch = jest.fn(async () => ({
+          ok: false,
+          status: 403,
+          clone: () => ({
+            json: async () => ({
+              code: "forbidden:chat",
+              cause: "Continue with Agent to keep going.",
+              metadata: { free_agent_activation_required: true },
+            }),
+          }),
+        })) as unknown as typeof fetch;
+        render(
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>,
+        );
+        mockSendMessage.mockImplementationOnce(async () => {
+          const payload = mockSendMessage.mock.calls.at(-1)![0];
+          try {
+            await postAsk(payload);
+          } catch (error) {
+            askTransport().onError(error as Error);
+          }
+        });
+        mockSetMessages.mockClear();
+
+        await act(async () => {
+          await expect(
+            mockChatHandlerArgs.sendAdmittedMessage!(
+              { text: "Explain SSRF" },
+              undefined,
+              "ask",
+            ),
+          ).rejects.toThrow("Continue with Agent to keep going.");
+        });
+
+        expect(refreshFreeAgentActivation).toHaveBeenCalled();
+        expect(mockClearError).toHaveBeenCalled();
+        const update = mockSetMessages.mock.calls.at(-1)![0] as (
+          messages: { id: string }[],
+        ) => { id: string }[];
+        const payload = (
+          mockSendMessage.mock.calls.at(-1) as unknown as [{ id: string }]
+        )[0];
+        expect(update([{ id: payload.id }, { id: "saved-message" }])).toEqual([
+          { id: "saved-message" },
+        ]);
+      });
+
+      it.each([
+        ["admits at HTTP OK", 200, false],
+        ["admits even if its cleanup throws", 200, true],
+        ["rejects a gate refusal", 403, false],
+        ["reports a definite non-gate refusal", 429, false],
+      ] as const)(
+        "regeneration %s by matching its request ID",
+        async (_, status, cleanupThrows) => {
+          const log = jest.spyOn(console, "error").mockImplementation(() => {});
+          const refreshFreeAgentActivation = jest.fn();
+          const onAdmitted = jest.fn(() => {
+            if (cleanupThrows) throw new Error("cleanup failed");
+          });
+          let cleanedBeforeResponseRead: boolean | undefined;
+          let sdkOptions: unknown;
+          mockDesktopState = {
+            chatMode: "ask",
+            subscription: "free",
+            refreshFreeAgentActivation,
+          };
+          global.fetch = jest.fn(async () =>
+            status === 200
+              ? { ok: true, status }
+              : {
+                  ok: false,
+                  status,
+                  clone: () => ({
+                    json: async () =>
+                      status === 403
+                        ? {
+                            code: "forbidden:chat",
+                            cause: "Continue with Agent to keep going.",
+                            metadata: { free_agent_activation_required: true },
+                          }
+                        : { code: "rate_limit:chat", cause: "Limit reached" },
+                  }),
+                },
+          ) as unknown as typeof fetch;
+          let finish!: () => void;
+          mockRegenerate.mockImplementationOnce(
+            async (options: { body: Record<string, unknown> }) => {
+              sdkOptions = options;
+              try {
+                await askTransport().transport.fetch("/api/chat", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    chatId: "queued-message-id",
+                    messages: [],
+                    ...options.body,
+                  }),
+                });
+              } catch (error) {
+                askTransport().onError(error as Error);
+                return;
+              }
+              // The SDK reads the response only after fetch returns it.
+              cleanedBeforeResponseRead = onAdmitted.mock.calls.length === 1;
+              // An admitted reply keeps streaming after HTTP OK.
+              await new Promise<void>((resolve) => {
+                finish = resolve;
+              });
+            },
+          );
+          render(
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>,
+          );
+          const body = {
+            regenerate: true,
+            agentRunRequestId: "regenerate-request-1",
+            deferredRegenerateAssistantIds: ["assistant-1"],
+          };
+          const regenerating = mockChatHandlerArgs.regenerateAdmitted!({
+            body,
+            onAdmitted,
+          });
+          try {
+            await act(async () => {
+              if (status === 200)
+                await expect(regenerating).resolves.toBe("admitted");
+              else if (status === 403)
+                await expect(regenerating).rejects.toThrow(
+                  "Continue with Agent to keep going.",
+                );
+              else await expect(regenerating).resolves.toBe("refused");
+            });
+            // The callback never reaches the SDK or the serialized request.
+            expect(sdkOptions).toEqual({ body });
+            if (status === 200) {
+              expect(cleanedBeforeResponseRead).toBe(true);
+            } else {
+              expect(onAdmitted).not.toHaveBeenCalled();
+            }
+            if (status === 403) {
+              expect(refreshFreeAgentActivation).toHaveBeenCalled();
+              expect(mockClearError).toHaveBeenCalled();
+            }
+          } finally {
+            await act(async () => finish?.());
+            log.mockRestore();
+          }
+        },
+      );
+
+      it("leaves other Ask failures on their existing in-thread handling", async () => {
+        mockDesktopState = { chatMode: "ask", subscription: "free" };
+        global.fetch = jest.fn(async () => ({
+          ok: false,
+          status: 500,
+          clone: () => ({
+            json: async () => ({ code: "bad_request:api", cause: "Boom" }),
+          }),
+        })) as unknown as typeof fetch;
+        render(
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>,
+        );
+        mockSendMessage.mockImplementationOnce(async () => {
+          const payload = mockSendMessage.mock.calls.at(-1)![0];
+          try {
+            await postAsk(payload);
+          } catch (error) {
+            askTransport().onError(error as Error);
+          }
+        });
+        mockSetMessages.mockClear();
+        mockClearError.mockClear();
+
+        await act(async () => {
+          await expect(
+            mockChatHandlerArgs.sendAdmittedMessage!(
+              { text: "Explain SSRF" },
+              undefined,
+              "ask",
+            ),
+          ).resolves.toBeUndefined();
+        });
+        expect(mockSetMessages).not.toHaveBeenCalled();
+        expect(mockClearError).not.toHaveBeenCalled();
+      });
     });
 
     it("removes a queued item only when its actual Agent transport acknowledges the matching turn", async () => {
@@ -2781,7 +3739,9 @@ describe("Chat Component Integration", () => {
       });
     });
 
-    it("preserves automatic and manual Ask queue dispatch", async () => {
+    it("preserves automatic and manual paid Ask queue dispatch", async () => {
+      // Free Ask goes through admission instead; paid Ask is never gated.
+      mockDesktopState = { subscription: "pro" };
       render(
         <TestWrapper>
           <QueueEditingHarness mode="ask" />
@@ -2799,6 +3759,33 @@ describe("Chat Component Integration", () => {
       );
       expect(screen.getByTestId("queue-state")).toHaveTextContent("Queued: 0");
       expect(mockChatHandlerArgs.sendQueuedMessage).toBeUndefined();
+    });
+
+    it("keeps a queued attachment with a missing Desktop path out of automatic dispatch", async () => {
+      mockDesktopState = { subscription: "pro" };
+      const files: FileMessagePart[] = [
+        {
+          type: "file",
+          mediaType: "text/plain",
+          name: "example.txt",
+          size: 7,
+          storage: "local-desktop",
+          localAttachmentId: "native-file",
+        },
+      ];
+      render(
+        <TestWrapper>
+          <QueueEditingHarness mode="ask" files={files} />
+          <Chat autoResume={false} />
+        </TestWrapper>,
+      );
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Save queued edit" }),
+        );
+      });
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(screen.getByTestId("queue-state")).toHaveTextContent("Queued: 1");
     });
 
     it("does not flush queued work when an interrupted local run reconnects", async () => {
@@ -3222,8 +4209,11 @@ describe("Chat Component Integration", () => {
         });
         await waitFor(() => expect(mockSendMessage).toHaveBeenCalledTimes(1));
         expect(mockStop).toHaveBeenCalledTimes(1);
+        // A free Ask is sent through admission, as a full user message.
         expect(mockSendMessage).toHaveBeenCalledWith(
-          expect.objectContaining({ text: "continue" }),
+          expect.objectContaining({
+            parts: [{ type: "text", text: "continue" }],
+          }),
           expect.anything(),
         );
         onData({
@@ -3276,7 +4266,7 @@ describe("Chat Component Integration", () => {
       });
       await act(async () => {
         await expect(
-          mockChatHandlerArgs.sendGoalMessage!({ text: "Use blue" }),
+          mockChatHandlerArgs.sendAdmittedMessage!({ text: "Use blue" }),
         ).resolves.toBeUndefined();
       });
       expect(mockChatHandlerArgs.activeTriggerRunRef?.current).toBeUndefined();
@@ -3346,6 +4336,273 @@ describe("Chat Component Integration", () => {
       );
       act(() => onRunClosed("run-local-before-query"));
       expect(mockChatHandlerArgs.activeTriggerRunRef?.current).toBeUndefined();
+    });
+
+    describe("terminal snapshot origin", () => {
+      const runId = "run-origin";
+      const partialSaveCalls = (fetchMock: jest.Mock<typeof fetch>) =>
+        fetchMock.mock.calls.filter(
+          ([url]) => url === "/api/agent/partial-save",
+        );
+      // Streams one visible Agent answer for `runId` and routes each endpoint
+      // to its own reply; the status reply decides the reconciliation branch.
+      const startStreamingRun = (
+        statusReply: () => Partial<Response>,
+        partialSaveReplies: Array<Partial<Response>> = [],
+      ) => {
+        jest.useFakeTimers();
+        mockDesktopState = { chatMode: "agent" };
+        mockUseChat.mockReturnValue({
+          messages: [
+            {
+              id: runId,
+              role: "assistant",
+              parts: [{ type: "text", text: "Partial answer" }],
+            },
+          ],
+          sendMessage: mockSendMessage,
+          setMessages: mockSetMessages,
+          clearError: mockClearError,
+          status: "streaming",
+          stop: mockStop,
+          error: null,
+          regenerate: mockRegenerate,
+          resumeStream: mockResumeStream,
+        });
+        const fetchMock = jest.fn<typeof fetch>(async (url) => {
+          if (url === "/api/agent/status") return statusReply() as Response;
+          if (url === "/api/agent/partial-save")
+            return (partialSaveReplies.shift() ?? {
+              ok: true,
+              status: 200,
+            }) as Response;
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        });
+        global.fetch = fetchMock;
+        return fetchMock;
+      };
+      const correlateRun = () => {
+        const options = mockUseChat.mock.calls.at(-1)![0] as {
+          onData: (part: unknown) => void;
+        };
+        act(() =>
+          options.onData({
+            type: "data-agent-run-correlation",
+            data: { runId, token: "synthetic-token" },
+          }),
+        );
+      };
+      const expectOneLabelledSave = (
+        fetchMock: jest.Mock<typeof fetch>,
+        chatId: string,
+        origin: string,
+        detachedChatState?: string,
+      ) => {
+        const [[, init]] = partialSaveCalls(fetchMock);
+        expect(init?.headers).toEqual({
+          "Content-Type": "application/json",
+          "X-Agent-Partial-Save-Origin": origin,
+          ...(detachedChatState && {
+            "X-Agent-Detached-Chat-State": detachedChatState,
+          }),
+        });
+        // The label travels only in the header; the body keeps clientReason.
+        expect(JSON.parse(String(init?.body))).toEqual({
+          chatId,
+          message: { id: runId, role: "assistant", parts: expect.any(Array) },
+          clientReason: "resume_terminal_204",
+          triggerRunId: runId,
+          runCorrelationToken: "synthetic-token",
+        });
+        expect(String(init?.body)).not.toContain(origin);
+        if (detachedChatState)
+          expect(String(init?.body)).not.toContain(detachedChatState);
+        return init;
+      };
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      it.each([
+        ["status_404", () => ({ ok: false, status: 404 })],
+        [
+          "status_terminal",
+          () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ terminal: true }),
+          }),
+        ],
+      ] as const)(
+        "labels the snapshot scheduled by a %s status check",
+        async (origin, statusReply) => {
+          const fetchMock = startStreamingRun(statusReply);
+          render(
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>,
+          );
+          correlateRun();
+
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(5_000);
+          });
+          expect(
+            fetchMock.mock.calls.filter(([url]) => url === "/api/agent/status"),
+          ).toHaveLength(1);
+          // The gated writer still waits out its grace before posting.
+          expect(partialSaveCalls(fetchMock)).toHaveLength(0);
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(500);
+          });
+
+          expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+          expectOneLabelledSave(fetchMock, "queued-message-id", origin);
+        },
+      );
+
+      it("labels a detached persisted run and keeps the label on recovery retry", async () => {
+        mockRouteParams = { id: "origin-chat" };
+        mockRestoredChat = {
+          id: "origin-chat",
+          default_model_slug: "agent",
+          active_trigger_run_id: runId,
+        };
+        // A non-terminal status proves the save came from the detached branch.
+        const fetchMock = startStreamingRun(
+          () => ({ ok: true, status: 200, json: async () => ({}) }),
+          [{ ok: false, status: 503 }],
+        );
+        const view = () => (
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>
+        );
+        const { rerender } = render(view());
+        correlateRun();
+        delete mockRestoredChat.active_trigger_run_id;
+        await act(async () => rerender(view()));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(500);
+        });
+
+        expect(
+          fetchMock.mock.calls.filter(([url]) => url === "/api/agent/status"),
+        ).toHaveLength(0);
+        expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+        const firstInit = expectOneLabelledSave(
+          fetchMock,
+          "origin-chat",
+          "persisted_run_detached",
+          "run_cleared",
+        );
+
+        // The queue retains the failed write; recovery replays it unchanged.
+        await act(async () => {
+          await expect(
+            mockChatHandlerArgs.prepareAgentRecovery!(),
+          ).resolves.toBe(false);
+        });
+        const saves = partialSaveCalls(fetchMock);
+        expect(saves).toHaveLength(2);
+        expect(saves[1][1]).toEqual(firstInit);
+      });
+
+      describe("detached chat state", () => {
+        const activeChat = () => ({
+          id: "origin-chat",
+          default_model_slug: "agent",
+          active_trigger_run_id: runId,
+        });
+        // Starts on a loaded active run, then detaches it by replacing the
+        // chat subscription result exactly.
+        const detachWith = async (
+          result: unknown,
+          partialSaveReplies: Array<Partial<Response>> = [],
+        ) => {
+          mockRouteParams = { id: "origin-chat" };
+          mockChatQueryResult = { value: activeChat() };
+          const fetchMock = startStreamingRun(
+            () => ({ ok: true, status: 200, json: async () => ({}) }),
+            partialSaveReplies,
+          );
+          const view = () => (
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>
+          );
+          const { rerender } = render(view());
+          correlateRun();
+          mockChatQueryResult = { value: result };
+          await act(async () => rerender(view()));
+          return { fetchMock, rerender: () => rerender(view()) };
+        };
+        const expectNoStatusPolls = (fetchMock: jest.Mock<typeof fetch>) =>
+          expect(
+            fetchMock.mock.calls.filter(([url]) => url === "/api/agent/status"),
+          ).toHaveLength(0);
+
+        it.each([
+          ["a null chat result", null, "chat_null"],
+          ["an unloaded chat result", undefined, "chat_unloaded"],
+          [
+            "another chat's record",
+            { id: "another-chat", default_model_slug: "agent" },
+            undefined,
+          ],
+        ] as const)(
+          "labels a detached save after %s",
+          async (_case, result, state) => {
+            const { fetchMock } = await detachWith(result);
+            await act(async () => {
+              await jest.advanceTimersByTimeAsync(500);
+            });
+
+            expectNoStatusPolls(fetchMock);
+            expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+            expectOneLabelledSave(
+              fetchMock,
+              "origin-chat",
+              "persisted_run_detached",
+              state,
+            );
+          },
+        );
+
+        it("keeps the scheduled state through grace and recovery retry", async () => {
+          const { fetchMock, rerender } = await detachWith(null, [
+            { ok: false, status: 503 },
+          ]);
+          // Later subscription results neither relabel nor add a request.
+          mockChatQueryResult = { value: undefined };
+          await act(async () => rerender());
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(500);
+          });
+          expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+          const firstInit = expectOneLabelledSave(
+            fetchMock,
+            "origin-chat",
+            "persisted_run_detached",
+            "chat_null",
+          );
+
+          mockChatQueryResult = {
+            value: { id: "origin-chat", default_model_slug: "agent" },
+          };
+          await act(async () => rerender());
+          await act(async () => {
+            await expect(
+              mockChatHandlerArgs.prepareAgentRecovery!(),
+            ).resolves.toBe(false);
+          });
+          expectNoStatusPolls(fetchMock);
+          const saves = partialSaveCalls(fetchMock);
+          expect(saves).toHaveLength(2);
+          expect(saves[1][1]).toEqual(firstInit);
+        });
+      });
     });
   });
 
@@ -3498,6 +4755,96 @@ describe("Chat Component Integration", () => {
       expect(
         await screen.findByRole("textbox", { name: "Computer draft" }),
       ).toHaveValue("");
+    });
+    it("restores a chat's Computer sidebar location across switches until explicitly closed", async () => {
+      const {
+        writeChatComputerSidebarState,
+        readChatComputerSidebarState,
+        clearAllChatComputerSidebarStates,
+      } =
+        require("@/lib/utils/client-storage") as typeof import("@/lib/utils/client-storage");
+      const userId = "user-1";
+      global.fetch = jest.fn<typeof fetch>().mockResolvedValue({
+        ok: true,
+        json: async () => ({}),
+      } as Response);
+      mockUseAuth.mockReturnValue({
+        ...defaultAuth,
+        user: { id: userId },
+        isAuthenticated: true,
+      });
+      clearAllChatComputerSidebarStates();
+      writeChatComputerSidebarState(
+        "chat-saved-a",
+        {
+          activeTab: "files",
+          filesSource: "workspace",
+          workspacePath: "recon/nmap",
+        },
+        userId,
+      );
+
+      const CloseComputer = () => {
+        const { closeSidebar } = useGlobalState();
+        return (
+          <button type="button" onClick={() => closeSidebar()}>
+            Close computer panel
+          </button>
+        );
+      };
+
+      const renderAt = (id: string) => {
+        mockRouteParams = { id };
+        mockRestoredChat = { id, default_model_slug: "agent" };
+        window.history.replaceState({}, "", `/c/${id}`);
+        return (
+          <TestWrapper>
+            <CloseComputer />
+            <Chat autoResume={false} />
+          </TestWrapper>
+        );
+      };
+
+      try {
+        const { rerender } = render(renderAt("chat-saved-a"));
+        const sidebar = await screen.findByTestId("computer-sidebar");
+        expect(sidebar).toHaveAttribute("data-initial-tab", "files");
+        expect(sidebar).toHaveAttribute("data-initial-path", "recon/nmap");
+
+        // Switching to a chat with no saved sidebar closes the live view without erasing chat-saved-a.
+        rerender(renderAt("chat-closed-b"));
+        expect(
+          screen.queryByTestId("computer-sidebar"),
+        ).not.toBeInTheDocument();
+        expect(
+          readChatComputerSidebarState("chat-saved-a", userId),
+        ).toBeDefined();
+
+        // Returning to chat-saved-a reopens at the exact saved location.
+        rerender(renderAt("chat-saved-a"));
+        const restored = await screen.findByTestId("computer-sidebar");
+        expect(restored).toHaveAttribute("data-initial-tab", "files");
+        expect(restored).toHaveAttribute("data-initial-path", "recon/nmap");
+
+        // Explicitly closing removes chat-saved-a from storage so returning keeps it closed.
+        fireEvent.click(
+          screen.getByRole("button", { name: "Close computer panel" }),
+        );
+        expect(
+          screen.queryByTestId("computer-sidebar"),
+        ).not.toBeInTheDocument();
+        expect(
+          readChatComputerSidebarState("chat-saved-a", userId),
+        ).toBeUndefined();
+
+        rerender(renderAt("chat-closed-b"));
+        rerender(renderAt("chat-saved-a"));
+        expect(
+          screen.queryByTestId("computer-sidebar"),
+        ).not.toBeInTheDocument();
+      } finally {
+        clearAllChatComputerSidebarStates();
+      }
     });
     it.each(["handled", "composing"])(
       "keeps the overlay open when Escape is %s",
@@ -3738,6 +5085,65 @@ describe("Chat Component Integration", () => {
       });
       expect(trigger).toHaveFocus();
       rects.mockRestore();
+    });
+
+    it("excludes high-volume data-terminal/subagent/file-metadata chunks from DataStreamProvider while forwarding appendMessage and auto-continue", async () => {
+      expect(shouldAppendToSharedDataStream("data-appendMessage")).toBe(true);
+      expect(shouldAppendToSharedDataStream("data-auto-continue")).toBe(true);
+      expect(shouldAppendToSharedDataStream("data-terminal")).toBe(false);
+      expect(shouldAppendToSharedDataStream("data-subagent-lifecycle")).toBe(
+        false,
+      );
+      expect(shouldAppendToSharedDataStream("data-file-metadata")).toBe(false);
+
+      const DataStreamProbe = () => {
+        const { dataStream } = useDataStreamParts();
+        return (
+          <output data-testid="shared-stream-types">
+            {dataStream.map((part: { type: string }) => part.type).join(",")}
+          </output>
+        );
+      };
+
+      render(
+        <TestWrapper>
+          <DataStreamProbe />
+          <Chat autoResume={false} />
+        </TestWrapper>,
+      );
+
+      const options = mockUseChat.mock.calls.at(-1)![0] as {
+        onData: (part: unknown) => void;
+      };
+
+      act(() => {
+        options.onData({
+          type: "data-terminal",
+          data: { toolCallId: "term-1", terminal: "line 1\n" },
+        });
+        options.onData({
+          type: "data-subagent-lifecycle",
+          data: { subagentId: "sa-1", status: "running" },
+        });
+        options.onData({
+          type: "data-file-metadata",
+          data: { messageId: "m-1", fileDetails: [] },
+        });
+        options.onData({
+          type: "data-appendMessage",
+          data: "persisted",
+        });
+        options.onData({
+          type: "data-auto-continue",
+          data: { status: "continuing" },
+        });
+      });
+
+      await waitFor(() =>
+        expect(screen.getByTestId("shared-stream-types")).toHaveTextContent(
+          "data-appendMessage,data-auto-continue",
+        ),
+      );
     });
 
     // Mobile task navigation is covered by ChatLayout accessibility tests.

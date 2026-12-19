@@ -11,6 +11,7 @@ import { RegionalSubscriptionGate } from "../RegionalSubscriptionGate";
 let mockUser: { id: string } | null = { id: "user-1" };
 let mockSubscription = "free";
 let mockUpgradeLoading = false;
+let mockRegionalPossible: boolean | undefined = undefined;
 const mockFetch = jest.fn();
 const mockUpgrade = jest.fn();
 const mockCapture = jest.fn();
@@ -21,6 +22,9 @@ jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
     subscription: mockSubscription,
     isCheckingProPlan: false,
+    ...(mockRegionalPossible !== undefined && {
+      regionalSubscriptionFirstPossible: mockRegionalPossible,
+    }),
   }),
 }));
 jest.mock("@/app/hooks/useUpgrade", () => ({
@@ -56,6 +60,7 @@ describe("subscription before task presentation", () => {
     mockUser = { id: "user-1" };
     mockSubscription = "free";
     mockUpgradeLoading = false;
+    mockRegionalPossible = undefined;
     mockCapture.mockReturnValue(true);
     global.fetch = mockFetch;
     mockFetch.mockImplementation((url: string) =>
@@ -301,6 +306,14 @@ describe("subscription before task presentation", () => {
     expect(screen.queryByText("Subscribe to Pro")).not.toBeInTheDocument();
   });
 
+  it("skips the loading gate and experiment fetch for confirmed non-regional free users", () => {
+    mockRegionalPossible = false;
+    render(view());
+    expect(screen.getByText("Send task")).toBeVisible();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   it("keeps active task controls available", () => {
     render(view(true));
     expect(screen.getByText("Send task")).toBeVisible();
@@ -331,11 +344,25 @@ describe("subscription before task presentation", () => {
     await screen.findByText("$29");
   });
 
-  it("rechecks rollback on focus", async () => {
-    render(view());
-    await screen.findByText("$29");
-    mockFetch.mockResolvedValue(response({ assignment: null }));
-    act(() => window.dispatchEvent(new Event("focus")));
-    await waitFor(() => expect(screen.getByText("Send task")).toBeVisible());
+  it("throttles focus rechecks to 60 seconds and rechecks rollback after the interval", async () => {
+    let now = 1_000_000;
+    const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      render(view());
+      await screen.findByText("$29");
+      const callsAfterMount = mockFetch.mock.calls.length;
+
+      mockFetch.mockResolvedValue(response({ assignment: null }));
+      now += 30_000;
+      act(() => window.dispatchEvent(new Event("focus")));
+      expect(mockFetch).toHaveBeenCalledTimes(callsAfterMount);
+      expect(screen.queryByText("Send task")).not.toBeInTheDocument();
+
+      now += 30_000;
+      act(() => window.dispatchEvent(new Event("focus")));
+      await waitFor(() => expect(screen.getByText("Send task")).toBeVisible());
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

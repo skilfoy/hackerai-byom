@@ -13,37 +13,6 @@ function getClient(): PostHog | null {
   return cachedClient;
 }
 
-export async function getPostHogFeatureFlagForUser(
-  flagKey: string,
-  userId: string,
-  personProperties?: Record<string, string>,
-): Promise<boolean> {
-  return (
-    (await getPostHogBooleanFlagDecisionForUser(
-      flagKey,
-      userId,
-      personProperties,
-    )) === true
-  );
-}
-
-/** Evaluate all survey targeting flags on the server, including PostHog's
- * generated response/dismissal suppression flag. No client flag polling needed.
- */
-export async function arePostHogSurveyFlagsEnabled(
-  flagKeys: string[],
-  userId: string,
-): Promise<boolean> {
-  const client = getClient();
-  if (!client || flagKeys.length === 0) return false;
-  try {
-    const flags = await client.evaluateFlags(userId, { flagKeys });
-    return flagKeys.every((key) => flags.getFlag(key) === true);
-  } catch {
-    return false;
-  }
-}
-
 /** Preserve an unavailable evaluation instead of mislabelling it as control. */
 export async function getPostHogBooleanFlagDecisionForUser(
   flagKey: string,
@@ -68,21 +37,6 @@ export async function getPostHogBooleanFlagDecisionForUser(
               ...(personProperties && { personProperties }),
             })
           ).getFlag(flagKey);
-    return typeof value === "boolean" ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function getPostHogFeatureFlagValueForUser(
-  flagKey: string,
-  userId: string,
-): Promise<boolean | null> {
-  const client = getClient();
-  if (!client) return null;
-  try {
-    const flags = await client.evaluateFlags(userId, { flagKeys: [flagKey] });
-    const value = flags.getFlag(flagKey);
     return typeof value === "boolean" ? value : null;
   } catch {
     return null;
@@ -151,8 +105,13 @@ type LogFields = Record<string, unknown> & {
 type EventFields = Record<string, unknown> & {
   userId?: string;
   eventUuid?: string;
+  /** When the event happened; omitted (ingestion time) unless a valid Date. */
+  eventTimestamp?: Date;
   $set?: Record<string, unknown>;
 };
+
+const isValidDate = (value: unknown): value is Date =>
+  value instanceof Date && Number.isFinite(value.getTime());
 
 const TELEMETRY_STRING_MAX_LENGTH = 2_000;
 
@@ -370,17 +329,28 @@ export const phLogger = {
     if (!wroteLog) console.log(message, fields);
   },
 
-  event(name: string, fields: EventFields = {}) {
+  /**
+   * `flush` sends this and any queued events now, without waiting, so a run
+   * can report checkpoints before it ends. Delivery remains best effort.
+   */
+  event(name: string, fields: EventFields = {}, options?: { flush?: boolean }) {
     const client = getClient();
     if (!client) return;
     try {
-      const { userId, eventUuid, $set, ...rest } = fields;
+      const { userId, eventUuid, eventTimestamp, $set, ...rest } = fields;
       client.capture({
         distinctId: distinctIdFor(userId),
         event: name,
         ...(eventUuid && { uuid: eventUuid }),
+        ...(isValidDate(eventTimestamp) && { timestamp: eventTimestamp }),
         properties: { ...rest, ...($set && { $set }) },
       });
+    } catch {
+      // best-effort
+    }
+    if (!options?.flush) return;
+    try {
+      void Promise.resolve(client.flush()).catch(() => undefined);
     } catch {
       // best-effort
     }

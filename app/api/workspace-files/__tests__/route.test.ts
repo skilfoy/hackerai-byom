@@ -602,11 +602,20 @@ describe("POST rejection diagnostics", () => {
   });
 
   describe("Cloud resume connect failures", () => {
-    const failCloudAt = (step: string, error: unknown) =>
+    const TARGET =
+      "8d4da71ba7e364a143197488d6337964d111f0b73e1780471e78cbc3b01f267b";
+    // Every case installs the adapter's target reader, so the cases without a
+    // fingerprint below are controls rather than missing fixtures.
+    const failCloudAt = (
+      step: string,
+      error: unknown,
+      fingerprint: () => string | null = () => TARGET,
+    ) =>
       jest
         .mocked(accessCloudWorkspaceFiles)
         .mockImplementation(async (_userId, _region, _input, progress = {}) => {
           (progress as { step?: string }).step = step;
+          progress.connectTargetFingerprint = fingerprint;
           throw error;
         });
     const resume = () =>
@@ -623,6 +632,21 @@ describe("POST rejection diagnostics", () => {
         new SandboxError(`409: Sandbox sbx-${MARKER} is in pausing state`),
         { statusCode: 409 },
       );
+    const guestAgent = () =>
+      Object.assign(
+        new SandboxError(
+          `409: Sandbox sbx-${MARKER} guest agent was not responding`,
+        ),
+        { statusCode: 409 },
+      );
+    const guestAgentFields = {
+      ...unexpected,
+      error_name: "other",
+      failed_step: "connect",
+      connect_error_kind: "sandbox_error",
+      connect_reported_status: 409,
+      connect_conflict_message_signal: "guest_agent_unresponsive",
+    };
     const fetchFailed = () =>
       new TypeError("fetch failed", {
         cause: Object.assign(new Error(`read ECONNRESET ${MARKER}.e2b.app`), {
@@ -670,7 +694,64 @@ describe("POST rejection diagnostics", () => {
       });
     });
 
+    it("names the connect target only for an SDK 409 guest-agent conflict", async () => {
+      failCloudAt("connect", guestAgent());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...guestAgentFields,
+        connect_target_fingerprint: TARGET,
+      });
+      // The same text outside the SDK's conflict class is not a trusted signal.
+      failCloudAt(
+        "connect",
+        Object.assign(new Error("409: guest agent was not responding"), {
+          statusCode: 409,
+        }),
+      );
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        error_name: "other",
+        failed_step: "connect",
+        connect_error_kind: "other_error",
+        connect_reported_status: 409,
+      });
+    });
+
+    it.each([
+      [
+        "throws",
+        () => {
+          throw new Error(MARKER);
+        },
+      ],
+      ["has no valid target", () => null],
+      ["returns a raw identifier", () => `sbx-${MARKER}`],
+    ])(
+      "keeps the existing guest-agent fields when the target reader %s",
+      async (_label, fingerprint) => {
+        failCloudAt("connect", guestAgent(), fingerprint);
+        await expectRejection(
+          POST(resume()),
+          503,
+          "workspace_unavailable",
+          guestAgentFields,
+        );
+      },
+    );
+
     it("keeps list connect and resume fence failures to the existing fields", async () => {
+      failCloudAt("connect", guestAgent());
+      await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
+        ...unexpected,
+        action: "list",
+        error_name: "other",
+        failed_step: "connect",
+      });
+      failCloudAt("fence", guestAgent());
+      await expectRejection(POST(resume()), 503, "workspace_unavailable", {
+        ...unexpected,
+        error_name: "other",
+        failed_step: "fence",
+      });
       failCloudAt("connect", conflict());
       await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
         ...unexpected,
@@ -686,6 +767,48 @@ describe("POST rejection diagnostics", () => {
       });
     });
   });
+
+  it.each([
+    ["raw target", () => MARKER],
+    ["invalid digest", () => "a".repeat(63)],
+    [
+      "throwing reader",
+      () => {
+        throw new Error(MARKER);
+      },
+    ],
+  ] as const)(
+    "keeps the Cloud reader timeout labels without a usable hash (%s)",
+    async (_name, targetFingerprint) => {
+      const failure = new Error(MARKER);
+      jest
+        .mocked(accessCloudWorkspaceFiles)
+        .mockImplementationOnce(
+          async (_userId, _region, _input, progress = {}) => {
+            progress.step = "run_reader";
+            progress.cloudReaderTimeout = (error) =>
+              error === failure
+                ? {
+                    phase: "start",
+                    timeoutOrigin: "rpc_canceled",
+                    targetFingerprint,
+                  }
+                : undefined;
+            throw failure;
+          },
+        );
+      await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "list",
+        reader: "cloud",
+        error_name: "other",
+        failed_step: "run_reader",
+        cloud_reader_sdk_phase_v1: "start",
+        cloud_reader_timeout_origin_v1: "rpc_canceled",
+      });
+    },
+  );
 
   it("keeps Local resume warnings scoped to the existing fields", async () => {
     jest
@@ -835,6 +958,34 @@ describe("POST rejection diagnostics", () => {
         },
       );
     });
+
+    it.each([
+      { local_reader_delivered_exit_v1: "exit_127" },
+      {
+        local_reader_delivered_exit_v1: "exit_1",
+        local_reader_exit_1_stderr_v1: "python_traceback",
+      },
+    ] as const)(
+      "logs only the delivered list diagnostics for $local_reader_delivered_exit_v1 without returning them",
+      async (diagnostics) => {
+        failLocalAt(
+          "run_reader",
+          new WorkspaceFileError("local_reader_unavailable", 503, diagnostics),
+        );
+        await expectRejection(
+          POST(sensitive({ environment, path: `${MARKER}/reports` })),
+          503,
+          "local_reader_unavailable",
+          {
+            reason: "workspace_file_error",
+            stage: "workspace",
+            action: "list",
+            error_code: "local_reader_unavailable",
+            ...diagnostics,
+          },
+        );
+      },
+    );
 
     it("reports a pre-dispatch relay rejection of a file read as disconnected", async () => {
       failLocalAt(
@@ -1101,5 +1252,368 @@ describe("history guard transport failures", () => {
       error_name: "TypeError",
     });
     expectNoDownstreamAccess();
+  });
+});
+
+describe("NBR workspace optimizations", () => {
+  it("calls resolveEnvironmentPreferenceForBackend only once across route + accessLocalWorkspaceFiles", async () => {
+    const previousWs = process.env.CENTRIFUGO_WS_URL;
+    const previousSecret = process.env.CENTRIFUGO_TOKEN_SECRET;
+    process.env.CENTRIFUGO_WS_URL = "wss://test.invalid";
+    process.env.CENTRIFUGO_TOKEN_SECRET = "test";
+    try {
+      jest.mocked(getChatById).mockResolvedValue({
+        user_id: "owner",
+        sandbox_type: "legacy-session",
+      } as any);
+      const { getFunctionName } = await import("convex/server");
+      const query = jest.fn(async (ref) => {
+        if (
+          getFunctionName(ref) ===
+          "localSandbox:resolveEnvironmentPreferenceForBackend"
+        ) {
+          return "desktop-environment:machine";
+        }
+        return [];
+      });
+      jest.mocked(getConvexClient).mockReturnValue({ query } as any);
+      jest
+        .mocked(accessLocalWorkspaceFiles)
+        .mockImplementationOnce(
+          jest.requireActual("@/lib/sandbox/local-workspace-files")
+            .accessLocalWorkspaceFiles,
+        );
+
+      const response = await POST(request());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        state: "disconnected",
+        environmentLabel: "Local",
+      });
+      const calledFunctions = query.mock.calls.map(([ref]) =>
+        getFunctionName(ref),
+      );
+      expect(
+        calledFunctions.filter(
+          (name) =>
+            name === "localSandbox:resolveEnvironmentPreferenceForBackend",
+        ),
+      ).toHaveLength(1);
+      expect(
+        calledFunctions.filter(
+          (name) => name === "localSandbox:listConnectionsForBackend",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      if (previousWs === undefined) delete process.env.CENTRIFUGO_WS_URL;
+      else process.env.CENTRIFUGO_WS_URL = previousWs;
+      if (previousSecret === undefined)
+        delete process.env.CENTRIFUGO_TOKEN_SECRET;
+      else process.env.CENTRIFUGO_TOKEN_SECRET = previousSecret;
+    }
+  });
+
+  it("streams raw binary bytes with security headers for Cloud downloads accepting application/octet-stream", async () => {
+    const originalResponse = globalThis.Response;
+    if (typeof globalThis.Response !== "function") {
+      const primitives =
+        require("next/dist/compiled/@edge-runtime/primitives/fetch") as {
+          Response: typeof Response;
+        };
+      globalThis.Response = primitives.Response;
+    }
+    try {
+      const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+      const revision = "f".repeat(64);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload);
+          controller.close();
+        },
+      });
+      jest.mocked(accessCloudWorkspaceFiles).mockResolvedValueOnce({
+        kind: "binary_stream",
+        state: "running",
+        sandboxId: "sandbox-1",
+        root: "/home/user",
+        environmentLabel: "Cloud",
+        size: payload.byteLength,
+        revision,
+        stream,
+      } as any);
+
+      const binaryRequest = {
+        nextUrl: new URL("https://preview.example/api/workspace-files"),
+        headers: new Headers({
+          origin: "https://preview.example",
+          accept: "application/octet-stream, application/json",
+        }),
+        signal: new AbortController().signal,
+        text: async () =>
+          JSON.stringify({
+            chatId: "chat",
+            action: "download",
+            sandboxId: "sandbox-1",
+            path: "reports/shot.png",
+          }),
+      } as unknown as NextRequest;
+
+      const response = await POST(binaryRequest);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe(
+        "application/octet-stream",
+      );
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("content-disposition")).toBe(
+        `attachment; filename="shot.png"; filename*=UTF-8''shot.png`,
+      );
+      expect(response.headers.get("x-workspace-size")).toBe("4");
+      expect(response.headers.get("x-workspace-revision")).toBe(revision);
+      expect(response.headers.get("x-workspace-sandbox-id")).toBe("sandbox-1");
+      expect(accessCloudWorkspaceFiles).toHaveBeenCalledWith(
+        "owner",
+        expect.anything(),
+        expect.objectContaining({
+          action: "download",
+          path: "reports/shot.png",
+        }),
+        expect.anything(),
+        expect.objectContaining({ streamDownload: true }),
+      );
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      expect(Array.from(bytes)).toEqual(Array.from(payload));
+    } finally {
+      globalThis.Response = originalResponse;
+    }
+  });
+
+  it.each([
+    [
+      "reports/报告.txt",
+      `attachment; filename="__.txt"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.txt`,
+    ],
+    [
+      "reports/📄.txt",
+      `attachment; filename="_.txt"; filename*=UTF-8''%F0%9F%93%84.txt`,
+    ],
+  ])(
+    "encodes Unicode download filename %s with RFC 5987 Content-Disposition without throwing",
+    async (downloadPath, expectedDisposition) => {
+      const originalResponse = globalThis.Response;
+      if (typeof globalThis.Response !== "function") {
+        const primitives =
+          require("next/dist/compiled/@edge-runtime/primitives/fetch") as {
+            Response: typeof Response;
+          };
+        globalThis.Response = primitives.Response;
+      }
+      try {
+        const payload = new Uint8Array([0x6f, 0x6b]);
+        const revision = "9".repeat(64);
+        jest.mocked(accessCloudWorkspaceFiles).mockResolvedValueOnce({
+          kind: "binary_stream",
+          state: "running",
+          sandboxId: "sandbox-1",
+          root: "/home/user",
+          environmentLabel: "Cloud",
+          size: payload.byteLength,
+          revision,
+          stream: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(payload);
+              controller.close();
+            },
+          }),
+        } as any);
+
+        const response = await POST({
+          nextUrl: new URL("https://preview.example/api/workspace-files"),
+          headers: new Headers({
+            origin: "https://preview.example",
+            accept: "application/octet-stream, application/json",
+          }),
+          signal: new AbortController().signal,
+          text: async () =>
+            JSON.stringify({
+              chatId: "chat",
+              action: "download",
+              sandboxId: "sandbox-1",
+              path: downloadPath,
+            }),
+        } as unknown as NextRequest);
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-disposition")).toBe(
+          expectedDisposition,
+        );
+        expect(
+          Array.from(new Uint8Array(await response.arrayBuffer())),
+        ).toEqual(Array.from(payload));
+      } finally {
+        globalThis.Response = originalResponse;
+      }
+    },
+  );
+});
+
+describe("POST pending diagnostics", () => {
+  // Every user-controlled or identifying value below carries this marker.
+  const MARKER = "4d2b8a";
+  const PENDING = "workspace_files_request_pending";
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ["nextTick", "queueMicrotask"] });
+    warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.mocked(getUserIDAndPro).mockResolvedValue({
+      userId: `user-${MARKER}`,
+      subscription: "pro",
+      emailVerified: true,
+    });
+    jest.mocked(getChatById).mockResolvedValue({
+      user_id: `user-${MARKER}`,
+      sandbox_type: "e2b",
+    } as any);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    warn.mockRestore();
+  });
+
+  const sensitive = () =>
+    request({
+      chatId: `chat-${MARKER}`,
+      sandboxId: `sbx-${MARKER}`,
+      path: `${MARKER}/dir`,
+      search: MARKER,
+    });
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => (resolve = done));
+    return { promise, resolve };
+  };
+  const pendingWarnings = () =>
+    warn.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes(PENDING));
+  const expectOnePending = (fields: Record<string, unknown>) => {
+    expect(warn).toHaveBeenCalledTimes(1);
+    const line = String(warn.mock.calls[0][0]);
+    expect(line).not.toContain(MARKER);
+    expect(JSON.parse(line)).toEqual({
+      event: PENDING,
+      diagnostic_version: 1,
+      ...fields,
+    });
+  };
+
+  it("warns once at 45s with the reader step a pending Cloud reader entered", async () => {
+    const reader = deferred<{ state: "missing" }>();
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockImplementation(async (_user, _region, _input, progress) => {
+        progress!.step = "run_reader";
+        return reader.promise;
+      });
+    const response = POST(sensitive());
+    await jest.advanceTimersByTimeAsync(44_999);
+    expect(accessCloudWorkspaceFiles).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expectOnePending({
+      stage: "workspace",
+      action: "list",
+      reader: "cloud",
+      step: "run_reader",
+    });
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    reader.resolve({ state: "missing" });
+    const resolved = await response;
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toEqual({ state: "missing" });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("reports the stage current when it fires, before any reader", async () => {
+    const chat = deferred<unknown>();
+    jest.mocked(getChatById).mockReturnValue(chat.promise as any);
+    const response = POST(sensitive());
+    await jest.advanceTimersByTimeAsync(45_000);
+    expectOnePending({ stage: "chat", action: "list" });
+    expect(accessCloudWorkspaceFiles).not.toHaveBeenCalled();
+
+    chat.resolve({ user_id: `user-${MARKER}`, sandbox_type: "e2b" });
+    expect((await response).status).toBe(200);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("omits the action while the body is still unread", async () => {
+    const body = deferred<string>();
+    const response = POST({
+      nextUrl: new URL("https://preview.example/api/workspace-files"),
+      headers: new Headers({ origin: "https://preview.example" }),
+      signal: new AbortController().signal,
+      text: () => body.promise,
+    } as unknown as NextRequest);
+    await jest.advanceTimersByTimeAsync(45_000);
+    expectOnePending({ stage: "request" });
+
+    body.resolve(JSON.stringify({ chatId: `chat-${MARKER}`, action: "list" }));
+    expect((await response).status).toBe(200);
+  });
+
+  it("clears the timer on early success, rejection, and failure", async () => {
+    expect((await POST(sensitive())).status).toBe(200);
+    expect(jest.getTimerCount()).toBe(0);
+    jest.mocked(getChatById).mockResolvedValueOnce({ user_id: "other" } as any);
+    expect((await POST(sensitive())).status).toBe(404);
+    expect(jest.getTimerCount()).toBe(0);
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockRejectedValueOnce(new Error(`SECRET ${MARKER}`));
+    expect((await POST(sensitive())).status).toBe(503);
+    expect(jest.getTimerCount()).toBe(0);
+
+    await jest.advanceTimersByTimeAsync(120_000);
+    expect(pendingWarnings()).toEqual([]);
+    // The existing rejection log is unchanged: one line per rejection.
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not arm for the GET capability probe", async () => {
+    const chat = deferred<unknown>();
+    jest.mocked(getChatById).mockReturnValue(chat.promise as any);
+    const response = GET(
+      makeRequest("https://preview.example/api/workspace-files?chatId=chat"),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+    expect(getChatById).toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(warn).not.toHaveBeenCalled();
+
+    chat.resolve({ user_id: `user-${MARKER}`, sandbox_type: "e2b" });
+    expect(await (await response).json()).toEqual({ enabled: true });
+  });
+
+  it("keeps the response when the pending logger throws", async () => {
+    warn.mockImplementation(() => {
+      throw new Error("logger down");
+    });
+    const reader = deferred<{ state: "missing" }>();
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockReturnValue(reader.promise as any);
+    const response = POST(sensitive());
+    await jest.advanceTimersByTimeAsync(45_000);
+    expect(pendingWarnings()).toHaveLength(1);
+
+    reader.resolve({ state: "missing" });
+    const resolved = await response;
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toEqual({ state: "missing" });
   });
 });

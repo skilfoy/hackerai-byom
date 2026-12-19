@@ -12,7 +12,10 @@ import {
 } from "@/app/contexts/ComposerState";
 import { useNextActions } from "@/app/hooks/useNextActions";
 import { ChatInputTextarea } from "../ChatInputTextarea";
-import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
+import {
+  captureQueuedAuthenticatedEvent,
+  getIdentifiedAnalyticsUserId,
+} from "@/lib/analytics/client";
 import { getComposerChangeDiagnostics } from "@/lib/posthog/composer-change-diagnostics";
 
 jest.mock("@/app/contexts/GlobalState", () => ({
@@ -27,7 +30,7 @@ jest.mock("@/app/hooks/useFileUpload", () => ({
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureQueuedAuthenticatedEvent: jest.fn(),
-  getIdentifiedAnalyticsUserId: () => "u",
+  getIdentifiedAnalyticsUserId: jest.fn(() => "u"),
 }));
 const send = jest.fn();
 const suggestions = [
@@ -37,9 +40,11 @@ const suggestions = [
 function Harness({
   blocked = false,
   reply = false,
+  acceptKey,
 }: {
   blocked?: boolean;
   reply?: boolean;
+  acceptKey?: "tab" | "space";
 }) {
   const input = useComposerInput();
   const { getInput, setInput } = useComposerActions();
@@ -65,6 +70,7 @@ function Harness({
         autoFocus={false}
         onEnterSubmit={send}
         prediction={controller.batch?.suggestions[0]}
+        predictionAcceptKey={acceptKey}
         onAcceptPrediction={() => controller.accept(0, "keyboard")}
         onPredictionExposed={controller.exposed}
         onPredictionTyping={controller.recordTyping}
@@ -104,20 +110,20 @@ beforeEach(() => {
 let visibilityCallback: IntersectionObserverCallback;
 let observedPrediction: Element | undefined;
 afterEach(() => jest.useRealTimers());
-async function setup(blocked = false, reply = false) {
+async function setup(props: React.ComponentProps<typeof Harness> = {}) {
   render(
     <ComposerStateProvider>
-      <Harness blocked={blocked} reply={reply} />
+      <Harness {...props} />
     </ComposerStateProvider>,
   );
   await act(async () => {
-    await jest.advanceTimersByTimeAsync(500);
+    await jest.advanceTimersByTimeAsync(950);
   });
   return screen.getByTestId("chat-input");
 }
 
 test("keeps a long pasted reply as text instead of an attachment", async () => {
-  const textarea = await setup(true, true);
+  const textarea = await setup({ blocked: true, reply: true });
   const pastedText = "A".repeat(6_000);
   const event = createEvent.paste(textarea, {
     clipboardData: { items: [], getData: () => pastedText },
@@ -129,10 +135,9 @@ test("keeps a long pasted reply as text instead of an attachment", async () => {
 });
 
 test("change diagnostics preserve editing and IME, including malformed native metadata", async () => {
-  const textarea = await setup(true);
-  await act(async () => {
-    await jest.advanceTimersByTimeAsync(5001);
-  });
+  const textarea = await setup({ blocked: true });
+  // Simulate logout to clear earlier edits across fake clock resets.
+  jest.mocked(getIdentifiedAnalyticsUserId).mockReturnValueOnce(null);
   getComposerChangeDiagnostics();
   fireEvent.input(textarea, {
     target: { value: "Synthetic composing edit" },
@@ -195,7 +200,7 @@ test("Tab only accepts into the empty focused composer; explicit Enter sends", a
 });
 
 test("an ineligible composer keeps its normal placeholder and Tab navigation", async () => {
-  const textarea = await setup(true);
+  const textarea = await setup({ blocked: true });
   expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
   expect(screen.queryByText("⇥ Tab")).toBeNull();
   expect(
@@ -231,12 +236,18 @@ test("Escape dismisses permanently without sending", async () => {
   expect(send).not.toHaveBeenCalled();
 });
 
-test("typing hides the suggestion and clearing the draft restores it", async () => {
+test("typing hides the suggestion and clearing the draft restores it after a calm settle delay", async () => {
   const textarea = await setup();
   fireEvent.change(textarea, { target: { value: "My own request" } });
   expect(textarea).toHaveValue("My own request");
   expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
   fireEvent.change(textarea, { target: { value: "" } });
+  // Immediately after clearing, keep the default placeholder so retyping does not flash the suggestion.
+  expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
+  expect(screen.queryByText("⇥ Tab")).toBeNull();
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(450);
+  });
   expect(textarea).toHaveAttribute("placeholder", suggestions[0]);
   expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
   expect(
@@ -248,6 +259,97 @@ test("typing hides the suggestion and clearing the draft restores it", async () 
       .mock.calls.filter(([, init]) => init?.method === "DELETE"),
   ).toHaveLength(0);
   expect(send).not.toHaveBeenCalled();
+});
+
+test("a one-line suggestion does not expand the chat back to the new-task height", async () => {
+  const composer = (minRows: number) => (
+    <ComposerStateProvider>
+      <ChatInputTextarea
+        draftId="chat"
+        chatMode="ask"
+        minRows={minRows}
+        prediction={suggestions[0]}
+        onEnterSubmit={send}
+      />
+    </ComposerStateProvider>
+  );
+  let height = 73;
+  const bounds = jest
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(() => ({ height }) as DOMRect);
+  try {
+    const view = render(composer(3));
+    height = 28;
+    view.rerender(composer(1));
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(950);
+    });
+    expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("chat-input").parentElement?.style.transition,
+    ).toBe("");
+  } finally {
+    bounds.mockRestore();
+  }
+});
+
+test("paces fast-resolving suggestions until the settle window without delaying slower generations", async () => {
+  render(
+    <ComposerStateProvider>
+      <Harness />
+    </ComposerStateProvider>,
+  );
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(500);
+  });
+  const textarea = screen.getByTestId("chat-input");
+  // Request settled at 500ms, but visual reveal waits calmly until 950ms.
+  expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
+  expect(screen.queryByText("⇥ Tab")).toBeNull();
+  expect(observedPrediction).toBeUndefined();
+  expect(fireEvent.keyDown(textarea, { key: "Tab" })).toBe(true);
+  expect(textarea).toHaveValue("");
+
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(450);
+  });
+  expect(textarea).toHaveAttribute("placeholder", suggestions[0]);
+  expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
+  expect(observedPrediction).toHaveTextContent(suggestions[0]);
+});
+
+test("reveals slower generations immediately once settled without adding extra wait", async () => {
+  let resolve!: (value: Response) => void;
+  jest.mocked(fetch).mockReturnValue(
+    new Promise((r) => {
+      resolve = r;
+    }),
+  );
+  render(
+    <ComposerStateProvider>
+      <Harness />
+    </ComposerStateProvider>,
+  );
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(1_200);
+  });
+  const textarea = screen.getByTestId("chat-input");
+  expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
+
+  await act(async () =>
+    resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        batchId: "slow-batch",
+        messageId: "answer",
+        mode: "ask",
+        suggestions,
+      }),
+    } as Response),
+  );
+  expect(textarea).toHaveAttribute("placeholder", suggestions[0]);
+  expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
 });
 
 test("exposure waits for the full suggestion and key hint to be visible and is deduplicated", async () => {
@@ -339,4 +441,76 @@ test("typing then erasing in one update is observed while a prediction is pendin
   });
   expect(textarea).toHaveValue("");
   expect(JSON.stringify(event)).not.toContain("An independent thought");
+});
+
+const typeSpace = (textarea: HTMLElement, init: object = {}) =>
+  fireEvent.input(textarea, {
+    target: { value: " " },
+    inputType: "insertText",
+    data: " ",
+    ...init,
+  });
+
+test("on touch, one typed space adds the suggestion for editing without sending", async () => {
+  const textarea = await setup({ acceptKey: "space" });
+  expect(
+    screen.getByText("Space to use").closest('[aria-hidden="true"]'),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("⇥ Tab")).toBeNull();
+  expect(textarea).toHaveAccessibleDescription(
+    /Press Space to add it to the composer\./,
+  );
+  textarea.focus();
+  typeSpace(textarea);
+  expect(textarea).toHaveValue(suggestions[0]);
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(16);
+  });
+  expect(textarea).toHaveFocus();
+  expect((textarea as HTMLTextAreaElement).selectionStart).toBe(
+    suggestions[0].length,
+  );
+  fireEvent.change(textarea, { target: { value: "My edited follow-up" } });
+  expect(textarea).toHaveValue("My edited follow-up");
+  expect(send).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["a desktop", "tab", {}],
+  ["a pasted", "space", { inputType: "insertFromPaste" }],
+  ["a replacement", "space", { inputType: "insertReplacementText" }],
+  ["an IME", "space", { isComposing: true }],
+] as const)("%s space stays literal text", async (_, acceptKey, init) => {
+  const textarea = await setup({ acceptKey });
+  typeSpace(textarea, init);
+  expect(textarea).toHaveValue(" ");
+  expect(send).not.toHaveBeenCalled();
+});
+
+test("a hardware Tab still accepts on touch", async () => {
+  const textarea = await setup({ acceptKey: "space" });
+  fireEvent.keyDown(textarea, { key: "Tab" });
+  expect(textarea).toHaveValue(suggestions[0]);
+});
+
+test("a typed space is kept when the suggestion can no longer be accepted", async () => {
+  render(
+    <ComposerStateProvider>
+      <ChatInputTextarea
+        draftId="chat"
+        chatMode="ask"
+        autoFocus={false}
+        prediction={suggestions[0]}
+        predictionAcceptKey="space"
+        onAcceptPrediction={() => false}
+        onEnterSubmit={send}
+      />
+    </ComposerStateProvider>,
+  );
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(950);
+  });
+  expect(screen.getByText("Space to use")).toBeInTheDocument();
+  typeSpace(screen.getByTestId("chat-input"));
+  expect(screen.getByTestId("chat-input")).toHaveValue(" ");
 });

@@ -1,7 +1,10 @@
 import { act, renderHook } from "@testing-library/react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
+import { rememberCheckoutNavigation } from "@/lib/billing/checkout-navigation-guard";
 import { useUpgrade } from "../useUpgrade";
+import { DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT } from "../useTauri";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   captureAuthenticatedEvent,
   getPostHogRequestHeaders,
@@ -16,7 +19,12 @@ jest.mock("sonner", () => ({
   toast: {
     error: jest.fn(),
     info: jest.fn(),
+    success: jest.fn(),
   },
+}));
+
+jest.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: jest.fn(),
 }));
 
 jest.mock("@/lib/analytics/client", () => ({
@@ -39,6 +47,7 @@ const mockGetPostHogRequestHeaders =
   >;
 const mockToastError = toast.error as jest.MockedFunction<typeof toast.error>;
 const mockToastInfo = toast.info as jest.MockedFunction<typeof toast.info>;
+const mockOpenUrl = openUrl as jest.Mock;
 
 function response({
   ok,
@@ -76,6 +85,80 @@ describe("useUpgrade checkout attempts", () => {
     window.dispatchEvent(new PageTransitionEvent("pagehide"));
     window.history.replaceState(null, "", "/");
     window.sessionStorage.clear();
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: undefined,
+    });
+    jest.useRealTimers();
+  });
+
+  it("allows an explicit immediate retry after a fast bank return without unlocking ordinary purchases", async () => {
+    rememberCheckoutNavigation({
+      attemptId: "ca_quickreturn",
+      plan: "pro-monthly-plan",
+      startedAt: Date.now() - 3000,
+    });
+    const authRecoveryAttempt = "i." + "A".repeat(43);
+    const fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: false,
+        status: 409,
+        body: { code: "checkout_auth_recovery_stale" },
+      }),
+    );
+    global.fetch = fetch;
+    const { result } = renderHook(() => useUpgrade());
+    await act(async () => {
+      await result.current.handleUpgrade("pro-monthly-plan");
+      expect(global.fetch).not.toHaveBeenCalled();
+      const resultAfterClick = await result.current.handleUpgrade(
+        "pro-monthly-plan",
+        undefined,
+        undefined,
+        "free",
+        { authRecoveryAttempt },
+      );
+      expect(resultAfterClick.authRecoveryStale).toBe(true);
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, request] = fetch.mock.calls[0];
+    expect(url).toBe("/api/subscribe");
+    expect(request.method).toBe("POST");
+    expect(JSON.parse(request.body)).toMatchObject({ authRecoveryAttempt });
+  });
+
+  it("only sends the recovery token to the guarded route and never falls back on a stale response", async () => {
+    const fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: false,
+        status: 409,
+        body: { code: "checkout_auth_recovery_stale" },
+      }),
+    );
+    global.fetch = fetch;
+    const { result } = renderHook(() => useUpgrade());
+    const authRecoveryAttempt = "private-opaque-attempt";
+    await act(async () => {
+      await expect(
+        result.current.handleUpgrade(
+          "pro-monthly-plan",
+          undefined,
+          undefined,
+          "free",
+          { source: "checkout_auth_recovery", authRecoveryAttempt },
+        ),
+      ).resolves.toMatchObject({ authRecoveryStale: true });
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toBe("/api/subscribe");
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({
+      authRecoveryAttempt,
+    });
+    expect(
+      JSON.stringify(mockCaptureAuthenticatedEvent.mock.calls),
+    ).not.toContain(authRecoveryAttempt);
+    expect(mockToastError).not.toHaveBeenCalled();
+    expect(result.current.upgradeLoading).toBe(false);
   });
 
   it("turns a canceled-renewal 409 into a persistent actionable billing error", async () => {
@@ -421,15 +504,6 @@ describe("useUpgrade checkout attempts", () => {
         status: 200,
         body: {
           url: `${window.location.origin}/#checkout`,
-          pricingExperiment: {
-            key: "hac46-pro-monthly-29-pricing",
-            variant: "test",
-            priceLookupKey: "pro-monthly-plan-29-experiment",
-            displayedAmountDollars: 29,
-            currency: "usd",
-            billingInterval: "month",
-            stripePriceId: "price_pro_29",
-          },
         },
       }),
     );
@@ -442,17 +516,6 @@ describe("useUpgrade checkout attempts", () => {
         undefined,
         undefined,
         "free",
-        {
-          pricing_experiment: {
-            key: "hac46-pro-monthly-29-pricing",
-            variant: "test",
-            priceLookupKey: "pro-monthly-plan-29-experiment",
-            displayedAmountDollars: 29,
-            currency: "usd",
-            billingInterval: "month",
-            stripePriceId: "price_pro_29",
-          },
-        },
       );
     });
     await act(async () => {
@@ -465,11 +528,215 @@ describe("useUpgrade checkout attempts", () => {
     expect(result.current.upgradeLoading).toBe(true);
     expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
       "checkout_intent_clicked",
-      expect.objectContaining({ stripe_price_id: "price_pro_29" }),
+      expect.objectContaining({
+        checkout_attempt_id: "ca_redirect_123",
+        plan: "pro-monthly-plan",
+      }),
     );
     expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
       "checkout_redirected",
-      expect.objectContaining({ stripe_price_id: "price_pro_29" }),
+      expect.objectContaining({
+        checkout_attempt_id: "ca_redirect_123",
+        plan: "pro-monthly-plan",
+      }),
     );
+  });
+
+  it("releases the submit lock when the page comes back from the back/forward cache", async () => {
+    global.fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: true,
+        status: 200,
+        body: { url: `${window.location.origin}/#checkout-restored` },
+      }),
+    );
+    mockNewCheckoutAttemptId.mockReturnValue("ca_restored");
+    const { result } = renderHook(() => useUpgrade());
+    // Start from a restored page, whatever earlier tests left in the
+    // module-level lock.
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+
+    await act(async () => {
+      await result.current.handleUpgrade(
+        "pro-plus-monthly-plan",
+        undefined,
+        undefined,
+        "free",
+      );
+    });
+    expect(result.current.upgradeLoading).toBe(true);
+
+    // An ordinary page show is not a restore: the lock stays.
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: false }),
+      );
+    });
+    expect(result.current.upgradeLoading).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+    expect(result.current.upgradeLoading).toBe(false);
+
+    // Once the recent-navigation window has passed, a retry reaches checkout.
+    window.sessionStorage.clear();
+    await act(async () => {
+      await result.current.handleUpgrade(
+        "pro-plus-monthly-plan",
+        undefined,
+        undefined,
+        "free",
+      );
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens Desktop subscription checkout in the system browser without firing unconfirmed-navigation errors", async () => {
+    jest.useFakeTimers();
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    mockOpenUrl.mockResolvedValue(undefined);
+    const onDesktopCheckoutOpened = jest.fn();
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onDesktopCheckoutOpened,
+    );
+    global.fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: true,
+        status: 200,
+        body: { url: "https://checkout.stripe.com/c/pay/cs_desktop_123" },
+      }),
+    );
+    mockNewCheckoutAttemptId.mockReturnValue("ca_desktop_123");
+    const { result } = renderHook(() => useUpgrade());
+    // Clear any module-level submit lock left by an earlier navigation test.
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+
+    let outcome: { openedInBrowser: boolean } | undefined;
+    try {
+      await act(async () => {
+        outcome = await result.current.handleUpgrade(
+          "pro-monthly-plan",
+          undefined,
+          undefined,
+          "free",
+        );
+      });
+
+      expect(outcome).toEqual({ openedInBrowser: true });
+      expect(mockOpenUrl).toHaveBeenCalledWith(
+        "https://checkout.stripe.com/c/pay/cs_desktop_123",
+      );
+      expect(result.current.upgradeLoading).toBe(false);
+      expect(onDesktopCheckoutOpened).toHaveBeenCalledTimes(1);
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "checkout_opened_in_browser",
+        expect.objectContaining({ checkout_attempt_id: "ca_desktop_123" }),
+        expect.any(Object),
+      );
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "checkout_redirected",
+        expect.objectContaining({
+          checkout_attempt_id: "ca_desktop_123",
+          opened_in_browser: true,
+        }),
+      );
+
+      // Advance past the 10s web navigation observation timeout: Desktop must not
+      // emit a false checkout_navigation_unconfirmed error.
+      act(() => {
+        jest.advanceTimersByTime(15_000);
+      });
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalledWith(
+        "checkout_navigation_unconfirmed",
+        expect.anything(),
+        expect.anything(),
+      );
+
+      // Same-plan duplicate click inside the 30s window is still suppressed.
+      await act(async () => {
+        await result.current.handleUpgrade(
+          "pro-monthly-plan",
+          undefined,
+          undefined,
+          "free",
+        );
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(mockToastInfo).toHaveBeenCalledWith(
+        "Checkout is already opening",
+        expect.any(Object),
+      );
+    } finally {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onDesktopCheckoutOpened,
+      );
+    }
+  });
+
+  it("opens hosted invoice recovery URLs in the system browser on Desktop", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    mockOpenUrl.mockResolvedValue(undefined);
+    const onDesktopCheckoutOpened = jest.fn();
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onDesktopCheckoutOpened,
+    );
+    global.fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: true,
+        status: 200,
+        body: { invoiceUrl: "https://invoice.stripe.com/i/acct/inv_123" },
+      }),
+    );
+    mockNewCheckoutAttemptId.mockReturnValue("ca_desktop_invoice_123");
+    const { result } = renderHook(() => useUpgrade());
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+
+    try {
+      let outcome: { openedInBrowser: boolean } | undefined;
+      await act(async () => {
+        outcome = await result.current.handleUpgrade(
+          "pro-plus-monthly-plan",
+          undefined,
+          undefined,
+          "pro",
+        );
+      });
+
+      expect(outcome).toEqual({ openedInBrowser: true });
+      expect(mockOpenUrl).toHaveBeenCalledWith(
+        "https://invoice.stripe.com/i/acct/inv_123",
+      );
+      expect(result.current.upgradeLoading).toBe(false);
+      expect(onDesktopCheckoutOpened).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onDesktopCheckoutOpened,
+      );
+    }
   });
 });

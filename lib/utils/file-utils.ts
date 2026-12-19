@@ -90,10 +90,17 @@ const TEXT_VIEWABLE_MEDIA_TYPES = new Set([
   "application/x-csh",
   "application/x-perl",
   "application/x-awk",
+  "application/x-powershell",
+  "application/x-bat",
   "application/x-yaml",
   "application/yaml",
   "application/csv",
   "application/sql",
+  "application/vnd.coffeescript",
+  "application/json5",
+  "application/xml-dtd",
+  "application/x-m4",
+  "application/x-code-workspace",
 ]);
 
 /** File extensions whose content can be shown as plain text */
@@ -145,9 +152,88 @@ const TEXT_VIEWABLE_EXTENSIONS = new Set([
   "pl",
   "pm",
   "awk",
+  "ps1",
+  "bat",
+  "cmd",
   "sql",
   "graphql",
   "gql",
+  "coffee",
+  "json5",
+  "dtd",
+  "m4",
+]);
+
+/** Lowercase extensionless or conventional file names that hold plain text */
+const TEXT_VIEWABLE_BASENAMES = new Set([
+  "dockerfile",
+  "containerfile",
+  "jenkinsfile",
+  "procfile",
+  "vagrantfile",
+  "brewfile",
+  "justfile",
+  "tiltfile",
+  "caddyfile",
+  "makefile",
+  "gnumakefile",
+  "gemfile",
+  "pipfile",
+  "podfile",
+  "rakefile",
+  "copying",
+  "go.mod",
+  "go.sum",
+  "go.work",
+  ".editorconfig",
+  ".gitattributes",
+  ".gitconfig",
+  ".gitmodules",
+  ".git-blame-ignore-revs",
+  "codeowners",
+  ".profile",
+  ".bash_profile",
+  ".bash_login",
+  ".zprofile",
+  ".zshenv",
+  ".zlogin",
+  ".bash_logout",
+  ".zlogout",
+  ".mailmap",
+  "notice",
+  "authors",
+  "contributors",
+  "changelog",
+  ".node-version",
+  ".python-version",
+  ".ruby-version",
+  ".tool-versions",
+  ".java-version",
+  ".go-version",
+  ".terraform-version",
+  "fastfile",
+  "appfile",
+]);
+
+/**
+ * Lowercase extensions that hold plain text but are only trusted when the
+ * media type is missing or generic, so a specific binary type still wins.
+ */
+const GENERIC_TYPE_TEXT_EXTENSIONS = new Set([
+  "rake",
+  "gemspec",
+  "podspec",
+  "tf",
+  "tfvars",
+  "hcl",
+  "proto",
+  "prisma",
+  "bzl",
+  "bazel",
+  "nix",
+  "astro",
+  "erb",
+  "code-workspace",
 ]);
 
 /**
@@ -160,16 +246,31 @@ export function isPdfFile(file: File | LocalDesktopFile): boolean {
 
 /**
  * Check if a file's content can be previewed as plain text.
- * Uses the media type first, then falls back to the file extension for
- * files that arrive with a generic/empty type.
+ * Uses the media type first, then falls back to the file extension, then to
+ * well-known text file names (Dockerfile, .gitignore) with a generic type.
  */
 export function isTextViewableFile(file: File | LocalDesktopFile): boolean {
-  const mediaType = file.type?.toLowerCase() ?? "";
+  const mediaType = file.type?.split(";")[0].trim().toLowerCase() ?? "";
   if (mediaType.startsWith("text/")) return true;
   if (TEXT_VIEWABLE_MEDIA_TYPES.has(mediaType)) return true;
 
   const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
-  return TEXT_VIEWABLE_EXTENSIONS.has(extension);
+  if (TEXT_VIEWABLE_EXTENSIONS.has(extension)) return true;
+
+  const basename = file.name.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  // Linux can identify the Go module manifest as music or an object file.
+  if (mediaType === "audio/x-mod" || mediaType === "application/x-object") {
+    return basename === "go.mod";
+  }
+  if (mediaType && mediaType !== "application/octet-stream") return false;
+
+  return (
+    (basename.includes(".") && GENERIC_TYPE_TEXT_EXTENSIONS.has(extension)) ||
+    TEXT_VIEWABLE_BASENAMES.has(basename) ||
+    /^licen[cs]e(-[a-z0-9]+)*$/.test(basename) ||
+    /^\.[a-z]*ignore$/.test(basename) ||
+    /^\.[a-z]+rc$/.test(basename)
+  );
 }
 
 /**

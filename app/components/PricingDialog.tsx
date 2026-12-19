@@ -11,15 +11,17 @@ import { useGlobalState } from "../contexts/GlobalState";
 import { useUpgrade } from "../hooks/useUpgrade";
 import { useBillingRecoveryStatus } from "../hooks/useBillingRecoveryStatus";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
+import {
+  CheckoutAuthRecoveryOffer,
+  type CheckoutAuthRecovery,
+} from "./CheckoutAuthRecoveryPanel";
 import { getSubscriptionCancellationStatus } from "@/lib/billing/client";
 import { navigateToAuth } from "../hooks/useTauri";
 import {
   freeFeatures,
   proFeatures,
   proPlusFeatures,
-  proPlusEntryFeatures,
   ultraFeatures,
-  ultraWithProPlusEntryFeatures,
   PRICING,
   PLAN_HEADERS,
 } from "@/lib/pricing/features";
@@ -28,10 +30,6 @@ import UpgradeConfirmationDialog from "./UpgradeConfirmationDialog";
 import { captureUpgradeCtaImpression } from "@/lib/analytics/client";
 import { recordTeamHistoryWrite } from "@/lib/posthog/team-history-write-diagnostics";
 import type { PricingDialogContext } from "../hooks/usePricingDialog";
-import {
-  useProPlusEntry,
-  useProPlusEntryExposure,
-} from "../hooks/useProPlusEntry";
 
 interface PricingDialogProps {
   isOpen: boolean;
@@ -42,6 +40,7 @@ interface PricingDialogProps {
 interface PlanCardProps {
   planName: string;
   price: number | string;
+  billingNote?: string;
   description: string;
   features: Array<{
     icon: React.ComponentType<{ className?: string }>;
@@ -136,6 +135,7 @@ export function getPricingIntentCopy(
 const PlanCard: React.FC<PlanCardProps> = ({
   planName,
   price,
+  billingNote,
   description,
   features,
   buttonText,
@@ -168,19 +168,24 @@ const PlanCard: React.FC<PlanCardProps> = ({
               ) : null}
             </div>
           </div>
-          <div className="flex items-end gap-1.5">
-            <div className="flex text-foreground">
-              <div className="text-2xl text-muted-foreground">$</div>
-              <div className="text-5xl">{price}</div>
-            </div>
-            <div className="flex items-baseline gap-1.5">
-              <div className="mt-auto mb-0.5 flex h-full flex-col items-start">
-                <p className="text-muted-foreground w-full text-xs">
-                  USD / <br />
-                  month
-                </p>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-end gap-1.5">
+              <div className="flex text-foreground">
+                <div className="text-2xl text-muted-foreground">$</div>
+                <div className="text-5xl">{price}</div>
+              </div>
+              <div className="flex items-baseline gap-1.5">
+                <div className="mt-auto mb-0.5 flex h-full flex-col items-start">
+                  <p className="text-muted-foreground w-full text-xs">
+                    USD / <br />
+                    month
+                  </p>
+                </div>
               </div>
             </div>
+            {billingNote ? (
+              <p className="text-xs text-muted-foreground">{billingNote}</p>
+            ) : null}
           </div>
         </div>
         <p className="text-foreground text-base mt-4 font-medium">
@@ -255,14 +260,6 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
   const { user, organizationId, loading: authLoading } = useAuth();
   const { subscription, isCheckingProPlan, setTeamPricingDialogOpen } =
     useGlobalState();
-  const entryOffer = useProPlusEntry(isOpen && subscription === "free");
-  const proPlusEntry = entryOffer.variant === "test";
-  const offerPending = Boolean(user && isCheckingProPlan) || entryOffer.pending;
-  const showOffers = !offerPending && !entryOffer.failed;
-  useProPlusEntryExposure(
-    isOpen && showOffers ? entryOffer.variant : undefined,
-    "pricing_dialog",
-  );
   const {
     upgradeLoading,
     handleUpgrade,
@@ -270,23 +267,55 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     clearBillingReview,
   } = useUpgrade();
   const billing = useBillingRecoveryStatus(isOpen);
-  const billingBlocked = Boolean(
+  const hasBillingIssue = Boolean(
     user &&
-    (authLoading ||
-      billing.isLoading ||
-      billing.error ||
-      billingReviewRequired ||
+    (billingReviewRequired ||
       billing.data?.checkoutRequiresReview ||
       billing.data?.subscriptionStatus === "past_due" ||
       billing.data?.subscriptionStatus === "unpaid"),
   );
+  const billingBlocked = Boolean(
+    user &&
+    (authLoading || billing.isLoading || billing.error || hasBillingIssue),
+  );
+  // Checkout-authentication recovery only for a confirmed-healthy personal
+  // free account; any unresolved billing state keeps the current dialog.
+  const authRecoveryScope =
+    isOpen &&
+    user &&
+    subscription === "free" &&
+    !isCheckingProPlan &&
+    !billingBlocked &&
+    billing.data &&
+    !billing.data.hasActiveSubscription &&
+    !billing.data.renewalPaymentRequired
+      ? `${user.id}:${organizationId ?? ""}`
+      : null;
+  const continueAuthRecovery = async (recovery: CheckoutAuthRecovery) => {
+    if (billingBlocked) return undefined;
+    return handleUpgrade(recovery.plan, undefined, undefined, "free", {
+      source: recovery.immediate
+        ? "checkout_auth_immediate"
+        : "checkout_auth_recovery",
+      surface: "pricing_dialog",
+      authRecoveryAttempt: recovery.attempt,
+    });
+  };
   const checkBilling = async () => {
-    const status = await getSubscriptionCancellationStatus();
+    const status = await getSubscriptionCancellationStatus({ fresh: true });
     await billing.mutate(status, { revalidate: false });
     if (status && !status.checkoutRequiresReview) clearBillingReview?.();
     return status;
   };
-  const [isYearly, setIsYearly] = React.useState(false);
+  const [isYearly, setIsYearly] = React.useState(context?.billing === "yearly");
+  React.useEffect(() => {
+    if (!isOpen) return;
+    if (context?.billing === "yearly") {
+      setIsYearly(true);
+    } else if (context?.billing === "monthly") {
+      setIsYearly(false);
+    }
+  }, [isOpen, context?.billing]);
   const capturedPricingCtaImpressionRef = React.useRef(false);
   const [showConfirmDialog, setShowConfirmDialog] = React.useState(false);
   const [pendingUpgrade, setPendingUpgrade] = React.useState<{
@@ -309,7 +338,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
       return;
     }
 
-    if (!showOffers || capturedPricingCtaImpressionRef.current) {
+    if (capturedPricingCtaImpressionRef.current) {
       return;
     }
     capturedPricingCtaImpressionRef.current = true;
@@ -326,7 +355,6 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     context?.reason,
     context?.source,
     isOpen,
-    showOffers,
     subscription,
   ]);
 
@@ -361,8 +389,11 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
             limit_type: context?.limitType,
           },
         );
-        if (result === "pricing_offer_changed") entryOffer.retry();
-        // Don't close dialog on success - let the redirect happen
+        // Desktop opens checkout in the system browser and stays on the page;
+        // close the dialog so the workspace remains usable while paying.
+        if (result?.openedInBrowser) {
+          onClose();
+        }
       } catch (error) {
         console.error("Upgrade failed:", error);
       }
@@ -637,6 +668,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
       <UpgradeConfirmationDialog
         isOpen={showConfirmDialog}
         onClose={handleCloseConfirmDialog}
+        onExternalCheckoutOpened={onClose}
         planName={pendingUpgrade?.planName || ""}
         price={pendingUpgrade?.price || 0}
         targetPlan={pendingUpgrade?.plan || ""}
@@ -727,159 +759,127 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
                     onCheck={checkBilling}
                   />
                 )}
-                {billingBlocked && !billing.isLoading && (
+                {hasBillingIssue && !billing.isLoading && (
                   <p className="mt-3 text-sm text-muted-foreground">
                     Resolve your billing issue before changing plans.
                   </p>
                 )}
-              </div>
-            )}
-            {offerPending && (
-              <p
-                role="status"
-                className="text-center text-sm text-muted-foreground"
-              >
-                Loading plans…
-              </p>
-            )}
-            {entryOffer.failed && (
-              <div
-                role="status"
-                className="mx-auto max-w-lg text-center text-sm"
-              >
-                <p>Pricing is temporarily unavailable.</p>
-                <Button
-                  variant="outline"
-                  className="mt-3"
-                  onClick={entryOffer.retry}
-                >
-                  Try again
-                </Button>
-              </div>
-            )}
-            {showOffers && (
-              <div
-                className={cn(
-                  "mx-auto grid w-full max-w-[88rem] grid-cols-1 gap-6 md:grid-cols-2",
-                  showFreePlan
-                    ? proPlusEntry
-                      ? "xl:grid-cols-3"
-                      : "xl:grid-cols-4"
-                    : proPlusEntry
-                      ? "max-w-4xl"
-                      : "xl:grid-cols-3",
-                )}
-              >
-                {showFreePlan && (
-                  <PlanCard
-                    planName="Free"
-                    price={0}
-                    description="Try HackerAI"
-                    features={freeFeatures}
-                    buttonText={freeButtonConfig.text}
-                    buttonVariant={freeButtonConfig.variant}
-                    buttonClassName={freeButtonConfig.className}
-                    onButtonClick={freeButtonConfig.onClick}
-                    isButtonDisabled={freeButtonConfig.disabled}
-                    customClassName="order-2 md:order-none"
-                    featureHeader={PLAN_HEADERS.free}
+                {authRecoveryScope && (
+                  <CheckoutAuthRecoveryOffer
+                    key={authRecoveryScope}
+                    hasBillingAccount={Boolean(
+                      billing.data?.billingAccountAvailable,
+                    )}
+                    busy={upgradeLoading}
+                    onContinue={continueAuthRecovery}
                   />
                 )}
-
-                {!proPlusEntry && (
-                  <PlanCard
-                    planName="Pro"
-                    price={isYearly ? PRICING.pro.yearly : PRICING.pro.monthly}
-                    description={
-                      pricingIntentCopy?.proDescription ??
-                      "For everyday productivity"
-                    }
-                    features={proFeatures}
-                    buttonText={proButtonConfig.text}
-                    buttonVariant={proButtonConfig.variant}
-                    buttonClassName={proButtonConfig.className}
-                    onButtonClick={proButtonConfig.onClick}
-                    isButtonDisabled={proButtonConfig.disabled}
-                    isButtonLoading={proButtonConfig.loading}
-                    customClassName={
-                      !hasSubscription ? "order-1 md:order-none" : ""
-                    }
-                    featureHeader={PLAN_HEADERS.pro}
-                  />
-                )}
-
-                <PlanCard
-                  planName="Pro+"
-                  price={
-                    isYearly
-                      ? PRICING["pro-plus"].yearly
-                      : PRICING["pro-plus"].monthly
-                  }
-                  description={
-                    proPlusEntry
-                      ? (pricingIntentCopy?.proDescription ??
-                        "For everyday security work")
-                      : (pricingIntentCopy?.proPlusDescription ??
-                        "For power users who need more")
-                  }
-                  features={
-                    proPlusEntry ? proPlusEntryFeatures : proPlusFeatures
-                  }
-                  buttonText={
-                    proPlusEntry
-                      ? context?.source === "agent_mode_gate"
-                        ? "Use cloud Agent"
-                        : context?.source === "regional_subscription_first"
-                          ? "Subscribe to Pro+"
-                          : "Get Pro+"
-                      : proPlusButtonConfig.text
-                  }
-                  buttonVariant={proPlusButtonConfig.variant}
-                  buttonClassName={proPlusButtonConfig.className}
-                  onButtonClick={proPlusButtonConfig.onClick}
-                  isButtonDisabled={proPlusButtonConfig.disabled}
-                  isButtonLoading={proPlusButtonConfig.loading}
-                  customClassName={cn(
-                    "border-[#CFCEFC] bg-[#F5F5FF] dark:bg-[#282841] dark:border-[#484777] md:order-none",
-                    proPlusEntry ? "order-1" : "order-3",
-                  )}
-                  badgeText="RECOMMENDED"
-                  featureHeader={
-                    proPlusEntry ? PLAN_HEADERS.pro : PLAN_HEADERS["pro-plus"]
-                  }
-                />
-
-                <PlanCard
-                  planName="Ultra"
-                  price={
-                    isYearly ? PRICING.ultra.yearly : PRICING.ultra.monthly
-                  }
-                  description={
-                    pricingIntentCopy?.ultraDescription ??
-                    "Get the most out of HackerAI"
-                  }
-                  features={
-                    proPlusEntry ? ultraWithProPlusEntryFeatures : ultraFeatures
-                  }
-                  buttonText={ultraButtonConfig.text}
-                  buttonVariant={
-                    proPlusEntry ? "secondary" : ultraButtonConfig.variant
-                  }
-                  buttonClassName={
-                    proPlusEntry ? undefined : ultraButtonConfig.className
-                  }
-                  onButtonClick={ultraButtonConfig.onClick}
-                  isButtonDisabled={ultraButtonConfig.disabled}
-                  isButtonLoading={ultraButtonConfig.loading}
-                  customClassName="order-4 md:order-none"
-                  featureHeader={
-                    proPlusEntry
-                      ? "Everything in Pro+, plus:"
-                      : PLAN_HEADERS.ultra
-                  }
-                />
               </div>
             )}
+            <div
+              className={cn(
+                "mx-auto grid w-full max-w-[88rem] grid-cols-1 gap-6 md:grid-cols-2",
+                showFreePlan ? "xl:grid-cols-4" : "xl:grid-cols-3",
+              )}
+            >
+              {showFreePlan && (
+                <PlanCard
+                  planName="Free"
+                  price={0}
+                  description="Try HackerAI"
+                  features={freeFeatures}
+                  buttonText={freeButtonConfig.text}
+                  buttonVariant={freeButtonConfig.variant}
+                  buttonClassName={freeButtonConfig.className}
+                  onButtonClick={freeButtonConfig.onClick}
+                  isButtonDisabled={freeButtonConfig.disabled}
+                  customClassName="order-2 md:order-none"
+                  featureHeader={PLAN_HEADERS.free}
+                />
+              )}
+
+              <PlanCard
+                planName="Pro"
+                price={isYearly ? PRICING.pro.yearly : PRICING.pro.monthly}
+                billingNote={
+                  isYearly
+                    ? `$${(PRICING.pro.yearly * 12).toLocaleString("en-US")} billed yearly · $${PRICING.pro.monthly}/mo if billed monthly`
+                    : !hasSubscription
+                      ? `Billed monthly · $${PRICING.pro.yearly}/mo if billed yearly`
+                      : "Billed monthly"
+                }
+                description={
+                  pricingIntentCopy?.proDescription ??
+                  "For everyday productivity"
+                }
+                features={proFeatures}
+                buttonText={proButtonConfig.text}
+                buttonVariant={proButtonConfig.variant}
+                buttonClassName={proButtonConfig.className}
+                onButtonClick={proButtonConfig.onClick}
+                isButtonDisabled={proButtonConfig.disabled}
+                isButtonLoading={proButtonConfig.loading}
+                customClassName={
+                  !hasSubscription ? "order-1 md:order-none" : ""
+                }
+                featureHeader={PLAN_HEADERS.pro}
+              />
+
+              <PlanCard
+                planName="Pro+"
+                price={
+                  isYearly
+                    ? PRICING["pro-plus"].yearly
+                    : PRICING["pro-plus"].monthly
+                }
+                billingNote={
+                  isYearly
+                    ? `$${(PRICING["pro-plus"].yearly * 12).toLocaleString("en-US")} billed yearly · $${PRICING["pro-plus"].monthly}/mo if billed monthly`
+                    : !hasSubscription
+                      ? `Billed monthly · $${PRICING["pro-plus"].yearly}/mo if billed yearly`
+                      : "Billed monthly"
+                }
+                description={
+                  pricingIntentCopy?.proPlusDescription ??
+                  "For power users who need more"
+                }
+                features={proPlusFeatures}
+                buttonText={proPlusButtonConfig.text}
+                buttonVariant={proPlusButtonConfig.variant}
+                buttonClassName={proPlusButtonConfig.className}
+                onButtonClick={proPlusButtonConfig.onClick}
+                isButtonDisabled={proPlusButtonConfig.disabled}
+                isButtonLoading={proPlusButtonConfig.loading}
+                customClassName="order-3 border-[#CFCEFC] bg-[#F5F5FF] dark:bg-[#282841] dark:border-[#484777] md:order-none"
+                badgeText="RECOMMENDED"
+                featureHeader={PLAN_HEADERS["pro-plus"]}
+              />
+
+              <PlanCard
+                planName="Ultra"
+                price={isYearly ? PRICING.ultra.yearly : PRICING.ultra.monthly}
+                billingNote={
+                  isYearly
+                    ? `$${(PRICING.ultra.yearly * 12).toLocaleString("en-US")} billed yearly · $${PRICING.ultra.monthly}/mo if billed monthly`
+                    : !hasSubscription
+                      ? `Billed monthly · $${PRICING.ultra.yearly}/mo if billed yearly`
+                      : "Billed monthly"
+                }
+                description={
+                  pricingIntentCopy?.ultraDescription ??
+                  "Get the most out of HackerAI"
+                }
+                features={ultraFeatures}
+                buttonText={ultraButtonConfig.text}
+                buttonVariant={ultraButtonConfig.variant}
+                buttonClassName={ultraButtonConfig.className}
+                onButtonClick={ultraButtonConfig.onClick}
+                isButtonDisabled={ultraButtonConfig.disabled}
+                isButtonLoading={ultraButtonConfig.loading}
+                customClassName="order-4 md:order-none"
+                featureHeader={PLAN_HEADERS.ultra}
+              />
+            </div>
 
             {!hasSubscription && (
               <div className="mt-8 flex justify-center">

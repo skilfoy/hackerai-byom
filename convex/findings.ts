@@ -1,3 +1,4 @@
+import { MAX_SEARCH_LENGTH, normalizeSearchText } from "./lib/searchText";
 import {
   FINDING_DEDUPE_GROUP_LIMIT,
   FINDING_DEDUPE_GROUP_MAX_BYTES,
@@ -35,7 +36,6 @@ import {
 } from "../lib/findings/validation";
 import {
   deriveFindingCategory,
-  FINDING_CATEGORIES,
   FINDING_CATEGORY_LABELS,
   type FindingCategory,
 } from "../lib/findings/category";
@@ -46,7 +46,6 @@ import {
 import { getFindingDisposition } from "../lib/findings/disposition";
 import type { Doc } from "./_generated/dataModel";
 
-const MAX_SEARCH_LENGTH = 200;
 const MAX_FINDING_SOURCE_CHATS = 500;
 // Count reads stay well inside one query's read budget. The row bound is also
 // below the search index's maximum result set.
@@ -97,6 +96,7 @@ const findingClosureReasonArgValidator = v.union(
   v.literal("already_fixed"),
   v.literal("wont_fix"),
   v.literal("false_positive"),
+  v.literal("out_of_scope"),
 );
 
 type FindingReadCtx = Pick<QueryCtx, "db">;
@@ -887,7 +887,7 @@ export const listFindings = query({
           "Choose a project or source chat filter, not both",
         );
     }
-    const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
+    const search = normalizeSearchText(args.search);
     let result: PaginationResult<Doc<"findings">>;
 
     if (search) {
@@ -912,21 +912,51 @@ export const listFindings = query({
         .paginate(args.paginationOpts);
     }
 
-    const summaries = await Promise.all(
-      result.page.map(async (finding) => {
-        const chat = await getChat(ctx, finding.chat_id);
+    const uniqueChatIds = Array.from(
+      new Set(result.page.map((finding) => finding.chat_id)),
+    );
+    let summaries: Array<ReturnType<typeof toFindingSummary> | null>;
+
+    if (args.projectId) {
+      const chatsById = new Map(
+        await Promise.all(
+          uniqueChatIds.map(
+            async (chatId) => [chatId, await getChat(ctx, chatId)] as const,
+          ),
+        ),
+      );
+      summaries = result.page.map((finding) => {
+        const chat = chatsById.get(finding.chat_id);
         // Membership synchronization is batched. Never show a stale old-project
         // result while a move/detach is still catching up.
         if (
-          args.projectId &&
-          (!chat ||
-            chat.project_id !== args.projectId ||
-            chat.user_id !== identity.subject)
-        )
+          !chat ||
+          chat.project_id !== args.projectId ||
+          chat.user_id !== identity.subject
+        ) {
           return null;
-        return toFindingSummary(finding, chat?.title ?? "Deleted chat");
-      }),
-    );
+        }
+        return toFindingSummary(finding, chat.title);
+      });
+    } else {
+      // Read synced chat titles from compact finding_sources rows so
+      // listFindings avoids subscribing to full chats docs on every page.
+      const sourcesByChatId = new Map(
+        await Promise.all(
+          uniqueChatIds.map(
+            async (chatId) =>
+              [
+                chatId,
+                await getFindingSource(ctx, identity.subject, chatId),
+              ] as const,
+          ),
+        ),
+      );
+      summaries = result.page.map((finding) => {
+        const source = sourcesByChatId.get(finding.chat_id);
+        return toFindingSummary(finding, source?.chat_title ?? "Deleted chat");
+      });
+    }
 
     // Keep splitCursor and pageStatus with the cursors: usePaginatedQuery
     // splits a page that outgrew its read budget only when it is told to.
@@ -985,7 +1015,7 @@ export const getFindingCounts = query({
       )
         return counts;
     }
-    const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
+    const search = normalizeSearchText(args.search);
     // The default list order (best matches for a search, otherwise newest
     // first), so a truncated count covers the findings that list shows first.
     const findings = search
@@ -1135,6 +1165,11 @@ export const deleteFinding = mutation({
       findingId: finding.finding_id,
       userId: identity.subject,
     });
+    await ctx.scheduler.runAfter(
+      0,
+      internal.findingBountyReports.deleteForFinding,
+      { findingId: finding.finding_id, userId: identity.subject },
+    );
 
     const source = await getFindingSource(
       ctx,
@@ -1382,11 +1417,15 @@ export const listReportsForBackend = query({
     try {
       page = await reportQuery.paginate(args.paginationOpts);
     } catch (error) {
-      // A malformed model-supplied cursor needs a new first-page request, not a retry.
+      // Only a rejected continuation should ask the Agent to restart pagination.
       if (
         args.paginationOpts.cursor !== null &&
-        error instanceof Error &&
-        error.message === "Failed to parse cursor"
+        ((error instanceof Error &&
+          error.message === "Failed to parse cursor") ||
+          (error instanceof ConvexError &&
+            typeof error.data === "object" &&
+            error.data?.isConvexSystemError === true &&
+            error.data.paginationError === "InvalidCursor"))
       ) {
         return {
           success: false as const,

@@ -56,6 +56,7 @@ import {
   isSameLocalMachine,
   LOCAL_SANDBOX_PRESENCE_GRACE_MS,
 } from "../hybrid-sandbox-manager";
+import { LOCAL_SANDBOX_RETIRE_AFTER_MS } from "@/lib/centrifugo/presence";
 import {
   assertAgentApprovalSandboxIdentity,
   assertLocalSandboxFallbackAllowed,
@@ -71,6 +72,7 @@ import {
   presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
 import type { ConnectionInfo } from "../sandbox-types";
+import { agentFailureCategory } from "@/lib/analytics/agent-run-reporting";
 import { ChatSDKError } from "@/lib/errors";
 import { serializeChatSDKErrorForStream } from "@/lib/errors";
 import { selectedComputerFailureDiagnostics } from "@/lib/sandbox/selected-computer-diagnostics";
@@ -149,6 +151,51 @@ describe("filterConnectionsByPresence", () => {
     expect(result.availableConnections).toEqual([live]);
     expect(result.staleConnections).toEqual([stale]);
   });
+
+  it("retires a stale connection only once no run can still be waiting for it", () => {
+    const now = 1_000_000;
+    const waitable = makeConnection({
+      connectionId: "conn-waitable",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS,
+    });
+    const abandoned = makeConnection({
+      connectionId: "conn-abandoned",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1,
+    });
+
+    const result = filterConnectionsByPresence(
+      [waitable, abandoned],
+      new Set(),
+      now,
+    );
+
+    expect(result.availableConnections).toEqual([]);
+    expect(result.staleConnections).toEqual([waitable, abandoned]);
+    expect(result.retiredConnections).toEqual([abandoned]);
+  });
+
+  it("keeps the run's watched connection for its watcher to recover or end", () => {
+    const now = 1_000_000;
+    const watched = makeConnection({
+      connectionId: "conn-watched",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1,
+    });
+    const other = makeConnection({
+      connectionId: "conn-other",
+      lastSeen: now - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1,
+    });
+
+    const result = filterConnectionsByPresence(
+      [watched, other],
+      new Set(),
+      now,
+      { watchedConnectionId: "conn-watched" },
+    );
+
+    expect(result.availableConnections).toEqual([watched]);
+    expect(result.staleConnections).toEqual([other]);
+    expect(result.retiredConnections).toEqual([other]);
+  });
 });
 
 describe("stable environment acquisition", () => {
@@ -180,15 +227,24 @@ describe("stable environment acquisition", () => {
         }),
       ]);
       try {
-        await expect(
-          manager.getSandboxContextForPrompt(),
-        ).rejects.toMatchObject({
+        const failure = await manager
+          .getSandboxContextForPrompt()
+          .catch((error: unknown) => error);
+        if (!(failure instanceof ChatSDKError))
+          throw new Error("Expected Desktop file probe rejection");
+        expect(failure).toMatchObject({
           type: "bad_request",
           surface: "sandbox",
           message: expect.stringContaining(
             "Desktop file access could not be verified",
           ),
         });
+        expect(serializeChatSDKErrorForStream(failure)).toEqual(
+          serializeChatSDKErrorForStream(
+            new ChatSDKError("bad_request:sandbox", failure.message),
+          ),
+        );
+        expect(agentFailureCategory(failure)).toBe("desktop_file_probe_failed");
         expect(setSandbox).not.toHaveBeenCalled();
         expect(close).toHaveBeenCalledTimes(1);
         expect(sandboxApi.connect).not.toHaveBeenCalled();
@@ -1900,6 +1956,220 @@ describe("selected-computer failure diagnostics", () => {
       });
     },
   );
+
+  describe("stale legacy session host kind", () => {
+    const legacyId = "00000000-0000-4000-8000-000000000906";
+    const HOST_KEY = "selected_computer_stale_host_v1";
+
+    beforeEach(() => {
+      // Reliable presence with no online clients: only lastSeen decides.
+      process.env.CENTRIFUGO_WS_URL = "ws://relay.test";
+      process.env.CENTRIFUGO_TOKEN_SECRET = "test-secret";
+      const sub = Object.assign(new EventEmitter(), {
+        subscribe() {
+          queueMicrotask(() => sub.emit("subscribed"));
+        },
+        unsubscribe: jest.fn(),
+        presence: jest.fn(async () => ({ clients: {} })),
+      });
+      jest
+        .spyOn(Centrifuge.prototype, "newSubscription")
+        .mockReturnValue(sub as any);
+      jest.spyOn(Centrifuge.prototype, "connect").mockImplementation(() => {});
+      jest
+        .spyOn(Centrifuge.prototype, "disconnect")
+        .mockImplementation(() => {});
+    });
+
+    const staleLegacy = (overrides: Partial<ConnectionInfo> = {}) =>
+      makeConnection({ connectionId: legacyId, lastSeen: 1, ...overrides });
+
+    /** Drive the real manager's prompt-context lookup to its offline failure. */
+    async function promptContextFailure(
+      stored: ConnectionInfo[],
+      { preference = legacyId, resolvedTo = preference } = {},
+    ) {
+      mockConvexQuery.mockImplementation(
+        async (_ref: unknown, args: Record<string, unknown>) =>
+          "preference" in args ? resolvedTo : stored,
+      );
+      const manager = new HybridSandboxManager(
+        "user",
+        jest.fn(),
+        preference,
+        "key",
+      );
+      const error = await manager
+        .getSandboxContextForPrompt()
+        .catch((error) => error);
+      expect(error).toBeInstanceOf(ChatSDKError);
+      expect(error.metadata).toBeUndefined();
+      const wire = serializeChatSDKErrorForStream(error);
+      expect(wire).not.toContain("selected_computer_");
+      expect(wire).not.toContain("stale_host");
+      expect(JSON.stringify(error)).not.toContain("stale_host");
+      const diagnostics = selectedComputerFailureDiagnostics(error);
+      expect(diagnostics).toBeDefined();
+      return diagnostics!;
+    }
+
+    it.each([
+      [true, "desktop"],
+      [false, "non_desktop"],
+    ] as const)(
+      "records the exact stale legacy connection's isDesktop=%s as %s",
+      async (isDesktop, hostKind) => {
+        const diagnostics = await promptContextFailure([
+          staleLegacy({ isDesktop }),
+        ]);
+        expect(diagnostics).toEqual({
+          selected_computer_diagnostic_version: 1,
+          selected_computer_failure_phase: "prompt_context",
+          selected_computer_requested_kind: "legacy_session",
+          selected_computer_resolved_kind: "legacy_session",
+          selected_computer_registry_match: true,
+          selected_computer_quarantined_match: false,
+          selected_computer_stale_match: true,
+          selected_computer_other_available: false,
+          selected_computer_presence: "reliable",
+          [HOST_KEY]: hostKind,
+        });
+      },
+    );
+
+    it.each([
+      [true, "desktop"],
+      [false, "non_desktop"],
+    ] as const)(
+      "takes the kind from the selected host, not a different available host (selected isDesktop=%s)",
+      async (isDesktop, hostKind) => {
+        const diagnostics = await promptContextFailure([
+          staleLegacy({ isDesktop }),
+          makeConnection({
+            connectionId: "conn-other-available",
+            environmentId: "private-other",
+            isDesktop: !isDesktop,
+            lastSeen: Date.now(),
+          }),
+        ]);
+        expect(diagnostics).toMatchObject({
+          selected_computer_resolved_kind: "legacy_session",
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_other_available: true,
+          selected_computer_presence: "reliable",
+          [HOST_KEY]: hostKind,
+        });
+      },
+    );
+
+    it.each([
+      ["missing", undefined],
+      ["null", null],
+    ])(
+      "never infers a host kind when isDesktop is %s",
+      async (_label, isDesktop) => {
+        const connection = staleLegacy();
+        if (isDesktop === undefined) delete connection.isDesktop;
+        else (connection as { isDesktop: unknown }).isDesktop = isDesktop;
+        const diagnostics = await promptContextFailure([connection]);
+        expect(diagnostics).toMatchObject({
+          selected_computer_resolved_kind: "legacy_session",
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_presence: "reliable",
+        });
+        expect(diagnostics).not.toHaveProperty(HOST_KEY);
+      },
+    );
+
+    it.each([
+      [true, false],
+      [true, true],
+      [false, false],
+    ])(
+      "omits the host kind when several stored rows match (isDesktop %s and %s)",
+      async (first, second) => {
+        const diagnostics = await promptContextFailure([
+          staleLegacy({ isDesktop: first, createdAt: 1 }),
+          staleLegacy({ isDesktop: second, createdAt: 2 }),
+        ]);
+        expect(diagnostics).toMatchObject({
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_presence: "reliable",
+        });
+        expect(diagnostics).not.toHaveProperty(HOST_KEY);
+      },
+    );
+
+    it("omits the host kind when the legacy preference resolves to an environment", async () => {
+      const diagnostics = await promptContextFailure(
+        [
+          makeConnection({
+            connectionId: legacyId,
+            environmentId: "private-selected",
+            isDesktop: true,
+            lastSeen: 1,
+          }),
+        ],
+        { resolvedTo: "desktop-environment:private-selected" },
+      );
+      expect(diagnostics).toMatchObject({
+        selected_computer_requested_kind: "legacy_session",
+        selected_computer_resolved_kind: "desktop_environment",
+        selected_computer_registry_match: true,
+        selected_computer_stale_match: true,
+        selected_computer_presence: "reliable",
+      });
+      expect(diagnostics).not.toHaveProperty(HOST_KEY);
+    });
+
+    it("omits the host kind when no stored row matches the legacy session", async () => {
+      const diagnostics = await promptContextFailure([
+        makeConnection({
+          connectionId: "conn-unrelated-stale",
+          isDesktop: true,
+          lastSeen: 1,
+        }),
+      ]);
+      expect(diagnostics).toMatchObject({
+        selected_computer_resolved_kind: "legacy_session",
+        selected_computer_registry_match: false,
+        selected_computer_stale_match: false,
+        selected_computer_presence: "reliable",
+      });
+      expect(diagnostics).not.toHaveProperty(HOST_KEY);
+    });
+
+    it.each([
+      ["desktop-environment:private-selected", "desktop_environment"],
+      ["desktop", "desktop_alias"],
+    ])(
+      "omits the host kind for a stale non-legacy %s selection",
+      async (preference, kind) => {
+        const diagnostics = await promptContextFailure(
+          [
+            makeConnection({
+              connectionId: "conn-selected",
+              environmentId: "private-selected",
+              isDesktop: true,
+              lastSeen: 1,
+            }),
+          ],
+          { preference },
+        );
+        expect(diagnostics).toMatchObject({
+          selected_computer_requested_kind: kind,
+          selected_computer_resolved_kind: kind,
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_presence: "reliable",
+        });
+        expect(diagnostics).not.toHaveProperty(HOST_KEY);
+      },
+    );
+  });
 });
 
 describe("Agent connection interruption", () => {
@@ -1919,6 +2189,54 @@ describe("Agent connection interruption", () => {
     if (priorSecret === undefined) delete process.env.CENTRIFUGO_TOKEN_SECRET;
     else process.env.CENTRIFUGO_TOKEN_SECRET = priorSecret;
   });
+  it("never sweeps or drops the connection its own run is waiting for", async () => {
+    const manager = new HybridSandboxManager(
+      "u",
+      jest.fn(),
+      "desktop-environment:machine",
+      "key",
+      null,
+      "pro",
+    );
+    const stop = manager.stopOnLocalDisconnect(jest.fn());
+    const watched = makeConnection({
+      connectionId: "conn-watched",
+      environmentId: "machine",
+      isDesktop: true,
+      capabilities: { commands: true, pty: true, files: true },
+    });
+    const list = jest
+      .spyOn(manager, "listConnections")
+      .mockResolvedValue([watched]);
+    await manager.getSandboxContextForPrompt();
+    list.mockRestore();
+
+    // The host has been silent past the retirement age and is absent from presence.
+    const sub = Object.assign(new EventEmitter(), {
+      subscribe() {
+        queueMicrotask(() => sub.emit("subscribed"));
+      },
+      unsubscribe: jest.fn(),
+      presence: jest.fn(async () => ({ clients: {} })),
+    });
+    jest
+      .spyOn(Centrifuge.prototype, "newSubscription")
+      .mockReturnValue(sub as any);
+    jest.spyOn(Centrifuge.prototype, "connect").mockImplementation(() => {});
+    jest.spyOn(Centrifuge.prototype, "disconnect").mockImplementation(() => {});
+    mockConvexQuery.mockResolvedValue([
+      { ...watched, lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1 },
+    ]);
+    mockConvexMutation.mockClear();
+
+    const connections = await manager.listConnections();
+
+    expect(sub.presence).toHaveBeenCalledTimes(1);
+    expect(connections.map((c) => c.connectionId)).toEqual(["conn-watched"]);
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    stop();
+  });
+
   it.each(["prompt", "acquisition"])(
     "keeps an initially offline computer on reconnect-required recovery during %s",
     async (phase) => {
@@ -2014,6 +2332,7 @@ describe("Agent connection interruption", () => {
     type WatchOptions = {
       connectionId: string;
       desktopSession?: {
+        pageReplaced?(): Promise<boolean>;
         publishedCommands(): readonly { commandId: string }[];
       };
     };
@@ -2026,7 +2345,7 @@ describe("Agent connection interruption", () => {
       };
       return { options: call[0], watch: result };
     };
-    const acquire = async (isDesktop: boolean) => {
+    const acquire = async (isDesktop: boolean, sessionRecovery = false) => {
       const manager = new HybridSandboxManager(
         "u",
         jest.fn(),
@@ -2048,6 +2367,7 @@ describe("Agent connection interruption", () => {
             pty: true,
             files: true,
             operationChannels: true,
+            ...(sessionRecovery && { sessionRecovery: true }),
           },
         }),
       ]);
@@ -2056,7 +2376,21 @@ describe("Agent connection interruption", () => {
       return { manager, onLost, dispose, list, gate, sandbox };
     };
 
-    it("lets only a Desktop host reconcile, and gates its sandbox's publications by the run's watch", async () => {
+    it("checks the watched Desktop registration for replacement", async () => {
+      const { dispose } = await acquire(true);
+      mockConvexQuery.mockResolvedValueOnce(true);
+      await expect(
+        lastWatch().options.desktopSession!.pageReplaced!(),
+      ).resolves.toBe(true);
+      expect(mockConvexQuery).toHaveBeenLastCalledWith(expect.anything(), {
+        serviceKey: "key",
+        userId: "u",
+        connectionId: "selected",
+      });
+      dispose();
+    });
+
+    it("lets a Desktop host reconcile, and gates its sandbox's publications by the run's watch", async () => {
       const { dispose, gate, sandbox } = await acquire(true);
       const { options, watch } = lastWatch();
       expect(options.connectionId).toBe("selected");
@@ -2079,9 +2413,26 @@ describe("Agent connection interruption", () => {
       expect(gate).toHaveBeenLastCalledWith(watch);
     });
 
-    it("keeps fail-closed departure for a CLI host", async () => {
+    it("keeps fail-closed departure for a CLI host that cannot prove its session", async () => {
       const { dispose } = await acquire(false);
       expect(lastWatch().options.desktopSession).toBeUndefined();
+      dispose();
+    });
+
+    it("lets a CLI host that advertises session recovery reconcile like Desktop", async () => {
+      const { dispose, sandbox } = await acquire(false, true);
+      expect(lastWatch().options.desktopSession!.pageReplaced).toBeUndefined();
+      const inFlight = {
+        commandId: "running",
+        outputComplete: () => false,
+        resumeOutput: () => {},
+      };
+      jest
+        .spyOn(sandbox as CentrifugoSandbox, "getPublishedCommands")
+        .mockReturnValue([inFlight]);
+      expect(lastWatch().options.desktopSession!.publishedCommands()).toEqual([
+        inFlight,
+      ]);
       dispose();
     });
 
@@ -2378,5 +2729,68 @@ describe("HybridSandboxManager cached cloud re-check", () => {
     } finally {
       check.mockRestore();
     }
+  });
+});
+
+describe("a run pinned to its admitted connection", () => {
+  const environmentConnection = (connectionId: string, createdAt: number) =>
+    makeConnection({
+      connectionId,
+      name: connectionId,
+      isDesktop: true,
+      environmentId: "env-1",
+      createdAt,
+      osInfo: {
+        platform: "darwin",
+        arch: "arm64",
+        release: "25.0",
+        hostname: connectionId,
+      },
+      capabilities: { commands: true, pty: true, files: true },
+    });
+  // The connection an automatic continuation was admitted for, and a newer
+  // registration of the same computer (for example another sign-in session).
+  const admitted = environmentConnection("conn-admitted", 1);
+  const newer = environmentConnection("conn-newer", 2);
+  const manager = (pin?: { connectionId: string | null }) =>
+    new HybridSandboxManager(
+      "user-1",
+      jest.fn(),
+      "desktop-environment:env-1",
+      "service-key",
+      null,
+      "pro",
+      undefined,
+      undefined,
+      "run-1",
+      "chat-1",
+      undefined,
+      pin,
+    );
+
+  beforeEach(() => mockConvexQuery.mockReset());
+
+  it("uses that exact connection, while an unpinned run uses the environment's newest", async () => {
+    mockConvexQuery.mockResolvedValue([admitted, newer]);
+
+    await expect(
+      manager({ connectionId: "conn-admitted" }).getSandboxContextForPrompt(),
+    ).resolves.toContain("Hostname: conn-admitted");
+    await expect(manager().getSandboxContextForPrompt()).resolves.toContain(
+      "Hostname: conn-newer",
+    );
+  });
+
+  it.each([
+    ["its admitted connection is gone", "conn-admitted"],
+    ["no connection was admitted", null],
+  ] as const)("fails closed when %s", async (_case, connectionId) => {
+    mockConvexQuery.mockResolvedValue([newer]);
+    const pinned = manager({ connectionId });
+
+    await expect(pinned.getSandboxContextForPrompt()).rejects.toBeInstanceOf(
+      ChatSDKError,
+    );
+    await expect(pinned.listConnections()).resolves.toEqual([]);
   });
 });

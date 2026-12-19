@@ -6,7 +6,11 @@ import {
   renderHook,
   screen,
 } from "@testing-library/react";
-import { useAction } from "convex/react";
+import {
+  resetMockConvexAuth,
+  setMockConvexAuth,
+  useAction,
+} from "convex/react";
 import type { ComponentProps } from "react";
 import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
 import { useFileUrlCache } from "@/app/hooks/useFileUrlCache";
@@ -40,7 +44,11 @@ describe("FilePartRenderer", () => {
   function renderWithCache(
     part: ComponentProps<typeof FilePartRenderer>["part"],
   ) {
-    return render(
+    return render(withCache(part));
+  }
+
+  function withCache(part: ComponentProps<typeof FilePartRenderer>["part"]) {
+    return (
       <FileUrlCacheProvider
         getCachedUrl={(fileId) => cache.get(fileId) ?? null}
         setCachedUrl={(fileId, url) => cache.set(fileId, url)}
@@ -51,7 +59,7 @@ describe("FilePartRenderer", () => {
           messageId="message-1"
           totalFileParts={1}
         />
-      </FileUrlCacheProvider>,
+      </FileUrlCacheProvider>
     );
   }
 
@@ -129,6 +137,7 @@ describe("FilePartRenderer", () => {
 
     afterEach(() => {
       global.fetch = originalFetch;
+      resetMockConvexAuth();
       jest.restoreAllMocks();
     });
 
@@ -222,6 +231,43 @@ describe("FilePartRenderer", () => {
       ).not.toBeInTheDocument();
     });
 
+    it("keeps a stored file's card usable while the session loads", async () => {
+      setMockConvexAuth({ isLoading: true });
+      renderWithCache(part);
+
+      await clickDownload();
+
+      expect(mockGetFileUrlAction).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith(
+        "Reconnecting. Try the download again in a moment.",
+      );
+      expect(
+        screen.queryByText("Failed to get download URL"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Download report.txt" }),
+      ).toBeEnabled();
+    });
+
+    it.each([
+      { name: "a cached URL", cached: true, fileId: part.fileId },
+      { name: "a direct URL", cached: false, fileId: undefined },
+    ])(
+      "downloads $name while the session loads",
+      async ({ cached, fileId }) => {
+        if (cached) cache.set("file-1", freshUrl);
+        setMockConvexAuth({ isLoading: true });
+        renderWithCache({ ...part, fileId });
+
+        await clickDownload();
+
+        expect(mockGetFileUrlAction).not.toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledWith(cached ? freshUrl : oldUrl);
+        expect(startBlobDownload).toHaveBeenCalledWith(blob, "report.txt");
+      },
+    );
+
     it("downloads a stored DNG original through the file card without fetching an inline preview", async () => {
       const original = new Blob(["raw sensor bytes"], {
         type: "image/x-adobe-dng",
@@ -271,6 +317,98 @@ describe("FilePartRenderer", () => {
       expect(fetchMock).toHaveBeenCalledWith(freshUrl);
       expect(fetchMock).not.toHaveBeenCalledWith(oldUrl);
       expect(startBlobDownload).toHaveBeenCalledWith(blob, "report.txt");
+    });
+
+    it.each([
+      { source: "a stored", fileId: part.fileId, url: undefined },
+      { source: "a direct", fileId: undefined, url: oldUrl },
+    ])(
+      "keeps $source image downloadable through its file card when it fails to load",
+      async ({ fileId, url }) => {
+        if (fileId) cache.set(fileId, oldUrl);
+        renderWithCache({
+          fileId,
+          url,
+          name: "capture.png",
+          mediaType: "image/png",
+        });
+
+        fireEvent.error(await screen.findByAltText("capture.png"));
+
+        expect(screen.queryByRole("img")).not.toBeInTheDocument();
+        expect(screen.getByText("Document")).toBeInTheDocument();
+        await act(async () => {
+          fireEvent.click(
+            screen.getByRole("button", { name: "Download capture.png" }),
+          );
+        });
+        expect(fetchMock).toHaveBeenCalledWith(oldUrl);
+        expect(startBlobDownload).toHaveBeenCalledWith(blob, "capture.png");
+      },
+    );
+
+    it("shows a replacement URL inline again after an image failure", async () => {
+      const image = { name: "capture.png", mediaType: "image/png" };
+      const { rerender } = renderWithCache({ ...image, url: oldUrl });
+      fireEvent.error(screen.getByAltText("capture.png"));
+      expect(
+        screen.getByRole("button", { name: "Download capture.png" }),
+      ).toBeInTheDocument();
+
+      rerender(withCache({ ...image, url: freshUrl }));
+
+      expect(await screen.findByAltText("capture.png")).toHaveAttribute(
+        "src",
+        freshUrl,
+      );
+      expect(
+        screen.queryByRole("button", { name: "Download capture.png" }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("does not spin a loader icon while an off-screen image placeholder is deferred", () => {
+      let observerCallback: IntersectionObserverCallback | undefined;
+      const OriginalIntersectionObserver = globalThis.IntersectionObserver;
+      class MockIntersectionObserver implements IntersectionObserver {
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [];
+        constructor(callback: IntersectionObserverCallback) {
+          observerCallback = callback;
+        }
+        disconnect() {}
+        observe() {}
+        takeRecords(): IntersectionObserverEntry[] {
+          return [];
+        }
+        unobserve() {}
+      }
+      globalThis.IntersectionObserver = MockIntersectionObserver;
+
+      try {
+        mockGetFileUrlAction.mockReturnValueOnce(new Promise(() => {}));
+        const { container } = renderWithCache({
+          fileId: "file-offscreen" as FilePart["fileId"],
+          name: "capture.png",
+          mediaType: "image/png",
+        });
+
+        expect(
+          screen.getByRole("status", { name: "Loading capture.png" }),
+        ).toBeInTheDocument();
+        expect(container.querySelector(".animate-spin")).toBeNull();
+
+        act(() => {
+          observerCallback?.(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            {} as IntersectionObserver,
+          );
+        });
+
+        expect(container.querySelector(".animate-spin")).not.toBeNull();
+      } finally {
+        globalThis.IntersectionObserver = OriginalIntersectionObserver;
+      }
     });
   });
 });

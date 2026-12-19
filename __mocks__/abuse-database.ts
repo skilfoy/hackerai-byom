@@ -25,6 +25,8 @@ export function database() {
         withIndex(index: string, callback: (query: any) => unknown) {
           if (table === "chats" && index === "by_user_and_updated")
             orderField = "update_time";
+          if (index === "by_status_release_user_deadline")
+            orderField = "hold_until";
           const query = {
             eq(field: string, value: unknown) {
               predicates.push((row) => row[field] === value);
@@ -52,6 +54,21 @@ export function database() {
         },
         order(value: string) {
           descending = value === "desc";
+          return chain;
+        },
+        // Supports q.eq(q.field(name), value), the only filter in use.
+        filter(build: (query: any) => (row: any) => boolean) {
+          const operand = (value: any, row: any) =>
+            value && typeof value === "object" && "field" in value
+              ? row[value.field]
+              : value;
+          predicates.push(
+            build({
+              field: (name: string) => ({ field: name }),
+              eq: (a: unknown, b: unknown) => (row: any) =>
+                operand(a, row) === operand(b, row),
+            }),
+          );
           return chain;
         },
         async first() {
@@ -121,7 +138,12 @@ export function database() {
       }
       Object.assign(row, value);
     },
-    async delete(id: string) {
+    normalizeId(table: string, id: string) {
+      return id.startsWith(`${table}-`) ? id : null;
+    },
+    // Convex accepts delete(id) and delete(table, id).
+    async delete(...args: [string] | [string, string]) {
+      const id = args[args.length - 1];
       for (const rows of Object.values(tables)) {
         const index = rows.findIndex((row) => row._id === id);
         if (index >= 0) rows.splice(index, 1);

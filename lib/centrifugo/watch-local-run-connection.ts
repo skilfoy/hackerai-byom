@@ -8,7 +8,7 @@ import {
 } from "./presence";
 import {
   DESKTOP_SESSION_CHALLENGE,
-  isDesktopSessionEnded,
+  readDesktopDepartureNotice,
   MAX_RECONCILED_COMMANDS,
   newDesktopSessionNonce,
   parseDesktopSessionProof,
@@ -34,15 +34,20 @@ import {
 
 // This lease belongs to one run and one connection incarnation. A new Desktop
 // session may restore availability, but must never revive the interrupted run.
-const PRESENCE_INTERVAL_MS = 5_000;
+// joinLeave: true delivers immediate departure notifications; steady-state
+// presence polling is a 30s safety fallback (still well below
+// LOCAL_HOST_DEPARTURE_DETECTION_MS = 60s), while active recovery windows keep
+// a 5s retry cadence so observer/session recovery SLAs stay tight.
+const PRESENCE_INTERVAL_MS = 30_000;
+const RECOVERY_PRESENCE_INTERVAL_MS = 5_000;
 const PRESENCE_TIMEOUT_MS = 10_000;
 // Once the selected host is verified, an outage may recover. The window is
 // fixed at its first interruption: neither SDK retries, failed lookups nor
 // failed proofs extend it, and only fresh verification ends it.
-// Without a proven native session only the observer's own outage recovers, and
-// this short window bounds how long a CLI host's departure can go unseen.
+// Without a proven host session only the observer's own outage recovers, and
+// this short window bounds how long such a host's departure can go unseen.
 const OBSERVER_RECOVERY_MS = 15_000;
-// With a proven native session, readiness after any outage needs a fresh proof
+// With a proven host session, readiness after any outage needs a fresh proof
 // from that same session plus reconciled commands, so the host may take as
 // long to return as the backend keeps its connection.
 const SESSION_RECOVERY_MS = LOCAL_RUN_HOST_RECOVERY_MS;
@@ -105,6 +110,7 @@ type Recovery = {
   close: SocketClose;
   /** The selected host itself was seen leaving, not just this observer. */
   hostDeparted: boolean;
+  checkingReplacement?: boolean;
 };
 
 type Challenge = {
@@ -129,9 +135,13 @@ export type LocalRunConnectionWatch = DesktopDispatchGate & {
   recoverySummary(): LocalRunRecoverySummary;
 };
 
-/** Desktop hosts only: the run's published commands, read when reconciling. */
+/**
+ * Only for a host that can prove its session (Desktop, or a CLI advertising
+ * session recovery): the run's published commands, read when reconciling.
+ */
 export type DesktopSessionReconciliation = {
   publishedCommands(): readonly PublishedDesktopCommand[];
+  pageReplaced?(): Promise<boolean>;
 };
 
 export function watchLocalRunConnection({
@@ -144,8 +154,8 @@ export function watchLocalRunConnection({
   connectionId: string;
   onLost: (error: LocalConnectionLostError) => void;
   /**
-   * Omitted for CLI hosts: they never answer a session challenge, so any
-   * departure of the selected host stops the run as before.
+   * Omitted for a host that never answers a session challenge (an older CLI):
+   * any departure of the selected host stops the run as before.
    */
   desktopSession?: DesktopSessionReconciliation;
 }): LocalRunConnectionWatch {
@@ -329,7 +339,7 @@ export function watchLocalRunConnection({
   const sessionRecoveryCheckDelay = () => {
     const elapsed = recovery && recoveryElapsed(recovery);
     return elapsed !== undefined && elapsed >= OBSERVER_RECOVERY_MS
-      ? PRESENCE_INTERVAL_MS
+      ? RECOVERY_PRESENCE_INTERVAL_MS
       : SESSION_RECOVERY_CHECK_MS;
   };
   // Either clock passing the deadline ends it, even if its timer is late.
@@ -383,13 +393,31 @@ export function watchLocalRunConnection({
     // A subscription that is still current is looked up again.
     if (subscribed)
       scheduleCheck(
-        baseline ? sessionRecoveryCheckDelay() : PRESENCE_INTERVAL_MS,
+        baseline ? sessionRecoveryCheckDelay() : RECOVERY_PRESENCE_INTERVAL_MS,
       );
   };
   // Before verification any observer failure still stops the run.
   const unconfirmed = (reason: LocalStopReason) => {
     if (hadPositivePresence) interrupt();
     else lost(reason);
+  };
+  // A new page registers on a different channel. Probe on confirmed
+  // departures at the existing presence cadence, never on observer errors.
+  const checkReplacement = async (outage: Recovery) => {
+    if (!desktopSession?.pageReplaced || outage.checkingReplacement) return;
+    outage.checkingReplacement = true;
+    let replaced: boolean;
+    try {
+      replaced = await desktopSession.pageReplaced();
+    } catch {
+      // An unavailable registry says nothing about the original page.
+      return;
+    } finally {
+      outage.checkingReplacement = false;
+    }
+    if (stopped || recovery !== outage || replaced !== true) return;
+    if (recoveryExpired(outage)) expire();
+    else lost("watched_connection_replaced");
   };
   // A socket or presence return is never proof of the same native session:
   // only a proven baseline lets the host itself return within the window.
@@ -402,6 +430,7 @@ export function watchLocalRunConnection({
     }
     interrupt();
     recovery!.hostDeparted = true;
+    void checkReplacement(recovery!);
   };
   const challengeSession = () => {
     if (stopped || challenge || !subscription || !desktopSession) return;
@@ -464,6 +493,9 @@ export function watchLocalRunConnection({
           launchId: proof.launchId,
           pageGeneration: proof.pageGeneration,
         });
+      // Baseline is now settled; switch from the 5s pending-baseline retry
+      // cadence to the 30s steady-state presence fallback immediately.
+      if (subscribed) scheduleCheck(PRESENCE_INTERVAL_MS);
       return;
     }
     if (!recovery) return;
@@ -506,10 +538,10 @@ export function watchLocalRunConnection({
         complete = false;
       }
       if (complete || !reconcile) continue;
-      if (named.has(command.commandId) && retained.has(command.commandId))
-        continue;
+      const namedInChallenge = named.has(command.commandId);
+      if (namedInChallenge && retained.has(command.commandId)) continue;
       try {
-        command.abandon();
+        command.abandon(namedInChallenge);
       } catch {
         unreconciled("settle_failed", command.kind);
         return;
@@ -578,7 +610,20 @@ export function watchLocalRunConnection({
       baselineAttempts < MAX_BASELINE_ATTEMPTS
     )
       challengeSession();
-    scheduleCheck(PRESENCE_INTERVAL_MS);
+    // While an initial session baseline is still pending and retries remain,
+    // keep the 5s retry cadence so a failed/dropped challenge recovers quickly;
+    // once settled, unsupported, or exhausted, drop to the 30s steady cadence.
+    const baselineRetryPending = Boolean(
+      desktopSession &&
+      !baseline &&
+      !baselineUnsupported &&
+      baselineAttempts < MAX_BASELINE_ATTEMPTS,
+    );
+    scheduleCheck(
+      baselineRetryPending
+        ? RECOVERY_PRESENCE_INTERVAL_MS
+        : PRESENCE_INTERVAL_MS,
+    );
   };
   // The SDK's own reconnect or resubscribe: during setup its retries are
   // bounded by the setup deadline, and before verification they still stop.
@@ -659,9 +704,16 @@ export function watchLocalRunConnection({
           void check();
       });
       subscription.on("publication", (context) => {
-        // An intentional stop ends the run now rather than at the window.
-        if (isDesktopSessionEnded(context.data, context.info, connectionId))
-          lost("selected_host_ended");
+        // A notice ends the run now rather than at the window. Only an
+        // intentional stop is final; an unloading page's launch may return.
+        const notice = readDesktopDepartureNotice(
+          context.data,
+          context.info,
+          connectionId,
+        );
+        if (notice === "ended") lost("selected_host_ended");
+        else if (notice === "page_unloaded")
+          lost("selected_host_page_unloaded");
         else acceptProof(context.data, context.info);
       });
     }
@@ -708,7 +760,7 @@ export function watchLocalRunConnection({
       void check();
       return waitUntilReady(signal);
     },
-    // Only a Desktop host can recover. An execution with an unknown outcome
+    // Only a session-proving host can recover. An execution with an unknown outcome
     // stays recorded by its owner; no later dispatch proceeds until the same
     // proven session answers a fresh challenge. Without a proven session no
     // proof can vouch for the host, so the run stops.

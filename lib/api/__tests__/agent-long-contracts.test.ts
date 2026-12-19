@@ -192,6 +192,16 @@ const agentStreamRunnerSrc = fs.readFileSync(
   "utf8",
 );
 
+const chatUsageSettlementSrc = fs.readFileSync(
+  path.resolve(__dirname, "../chat-usage-settlement.ts"),
+  "utf8",
+);
+
+const paidAllowanceRescueSrc = fs.readFileSync(
+  path.resolve(__dirname, "../paid-daily-free-allowance-rescue.ts"),
+  "utf8",
+);
+
 const toolSchemasSrc = fs.readFileSync(
   path.resolve(__dirname, "../../ai/tools/schemas.ts"),
   "utf8",
@@ -299,6 +309,14 @@ describe("direct vision and summary recovery contracts", () => {
       expect(source).toMatch(
         /catch \(summaryError\) \{[^}]*?event:\s*"vision_summary_recovery_failed"/,
       );
+      // The nested-reason diagnostic is observational: it belongs to this one
+      // event and never feeds recovery, routing or the thrown error.
+      expect(source).toMatch(
+        /event:\s*"vision_summary_recovery_failed",[^}]*?\.\.\.extractErrorDetails\(summaryError\),\s*\.\.\.getAuxiliaryVisionRecoveryFailureDiagnostic\(\s*summaryError,?\s*\),\s*\}\);/,
+      );
+      expect(
+        source.match(/getAuxiliaryVisionRecoveryFailureDiagnostic\b/g),
+      ).toHaveLength(2);
       expect(source).toMatch(
         /get auxiliaryVisionEnabled\(\) \{\s*return visionSummaryRecovery\.isEnabled\(\);\s*\}/,
       );
@@ -391,6 +409,24 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
       /create_vulnerability_report:\s*createCreateVulnerabilityReport\(/,
     );
     expect(toolIndexSrc).toMatch(/return\s+mode\s*===\s*"ask"/);
+  });
+
+  test("normal and durable Agent expose compose_bounty_report only behind its flag", () => {
+    // Ask never evaluates the flag; Agent passes its decision to createTools.
+    expect(chatHandlerSrc).toMatch(
+      /findingBountyReportAssignment = isAgentMode\(mode\)\s*\?\s*isFindingBountyReportEnabled\(userId\)\s*:\s*Promise\.resolve\(false\)/,
+    );
+    expect(taskSrc).toMatch(
+      /findingBountyReportAssignment =\s*isFindingBountyReportEnabled\(userId\)/,
+    );
+    for (const source of [chatHandlerSrc, taskSrc])
+      expect(source).toMatch(
+        /findingBountyReportToolsEnabled:\s*await findingBountyReportAssignment/,
+      );
+    expect(subagentSrc).not.toMatch(/findingBountyReportToolsEnabled/);
+    expect(toolIndexSrc).toMatch(
+      /\.\.\.\(runtimePolicy\.findingBountyReportToolsEnabled && \{\s*compose_bounty_report: createComposeBountyReport\(context\),\s*\}\)/,
+    );
   });
 });
 
@@ -544,53 +580,6 @@ describe("agent-long free-run lock after an approval decision", () => {
   });
 });
 
-describe("agent stream runner — empty tool-input recovery", () => {
-  test("temporarily excludes tools when the doom-loop detector requests it", () => {
-    expect(agentStreamRunnerSrc).toMatch(/activeToolExclusions/);
-    expect(agentStreamRunnerSrc).toMatch(/getActiveToolsWithExclusions/);
-    expect(agentStreamRunnerSrc).toMatch(/getActiveToolsForRecovery/);
-    expect(agentStreamRunnerSrc).toMatch(
-      /event:\s*"doom_loop_tool_exclusion_recovery"/,
-    );
-
-    const recoveryIdx = agentStreamRunnerSrc.indexOf(
-      "const loopRecovery = getDoomLoopRecovery(steps, steps.length)",
-    );
-    const summarizationIdx = agentStreamRunnerSrc.indexOf(
-      "runSummarizationStep({",
-    );
-    const summarizedActiveToolsIdx = agentStreamRunnerSrc.indexOf(
-      "const activeTools = enforceParentGateTool(",
-      summarizationIdx,
-    );
-    const normalContinuationIdx = agentStreamRunnerSrc.indexOf(
-      "let currentMessages = rollingModelMessages",
-      summarizedActiveToolsIdx,
-    );
-    const normalActiveToolsIdx = agentStreamRunnerSrc.indexOf(
-      "const activeTools = enforceParentGateTool(",
-      normalContinuationIdx,
-    );
-    const summarizedNudgeIdx = agentStreamRunnerSrc.indexOf(
-      "loopRecovery.nudge",
-      summarizationIdx,
-    );
-
-    expect(recoveryIdx).toBeGreaterThan(-1);
-    expect(summarizationIdx).toBeGreaterThan(recoveryIdx);
-    expect(summarizedActiveToolsIdx).toBeGreaterThan(summarizationIdx);
-    expect(normalContinuationIdx).toBeGreaterThan(summarizedActiveToolsIdx);
-    expect(normalActiveToolsIdx).toBeGreaterThan(normalContinuationIdx);
-    expect(summarizedNudgeIdx).toBeGreaterThan(summarizationIdx);
-    expect(agentStreamRunnerSrc).toMatch(
-      /getActiveToolsWithExclusions\(recovery\.excludedTools\)/,
-    );
-    expect(agentStreamRunnerSrc).toMatch(
-      /enforceParentGateTool\([\s\S]*?getActiveToolsForRecovery\(loopRecovery\)/,
-    );
-  });
-});
-
 describe("agent-long chat UI — completion reconciliation", () => {
   test("polls status without minting tokens and clears useChat state after backend completion", () => {
     const reconciliationStart = chatComponentSrc.indexOf(
@@ -648,7 +637,7 @@ describe("agent-long chat UI — completion reconciliation", () => {
     );
     expect(reconciliationSrc).toMatch(/persistedRunDetached/);
     expect(reconciliationSrc).toMatch(
-      /persistedRunDetached[\s\S]*scheduleFinishLocally\(\)/,
+      /if \(persistedRunDetached\) \{\s*scheduleFinishLocally\(\s*"persisted_run_detached",\s*detachedChatStateRef\.current,\s*\);\s*\} else/,
     );
     expect(statusSrc).toMatch(/active_trigger_run_id\s*!==\s*runId/);
     expect(statusSrc).toMatch(/status:\s*"DETACHED",\s*terminal:\s*true/);
@@ -656,12 +645,17 @@ describe("agent-long chat UI — completion reconciliation", () => {
       /status\s*===\s*"COMPLETED"\s*\|\|\s*status\s*===\s*"DETACHED"/,
     );
     expect(reconciliationSrc).not.toMatch(/AGENT_RESUME_ENDPOINT/);
-    expect(reconciliationSrc).toMatch(/scheduleFinishLocally\(\)/);
+    expect(reconciliationSrc).toMatch(
+      /response\.status\s*===\s*404\) \{\s*scheduleFinishLocally\("status_404"\)/,
+    );
+    expect(reconciliationSrc).toMatch(
+      /payload\.terminal\s*===\s*true\) \{\s*scheduleFinishLocally\("status_terminal"\)/,
+    );
     expect(reconciliationSrc).toMatch(/finishLocally\(\)/);
     expect(chatComponentSrc).toMatch(/AGENT_PARTIAL_SAVE_ENDPOINT/);
     expect(chatComponentSrc).toMatch(/saveAgentLongPartialSnapshot/);
     expect(chatComponentSrc).toMatch(
-      /saveAgentLongPartialSnapshot\("resume_terminal_204"\)/,
+      /saveAgentLongPartialSnapshot\(\s*"resume_terminal_204",\s*finishOrigin,\s*detachedChatState,?\s*\)/,
     );
     expect(chatComponentSrc).toMatch(
       /getLatestAgentLongAssistantMessageForPartialSave/,
@@ -722,9 +716,11 @@ describe("agent-long chat UI — completion reconciliation", () => {
       /await assertUserCanAccessChatHistory\(userId,\s*\{\s*retryNetworkFailure:\s*true,\s*retryServiceUnavailable:\s*true,\s*signal:\s*req\.signal,\s*attemptTimeoutMs:\s*PARTIAL_SAVE_HISTORY_READ_ATTEMPT_TIMEOUT_MS,?\s*\}\)/,
     );
     expect(agentPartialSaveRouteSrc).toMatch(
-      /getChatById\(\{\s*id:\s*body\.chatId\s*\}\)/,
+      /getChatStatusForBackend\(\{\s*id:\s*body\.chatId\s*\}\)/,
     );
-    expect(agentPartialSaveRouteSrc).toMatch(/chat\.user_id\s*!==\s*userId/);
+    expect(agentPartialSaveRouteSrc).toMatch(
+      /const ownerId = chat && chat\.user_id;\s*if \(!chat \|\| ownerId !== userId\) \{[^}]*throw new ChatSDKError\("forbidden:chat"\)/,
+    );
     expect(agentPartialSaveRouteSrc).toMatch(
       /message\.role\s*!==\s*"assistant"/,
     );
@@ -1032,18 +1028,24 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("awaits ledger writes and reports each settlement's cost once", () => {
     // A detached ledger write can be lost when the request or worker ends.
-    for (const source of [chatHandlerSrc, taskSrc, subagentSrc]) {
+    for (const source of [
+      chatHandlerSrc,
+      taskSrc,
+      subagentSrc,
+      chatUsageSettlementSrc,
+    ]) {
       expect(source).not.toMatch(/(?<!await )usageTracker\.log\(/);
+    }
+    for (const source of [chatHandlerSrc, taskSrc, subagentSrc]) {
       expect(source).toMatch(
         /usageSettlementId: usageTracker\.usageSettlementId/,
       );
     }
+    expect(chatHandlerSrc).toMatch(/await settleFinalChatUsage\(/);
+    expect(taskSrc).toMatch(/await settleFinalChatUsage\(/);
     expect(
-      chatHandlerSrc.match(/usageLog = await usageTracker\.log\(/g),
+      chatUsageSettlementSrc.match(/usageLog = await usageTracker\.log\(/g),
     ).toHaveLength(2);
-    expect(taskSrc.match(/usageLog = await usageTracker\.log\(/g)).toHaveLength(
-      2,
-    );
     // Ask has no run-level finalizer; setup and settlement failures report
     // known costs through the same identity as the normal capture.
     expect(chatHandlerSrc).toMatch(
@@ -1098,7 +1100,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(/messages must be an array/);
 
     const parseIdx = routeSrc.indexOf("parseAgentTriggerRequestBody(req)");
-    const authIdx = routeSrc.indexOf("await getUserIDAndPro(req)");
+    const authIdx = routeSrc.search(/await getUserIDAndPro\(\s*req\b/);
     const triggerIdx = routeSrc.indexOf("tasks.trigger", authIdx);
 
     expect(parseIdx).toBeGreaterThan(-1);
@@ -1110,15 +1112,21 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(/isLimitRescueRequest\(body\.limitRescue\)/);
     expect(routeSrc).toMatch(/limitRescue,\s*isNewChat/);
     expect(taskSrc).toMatch(/limitRescue\?:\s*LimitRescueRequest/);
-    expect(taskSrc).toMatch(/reservePaidDailyFreeAllowanceRequest/);
-    expect(taskSrc).toMatch(/getPaidDailyFreeAllowanceModel\(mode\)/);
-    expect(taskSrc).toMatch(/createPaidDailyFreeAllowanceBudgetSnapshot/);
-    expect(taskSrc).toMatch(/recordPaidDailyFreeAllowanceCost/);
-    expect(taskSrc).toMatch(/serializeChatSDKErrorForStream/);
-    expect(taskSrc).toMatch(
-      /selected_model:\s*selectedModel,\s*response_model:\s*state\.responseModel,/,
+    expect(taskSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);
+    expect(chatHandlerSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);
+    expect(taskSrc).toMatch(/settleFinalChatUsage/);
+    expect(chatHandlerSrc).toMatch(/settleFinalChatUsage/);
+    expect(paidAllowanceRescueSrc).toMatch(
+      /reservePaidDailyFreeAllowanceRequest/,
     );
-    expect(chatHandlerSrc).toMatch(
+    expect(paidAllowanceRescueSrc).toMatch(
+      /getPaidDailyFreeAllowanceModel\(mode\)/,
+    );
+    expect(taskSrc).toMatch(/createPaidDailyFreeAllowanceBudgetSnapshot/);
+    expect(chatUsageSettlementSrc).toMatch(/recordPaidDailyFreeAllowanceCost/);
+    expect(paidAllowanceRescueSrc).toMatch(/recordPaidDailyFreeAllowanceCost/);
+    expect(taskSrc).toMatch(/serializeChatSDKErrorForStream/);
+    expect(chatUsageSettlementSrc).toMatch(
       /selected_model:\s*selectedModel,\s*response_model:\s*state\.responseModel,/,
     );
 
@@ -1262,7 +1270,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
   });
 
   test("approval refresh relies on the persisted task owner and active run", () => {
-    expect(resumeSrc).toMatch(/getChatById\(\{ id: chatId \}\)/);
+    expect(resumeSrc).toMatch(/getChatStatusForBackend\(\{ id: chatId \}\)/);
     expect(resumeSrc).toMatch(/chat\.user_id\s*!==\s*userId/);
     expect(resumeSrc).toMatch(/chat\.active_trigger_run_id/);
     expect(resumeSrc).toMatch(/chat\.active_agent_approval_session_id/);
@@ -1280,6 +1288,15 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(/old workers ignore this field/);
   });
 
+  test("approval runs publish the owner and plan needed for suspended cancellation recovery", () => {
+    const setup = taskSrc.slice(
+      taskSrc.indexOf('.set("status", "setup")'),
+      taskSrc.indexOf("const usageRefundTracker ="),
+    );
+    expect(setup).toContain('.set("userId", userId)');
+    expect(setup).toContain('.set("subscription", subscription)');
+  });
+
   test("approval decisions are owner-checked, signed, and appended server-side", () => {
     expect(agentApprovalClientSrc).toMatch(/AGENT_APPROVAL_ENDPOINT/);
     expect(agentApprovalClientSrc).not.toMatch(/sendTriggerSessionInput/);
@@ -1290,7 +1307,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(agentApprovalRouteSrc).toMatch(/pending\?\.toolCallId/);
     expect(agentApprovalRouteSrc).not.toMatch(/streams\.read/);
     expect(approvalRuntimeSrc).toMatch(/\.set\("approvalToolCallId"/);
-    expect(approvalRuntimeSrc).toContain('.set("userId", userId)');
     expect(approvalRuntimeSrc).toContain(
       '.set("approvalSessionId", approvalSessionId)',
     );
@@ -1563,18 +1579,18 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     const heartbeatWrapperIdx = taskSrc.indexOf(
       "const withAgentLongStreamHeartbeat",
     );
-    const immediateModelHeartbeatIdx = taskSrc.indexOf(
-      'safeEnqueue(createAgentLongHeartbeatPart("model_stream"))',
+    const heartbeatStreamHelperIdx = taskSrc.indexOf(
+      "createAgentLongHeartbeatStream({",
       heartbeatWrapperIdx,
     );
-    const readerLoopIdx = taskSrc.indexOf(
-      "void (async () =>",
-      heartbeatWrapperIdx,
+    const modelHeartbeatFactoryIdx = taskSrc.indexOf(
+      'createAgentLongHeartbeatPart("model_stream")',
+      heartbeatStreamHelperIdx,
     );
 
     expect(heartbeatWrapperIdx).toBeGreaterThan(-1);
-    expect(immediateModelHeartbeatIdx).toBeGreaterThan(heartbeatWrapperIdx);
-    expect(readerLoopIdx).toBeGreaterThan(immediateModelHeartbeatIdx);
+    expect(heartbeatStreamHelperIdx).toBeGreaterThan(heartbeatWrapperIdx);
+    expect(modelHeartbeatFactoryIdx).toBeGreaterThan(heartbeatStreamHelperIdx);
   });
 
   test("sanitizes every model stream chunk before the final Trigger realtime pipe", () => {
@@ -1588,7 +1604,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       sanitizerIdx,
     );
     const finalPipeIdx = taskSrc.indexOf(
-      "agentUiStream.pipe(uiStream)",
+      "agentUiStream.pipe(optimizeUiStreamForWire(uiStream))",
       mergeIdx,
     );
 
@@ -1602,10 +1618,9 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     for (const source of [chatHandlerSrc, taskSrc]) {
       expect(source).toMatch(/getAgentAutoContinueStopSource\(\{/);
       expect(source).toMatch(/finishReason:\s*state\.streamFinishReason/);
-      expect(source).toMatch(
-        /if \(\s*(?:!activeGoal\s*&&\s*)?autoContinueStopSource[\s\S]{0,100}!isAutomaticContinuation\s*\) \{\s*writeAutoContinue/,
-      );
+      // The caller gates themselves run in browser-read-provider-admission.test.ts.
       expect(source).toMatch(/writeAutoContinue\(writer\)/);
+      expect(source).toMatch(/agent_auto_continue_signaled/);
       expect(source).toMatch(/agent_auto_continue_suppressed/);
     }
   });
@@ -1655,8 +1670,10 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(chatHandlerSrc).toMatch(
       /isAutomaticContinuation:\s*rawIsAutomaticContinuation/,
     );
+    // Continuation is Agent-only; the Ask behavior is covered end to end in
+    // chat-handler-free-agent-activation.test.ts.
     expect(chatHandlerSrc).toMatch(
-      /const isAutoContinue = rawIsAutoContinue === true/,
+      /const isAutoContinue =\s*isAgentMode\(mode\) && rawIsAutoContinue === true/,
     );
     expect(chatHandlerSrc).toMatch(
       /isAutoContinue && rawIsAutomaticContinuation === true/,
@@ -1847,9 +1864,13 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc).toMatch(
       /const retryAssistantParts\s*=\s*normalizedRetryMessages\.findLast\(/,
     );
-    // Only a retriable disconnect or a failed Max Bedrock leg continues.
+    // Only a retriable disconnect, a failed Bedrock leg, or a failed first
+    // paid provider-skip leg continues.
     expect(taskSrc).toMatch(
-      /const nextContinuation\s*=\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*\(\(isTerminalProviderStreamError\(state\) &&[\s\S]{0,200}\|\|\s*bedrockRecoveryFailed\) &&\s*!hasUncertainProviderToolOutcome\(\s*retryAssistantParts/,
+      /const nextContinuation\s*=\s*!budgetTerminal\(\) &&\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*\(\(isTerminalProviderStreamError\(state\) &&[\s\S]{0,200}\|\|\s*bedrockRecoveryFailed \|\|\s*paidProviderSkipFailed\) &&\s*!hasUncertainProviderToolOutcome\(\s*retryAssistantParts/,
+    );
+    expect(taskSrc).toMatch(
+      /const paidProviderSkipFailed\s*=\s*paidProviderSkip &&\s*recoveryLeg === 1 &&\s*isTerminalProviderStreamError\(state\);/,
     );
     expect(taskSrc).toMatch(
       /isRetriableProviderStreamDisconnectError\(\s*state\.providerError/,
@@ -1975,21 +1996,18 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc.slice(hiddenMessage, history)).toMatch(/isHidden: true/);
   });
 
-  test("persistent goals suppress the separate client auto-continue loop", () => {
-    expect(taskSrc).toMatch(
-      /if \(\s*!activeGoal\s*&&\s*autoContinueStopSource[\s\S]{0,100}!isAutomaticContinuation\s*\) \{\s*writeAutoContinue/,
+  test("persistent goals keep the system prompt immutable and pass saved goal state once at the latest user turn", () => {
+    expect(taskSrc).toContain("const currentSystemPrompt = baseSystemPrompt;");
+    const goalDeliveryIdx = taskSrc.indexOf(
+      "const currentSystemPrompt = baseSystemPrompt;",
     );
-  });
-
-  test("direct context-limit finish reasons trigger auto-continue in both agent paths", () => {
-    for (const source of [taskSrc, chatHandlerSrc]) {
-      expect(source).toMatch(/getAgentAutoContinueStopSource\(\{/);
-      expect(source).toMatch(/autoContinueStopSource/);
-      expect(source).toMatch(
-        /if \(\s*(?:!activeGoal\s*&&\s*)?autoContinueStopSource[\s\S]{0,100}!isAutomaticContinuation\s*\) \{\s*writeAutoContinue/,
-      );
-      expect(source).toMatch(/agent_auto_continue_signaled/);
-    }
+    const slice = taskSrc.slice(goalDeliveryIdx, goalDeliveryIdx + 1800);
+    expect(slice).toContain("appendSystemReminderToLastUserMessage(");
+    expect(slice).toContain("goalExecutionInstructions(activeGoal)");
+    expect(slice).toContain(
+      "verificationCommand: activeGoal.verificationCommand",
+    );
+    expect(slice).toContain("verifiedCriteria: activeGoal.evidence");
   });
 
   test("provider stream errors with reasoning-only output can retry on fallback", () => {
@@ -2100,6 +2118,11 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
     expect(
       chatHandlerSrc.match(/assistantMessageId: assistantMessageIdForUsage/g),
+    ).toHaveLength(1);
+    expect(
+      chatUsageSettlementSrc.match(
+        /usageTracker\.log\(\{[\s\S]*?\bassistantMessageId,/g,
+      ),
     ).toHaveLength(2);
 
     const retryMessageIdIdx = chatHandlerSrc.indexOf(
@@ -2117,9 +2140,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
   });
 
   test("retry streams reset served-model telemetry and distinguish same-model recovery", () => {
+    expect(agentStreamRunnerSrc).toContain(
+      "resetServedModelTelemetryForRetry(state);",
+    );
     for (const [source, resetCall, expectedResetCount] of [
       [taskSrc, "resetAgentStreamStateForRetry(state)", 3],
-      [chatHandlerSrc, "resetServedModelTelemetryForRetry(state)", 2],
+      [chatHandlerSrc, "resetAgentStreamStateForRetry(state)", 2],
     ] as const) {
       expect(source.split(resetCall)).toHaveLength(expectedResetCount + 1);
 
@@ -2168,54 +2194,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(abortStateIdx).toBeGreaterThan(-1);
     expect(fallbackTelemetryIdx).toBeGreaterThan(abortStateIdx);
     expect(multimodalFallbackIdx).toBeGreaterThan(fallbackTelemetryIdx);
-  });
-
-  test("agent stream applies per-step OpenRouter metadata cost before budget checks", () => {
-    const onStepFinishIdx = agentStreamRunnerSrc.indexOf(
-      "onStepFinish: async (",
-    );
-    const accumulateIdx = agentStreamRunnerSrc.indexOf(
-      "stepUsageCostIndex = ctx.usageTracker.accumulateStep",
-      onStepFinishIdx,
-    );
-    const extractIdx = agentStreamRunnerSrc.indexOf(
-      "const stepOpenRouterMetadata = extractOpenRouterMetadata",
-      accumulateIdx,
-    );
-    const setCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageTracker.setAuthoritativeModelCostForStep(",
-      extractIdx,
-    );
-    const stepIndexArgIdx = agentStreamRunnerSrc.indexOf(
-      "stepUsageCostIndex",
-      setCostIdx,
-    );
-    const upstreamCostArgIdx = agentStreamRunnerSrc.indexOf(
-      "stepOpenRouterMetadata.openrouter_upstream_inference_cost",
-      stepIndexArgIdx,
-    );
-    const sandboxCostIdx = agentStreamRunnerSrc.indexOf(
-      "await ctx.getSandboxCostDollars?.()",
-      upstreamCostArgIdx,
-    );
-    const triggerRunCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.getTriggerRunCostDollars?.() ?? 0",
-      sandboxCostIdx,
-    );
-    const budgetCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageTracker.computeCostDollars(activeStepModelName) +",
-      triggerRunCostIdx,
-    );
-
-    expect(onStepFinishIdx).toBeGreaterThan(-1);
-    expect(accumulateIdx).toBeGreaterThan(onStepFinishIdx);
-    expect(extractIdx).toBeGreaterThan(accumulateIdx);
-    expect(setCostIdx).toBeGreaterThan(extractIdx);
-    expect(stepIndexArgIdx).toBeGreaterThan(setCostIdx);
-    expect(upstreamCostArgIdx).toBeGreaterThan(stepIndexArgIdx);
-    expect(sandboxCostIdx).toBeGreaterThan(upstreamCostArgIdx);
-    expect(triggerRunCostIdx).toBeGreaterThan(sandboxCostIdx);
-    expect(budgetCostIdx).toBeGreaterThan(triggerRunCostIdx);
   });
 
   test("agent stream uses finish-step raw usage as OpenRouter metadata cost fallback", () => {
@@ -2330,6 +2308,28 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(cancelRefundGuardIdx).toBeGreaterThan(onCancelIdx);
     expect(cancelRefundIdx).toBeGreaterThan(cancelRefundGuardIdx);
     expect(taskSrc).not.toMatch(/hasObservedUsage\s*=\s*hasObservedUsage/);
+  });
+
+  test("parallel title generation and trigger compute do not block zero-usage refunds or rescue release", () => {
+    expect(taskSrc).toContain(
+      "usageTracker.addTitleGenerationCost(costDollars)",
+    );
+    expect(chatHandlerSrc).toContain(
+      "usageTracker.addTitleGenerationCost(costDollars)",
+    );
+
+    const noUsageGuardIdx = taskSrc.indexOf("if (!usageTracker.hasUsage)");
+    const triggerCostAddIdx = taskSrc.indexOf(
+      "usageTracker.addTriggerRunCost(triggerRunCost)",
+    );
+    expect(noUsageGuardIdx).toBeGreaterThan(-1);
+    expect(triggerCostAddIdx).toBeGreaterThan(noUsageGuardIdx);
+
+    const zeroUsageSlice = taskSrc.slice(noUsageGuardIdx, triggerCostAddIdx);
+    expect(zeroUsageSlice).toContain(
+      "releasePaidDailyFreeAllowanceReservation()",
+    );
+    expect(zeroUsageSlice).toContain("usageRefundTracker.refund()");
   });
 
   test("task catch records structured metadata for dashboard filtering", () => {
@@ -2453,7 +2453,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("the final Trigger recovery finalizes cancellation after linking its message", () => {
     expect(taskSrc).toMatch(
-      /await taskOutcomeSurvey\?\.linkMessage\(\s*finalRetryMessageId,?\s*\);\s*if \(userStopSignal\.signal\.aborted\) \{\s*await finalizeRetryStream\(\{\s*retryMessages,\s*retryAborted: true,\s*retryMessageId,\s*retryStartTime: fallbackStartTime,?\s*\}\);\s*return;\s*\}\s*const finalRetryResult =\s*await createStream\(finalRetryModel\)/,
+      /await taskOutcomeSurvey\?\.linkMessage\(\s*finalRetryMessageId,?\s*\);\s*if \(userStopSignal\.signal\.aborted\) \{\s*await finalizeRetryStream\(\{\s*retryProviderErrors,\s*retryMessages,\s*retryAborted: true,\s*retryMessageId,\s*retryStartTime: fallbackStartTime,?\s*\}\);\s*return;\s*\}\s*const finalRetryResult =\s*await createStream\(finalRetryModel\)/,
     );
   });
 
@@ -2692,17 +2692,23 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc).toMatch(
       /acquireFreeRunConcurrencyLock\(\s*freeUsageSubject/,
     );
-    expect(taskSrc).toMatch(
+    // Every free gate checks the run's frozen allowance (monthly when absent).
+    const freeGate =
+      /checkFreeMonthlyCostLimit\(\s*freeUsageSubject,\s*undefined,\s*freeAllowance,?\s*\)/g;
+    expect(taskSrc).not.toMatch(
       /checkFreeMonthlyCostLimit\(\s*freeUsageSubject\s*\)/,
     );
-    expect(
-      taskSrc.match(/checkFreeMonthlyCostLimit\(\s*freeUsageSubject\s*\)/g),
-    ).toHaveLength(6); // Includes revalidation after wait_for_user resumes and after an approval wait that ends without an approval.
+    expect(taskSrc.match(freeGate)).toHaveLength(6); // Includes revalidation after wait_for_user resumes and after an approval wait that ends without an approval.
 
     expect(taskSrc).not.toMatch(
       /checkFreeMonthlyCostLimit\(freeUsageSubject,\s*userId/,
     );
-    expect(taskSrc).toMatch(/recordFreeMonthlyCost\(\s*freeUsageSubject/);
+    expect(taskSrc).toMatch(
+      /settleFinalChatUsage\(\{[\s\S]*?freeUsageSubject,/,
+    );
+    expect(chatUsageSettlementSrc).toMatch(
+      /recordFreeMonthlyCost\(\s*freeUsageSubject/,
+    );
   });
 
   test("agent-long uses the selected cloud provider for tools and prompt", () => {

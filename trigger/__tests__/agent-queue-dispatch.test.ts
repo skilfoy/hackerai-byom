@@ -120,7 +120,7 @@ describe("server dispatch of queued follow-ups", () => {
   });
 
   it("starts the next turn as the queued message, with the route's dedupe key", async () => {
-    await expect(dispatch()).resolves.toEqual({
+    await expect(dispatch(finishedRun)).resolves.toEqual({
       outcome: "started",
       runId: "run-next",
     });
@@ -259,6 +259,34 @@ describe("server dispatch of queued follow-ups", () => {
         approvalSessionId: undefined,
       }),
     );
+  });
+
+  it("sends a follow-up to a scheduled run without the schedule's cap", async () => {
+    await dispatch({
+      ...finishedRun,
+      agentPermissionMode: "full_access",
+      scheduledRun: { capDollars: 3 },
+    } as AgentLongPayload);
+    const [, payload] = (tasks.trigger as jest.Mock).mock.calls[0];
+    expect(payload.scheduledRun).toBeUndefined();
+  });
+
+  it("starts a message queued under the retired Standard tier on Fast", async () => {
+    mockQuery.mockResolvedValue({
+      id: "queued-1",
+      text: "also check X",
+      settings: {
+        agentPermissionMode: "full_access",
+        sandboxPreference: "e2b",
+        selectedModel: "hackerai-standard",
+      },
+    });
+    await dispatch({
+      ...finishedRun,
+      agentPermissionMode: "full_access",
+    } as AgentLongPayload);
+    const [, payload] = (tasks.trigger as jest.Mock).mock.calls[0];
+    expect(payload.selectedModel).toBe("hackerai-fast");
   });
 
   it("does nothing when the message was already sent or removed", async () => {

@@ -13,14 +13,21 @@ import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
 import { browserSessionCommand } from "@/lib/ai/tools/utils/browser-session-program";
 import { buildSandboxCommandOptions } from "@/lib/ai/tools/utils/sandbox-command-options";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
+import {
+  e2bTimeoutOrigin as statusWaitTimeoutOrigin,
+  type E2BTimeoutOrigin as StatusWaitTimeoutOrigin,
+} from "@/lib/ai/tools/utils/e2b-timeout-origin";
+import { unwrapE2BUnreachableError } from "@/lib/ai/tools/utils/e2b-errors";
 import { validateImageBytes } from "@/lib/utils/image-validation";
 import {
   BROWSER_BRIDGE_CLOSED_EXIT,
+  BROWSER_BRIDGE_PROGRAM,
   browserBridgeCommand,
   browserBridgeFailureContext,
   type BrowserBridgeFailureContext,
 } from "./bridge-program";
 import {
+  BROWSER_DAEMON_PROGRAM,
   browserDaemonCommand,
   BROWSER_DAEMON_PRECONDITION_REASONS,
   BROWSER_WRAPPER_ACTIONS,
@@ -39,6 +46,8 @@ import {
   BROWSER_WRAPPER_RESULT_ELAPSED,
   BROWSER_DAEMON_VERSION_FILE_STATUSES,
   BROWSER_CLOSE_PROOF_FAILURES,
+  BROWSER_CLOSE_PROOF_PUBLICATIONS,
+  BROWSER_FAILED_OPEN_LISTENER_QUEUES,
   BROWSER_DAEMON_WAIT_DEFERRED,
   BROWSER_DAEMON_OPEN_DEFERRED,
   BROWSER_DAEMON_SESSION_CLOSED,
@@ -125,7 +134,7 @@ export function browserRelayRenewFailureContext(error: unknown) {
         value <= 255
       )
         exitCode = value;
-    } else if (error instanceof TimeoutError) {
+    } else if (unwrapE2BUnreachableError(error) instanceof TimeoutError) {
       kind = "timeout";
     } else if (error instanceof Error) {
       kind = "other_error";
@@ -332,7 +341,8 @@ export function browserRelayStopFailureContext(
             ? Object.getOwnPropertyDescriptor(result, "exitCode")?.value
             : undefined,
         );
-      } else if (error instanceof TimeoutError) kind = "timeout";
+      } else if (unwrapE2BUnreachableError(error) instanceof TimeoutError)
+        kind = "timeout";
       else if (error instanceof BrowserPreviewUnavailable)
         kind = "preview_unavailable";
     } catch {
@@ -389,6 +399,244 @@ export function browserSessionReadFailureContext(error: unknown) {
 
 const SESSION_NAME_RE = /^[^/\u0000\r\n]{1,80}$/;
 
+// Stage static helper scripts once per sandbox so repeated polls transfer ~100–200 B
+// instead of 53.6–95.1 KB of inline JavaScript on every E2B command.
+const STAGED_SCRIPT_MISSING_EXIT = 86;
+const MAX_STAGED_SCRIPT_ENTRIES = 512;
+// Keep combined staging upload attempts well below the 8s preview client abort
+// deadline so inline fallback still completes within the same request.
+const STAGING_TOTAL_BUDGET_MS = 1_500;
+const STAGING_PRIMARY_CAP_MS = 1_000;
+const STAGING_MIN_ATTEMPT_TIMEOUT_MS = 250;
+const STAGING_FAILURE_COOLDOWN_MS = 60_000;
+
+const STAGED_DAEMON_SOURCE = `process.argv.splice(1, 1);\n${BROWSER_DAEMON_PROGRAM}`;
+const STAGED_BRIDGE_SOURCE = `process.argv.splice(1, 1);\n${BROWSER_BRIDGE_PROGRAM}`;
+
+export const BROWSER_DAEMON_SCRIPT_HASH = createHash("sha256")
+  .update(STAGED_DAEMON_SOURCE)
+  .digest("hex")
+  .slice(0, 12);
+export const BROWSER_BRIDGE_SCRIPT_HASH = createHash("sha256")
+  .update(STAGED_BRIDGE_SOURCE)
+  .digest("hex")
+  .slice(0, 12);
+
+type StagedScriptKind = "daemon" | "bridge";
+
+const STAGED_SCRIPTS: Record<
+  StagedScriptKind,
+  { source: string; primaryPath: string; fallbackPath: string }
+> = {
+  daemon: {
+    source: STAGED_DAEMON_SOURCE,
+    primaryPath: `/dev/shm/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`,
+    fallbackPath: `/tmp/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`,
+  },
+  bridge: {
+    source: STAGED_BRIDGE_SOURCE,
+    primaryPath: `/dev/shm/hackerai-bh-bridge-${BROWSER_BRIDGE_SCRIPT_HASH}.js`,
+    fallbackPath: `/tmp/hackerai-bh-bridge-${BROWSER_BRIDGE_SCRIPT_HASH}.js`,
+  },
+};
+
+const stagedScriptPaths = new Map<string, string>();
+const stagingScriptPromises = new Map<string, Promise<string | null>>();
+const stagingFailureUntil = new Map<string, number>();
+
+/** Reset in-process staged script cache (for isolated unit tests). */
+export function clearStagedBrowserScriptsForTesting() {
+  stagedScriptPaths.clear();
+  stagingScriptPromises.clear();
+  stagingFailureUntil.clear();
+}
+
+function rememberStagedPath(key: string, filePath: string) {
+  stagedScriptPaths.delete(key);
+  if (stagedScriptPaths.size >= MAX_STAGED_SCRIPT_ENTRIES) {
+    const oldest = stagedScriptPaths.keys().next().value;
+    if (oldest !== undefined) stagedScriptPaths.delete(oldest);
+  }
+  stagedScriptPaths.set(key, filePath);
+}
+
+function rememberStagingFailure(sandboxId: string, untilMs: number) {
+  stagingFailureUntil.delete(sandboxId);
+  if (stagingFailureUntil.size >= MAX_STAGED_SCRIPT_ENTRIES) {
+    const oldest = stagingFailureUntil.keys().next().value;
+    if (oldest !== undefined) stagingFailureUntil.delete(oldest);
+  }
+  stagingFailureUntil.set(sandboxId, untilMs);
+}
+
+async function withStagingTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Script staging timed out")),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function ensureStagedScript(
+  sandbox: Sandbox,
+  sandboxId: string,
+  kind: StagedScriptKind,
+  forceRewrite = false,
+): Promise<string | null> {
+  if (typeof sandbox.files?.write !== "function") return null;
+  const failedUntil = stagingFailureUntil.get(sandboxId);
+  if (failedUntil !== undefined) {
+    if (Date.now() < failedUntil) return null;
+    stagingFailureUntil.delete(sandboxId);
+  }
+  const key = `${sandboxId}:${kind}`;
+  if (!forceRewrite) {
+    const cached = stagedScriptPaths.get(key);
+    if (cached) {
+      rememberStagedPath(key, cached);
+      return cached;
+    }
+    const inFlight = stagingScriptPromises.get(key);
+    if (inFlight) return inFlight;
+  } else {
+    stagedScriptPaths.delete(key);
+  }
+  const spec = STAGED_SCRIPTS[kind];
+  const task = (async () => {
+    const deadline = Date.now() + STAGING_TOTAL_BUDGET_MS;
+    const targets = [spec.primaryPath, spec.fallbackPath] as const;
+    for (let index = 0; index < targets.length; index++) {
+      const remaining = deadline - Date.now();
+      if (remaining < STAGING_MIN_ATTEMPT_TIMEOUT_MS) break;
+      const attemptTimeoutMs =
+        index === 0 ? Math.min(remaining, STAGING_PRIMARY_CAP_MS) : remaining;
+      const targetPath = targets[index];
+      try {
+        const writePromise = sandbox.files.write(targetPath, spec.source, {
+          user: "root",
+          requestTimeoutMs: attemptTimeoutMs,
+        });
+        // Suppress unhandled rejection if the local deadline wins the race.
+        writePromise.catch(() => undefined);
+        await withStagingTimeout(writePromise, attemptTimeoutMs);
+        stagingFailureUntil.delete(sandboxId);
+        rememberStagedPath(key, targetPath);
+        return targetPath;
+      } catch {
+        // Fall back from /dev/shm to /tmp, then inline execution if unavailable.
+      }
+    }
+    rememberStagingFailure(sandboxId, Date.now() + STAGING_FAILURE_COOLDOWN_MS);
+    return null;
+  })();
+  stagingScriptPromises.set(key, task);
+  try {
+    return await task;
+  } finally {
+    if (stagingScriptPromises.get(key) === task) {
+      stagingScriptPromises.delete(key);
+    }
+  }
+}
+
+function stagedDaemonCommand(
+  stagedPath: string,
+  directory: string,
+  sessionName: string,
+  request: Parameters<typeof browserDaemonCommand>[2],
+) {
+  return `f=${quote(stagedPath)};[ -f "$f" ]||exit ${STAGED_SCRIPT_MISSING_EXIT};exec node "$f" ${[directory, sessionName, JSON.stringify(request)].map(quote).join(" ")}`;
+}
+
+function stagedBridgeCommand(
+  stagedPath: string,
+  port: number,
+  mode: "frame" | "input",
+) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw new Error("Invalid private browser stream port");
+  return `f=${quote(stagedPath)};[ -f "$f" ]||exit ${STAGED_SCRIPT_MISSING_EXIT};exec node "$f" ${port} ${mode}`;
+}
+
+function isStagedScriptMissingResult(
+  result: unknown,
+  stagedPath: string | null,
+): boolean {
+  if (!stagedPath) return false;
+  try {
+    const exitCode = ownResultValue(result, "exitCode");
+    if (exitCode === STAGED_SCRIPT_MISSING_EXIT) return true;
+    if (exitCode === 1) {
+      const stderr = ownResultValue(result, "stderr");
+      if (
+        typeof stderr === "string" &&
+        stderr.includes(stagedPath) &&
+        (stderr.includes("ENOENT") || stderr.includes("MODULE_NOT_FOUND"))
+      )
+        return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function isStagedScriptMissingError(
+  error: unknown,
+  stagedPath: string | null,
+): boolean {
+  if (!stagedPath || !(error instanceof CommandExitError)) return false;
+  try {
+    const result = Object.getOwnPropertyDescriptor(error, "result")?.value;
+    return isStagedScriptMissingResult(result, stagedPath);
+  } catch {
+    return false;
+  }
+}
+
+async function runStagedForegroundCommand(
+  sandbox: Sandbox,
+  sandboxId: string,
+  kind: StagedScriptKind,
+  buildCommand: (stagedPath: string | null) => string,
+  options: Omit<
+    NonNullable<Parameters<Sandbox["commands"]["run"]>[1]>,
+    "background" | "retainOutput"
+  > & { background?: false; retainOutput?: true },
+): Promise<CommandResult> {
+  for (let attempt = 0; ; attempt++) {
+    const stagedPath = await ensureStagedScript(
+      sandbox,
+      sandboxId,
+      kind,
+      attempt > 0,
+    );
+    const command = buildCommand(stagedPath);
+    try {
+      const result = await sandbox.commands.run(command, options);
+      if (attempt === 0 && isStagedScriptMissingResult(result, stagedPath))
+        continue;
+      return result;
+    } catch (error) {
+      if (attempt === 0 && isStagedScriptMissingError(error, stagedPath))
+        continue;
+      throw error;
+    }
+  }
+}
+
 type SandboxIdentityGuardReason =
   "not_running" | "user_mismatch" | "cluster_mismatch" | "template_mismatch";
 
@@ -412,8 +660,38 @@ export function browserSandboxIdentityFailureContext(error: unknown) {
   } as const;
 }
 
+// Keyed only by an opted-in caller's own lookup rejection; holds the existing
+// bounded SDK projection, never the original error or the sandbox identifier.
+const sandboxLookupFailures = new WeakMap<
+  object,
+  ReturnType<typeof checkpointCloudErrorContext>
+>();
+
+/** The opted-in info lookup's bounded SDK labels for this rejection, else nothing. */
+export function browserSandboxLookupFailureContext(error: unknown) {
+  const context =
+    typeof error === "object" && error !== null
+      ? sandboxLookupFailures.get(error)
+      : undefined;
+  if (!context) return undefined;
+  return {
+    sandbox_lookup_error_diagnostic_version: 1,
+    sandbox_lookup_error_kind: context.cloud_error_kind,
+    sandbox_lookup_http_status: context.cloud_http_status,
+    ...(context.cloud_type_error_signal === undefined
+      ? {}
+      : {
+          sandbox_lookup_type_error_signal: context.cloud_type_error_signal,
+          sandbox_lookup_transport_code: context.cloud_transport_code,
+        }),
+  };
+}
+
 /** Connect only to the exact running, user-owned cloud workspace. */
-export async function connectBrowserSandbox(session: BrowserSessionLocation) {
+export async function connectBrowserSandbox(
+  session: BrowserSessionLocation,
+  diagnostics?: { observeLookupFailure?: boolean },
+) {
   const region = session.triggerRegion as TriggerRunRegion | null;
   const cluster = getE2BClusterRouting(region ?? undefined).createCluster;
   const options = cluster.connectionOptions ?? {};
@@ -423,9 +701,20 @@ export async function connectBrowserSandbox(session: BrowserSessionLocation) {
       ...options,
       requestTimeoutMs: 8_000,
     });
-  } catch {
+  } catch (error) {
     console.warn("[browser-preview] sandbox lookup unavailable");
-    throw new BrowserPreviewUnavailable("disconnected");
+    const unavailable = new BrowserPreviewUnavailable("disconnected");
+    if (diagnostics?.observeLookupFailure === true) {
+      try {
+        sandboxLookupFailures.set(
+          unavailable,
+          checkpointCloudErrorContext(error),
+        );
+      } catch {
+        // Optional diagnostics cannot change the existing rejection.
+      }
+    }
+    throw unavailable;
   }
   // The first failing guard in the original short-circuit order, with the same reads.
   const mismatch: SandboxIdentityGuardReason | undefined =
@@ -489,52 +778,20 @@ type StatusCommandRejection = {
   progress?: StatusWaitProgress;
   timeoutOrigin?: StatusWaitTimeoutOrigin;
   deliveredExitProgress?: StatusProgressLabel;
+  writeProgressDelivery?: StatusDeliveryElapsedLabel;
+  statusScript?: StatusScriptSelection;
 };
 
-/**
- * The pinned E2B SDK's own static texts, each appended after ": " to a private
- * transport message when it constructs a TimeoutError. Only these exact
- * endings are compared; the prefix is never parsed or emitted.
- */
-const SDK_WAIT_TIMEOUT_SUFFIXES = {
-  // ConnectRPC DeadlineExceeded: the request's own command execution deadline.
-  rpc_deadline:
-    ": This error is likely due to exceeding 'timeoutMs' — the total time a long running request (like command execution or directory watch) can be active. It can be modified by passing 'timeoutMs' when making the request. Use '0' to disable the timeout.",
-  // ConnectRPC Canceled: the SDK's requestTimeoutMs hint.
-  rpc_canceled:
-    ": This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
-  // ConnectRPC Unavailable: the SDK's sandbox lifetime hint.
-  sandbox_unavailable:
-    ": This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
-  // A dropped stream whose SDK health check then reported the sandbox gone.
-  sandbox_gone:
-    ": The sandbox was killed or reached its end of life while the request was in flight.",
-} as const;
+/** Which daemon-script selection the final attempt's command was built from. */
+type StatusScriptSelection = "staged_shm" | "staged_tmp" | "inline";
 
-type StatusWaitTimeoutOrigin =
-  keyof typeof SDK_WAIT_TIMEOUT_SUFFIXES | "unclassified";
-
-/**
- * Which pinned-SDK TimeoutError text ends this rejection's own message data: a
- * hint about the SDK's mapping, not a cause, and no proof the helper or daemon
- * did or did not run. Any other TimeoutError (modified, compacted, accessor or
- * non-string message) is unclassified; any other value is unmeasured.
- */
-function statusWaitTimeoutOrigin(
-  error: unknown,
-): StatusWaitTimeoutOrigin | undefined {
-  if (!(error instanceof TimeoutError)) return undefined;
-  let message: unknown;
-  try {
-    const descriptor = Object.getOwnPropertyDescriptor(error, "message");
-    if (descriptor && "value" in descriptor) message = descriptor.value;
-  } catch {
-    return "unclassified";
-  }
-  if (typeof message !== "string") return "unclassified";
-  for (const [origin, suffix] of Object.entries(SDK_WAIT_TIMEOUT_SUFFIXES))
-    if (message.endsWith(suffix)) return origin as StatusWaitTimeoutOrigin;
-  return "unclassified";
+function statusScriptSelection(
+  path: string | null,
+): StatusScriptSelection | undefined {
+  if (path === null) return "inline";
+  if (path === STAGED_SCRIPTS.daemon.primaryPath) return "staged_shm";
+  if (path === STAGED_SCRIPTS.daemon.fallbackPath) return "staged_tmp";
+  return undefined;
 }
 
 type StatusProgressLabel =
@@ -577,32 +834,157 @@ function readStatusProgressLabel(
 }
 
 /**
- * Progress delivered before wait rejected, with coarse elapsed time from the
- * start request. Absence does not tell us whether the helper wrote frames.
+ * Coarse monotonic elapsed time from before the status start request. Beside
+ * progress delivered before wait rejected, absence does not tell us whether
+ * the helper wrote frames.
  */
-function statusWaitProgress(
-  readStderr: () => unknown,
+function statusElapsedLabel(
   startedAt: number | undefined,
-  rejectedAt: number | undefined,
-): StatusWaitProgress {
-  const label = readStatusProgressLabel(readStderr);
+  at: number | undefined,
+): StatusElapsedLabel {
   const elapsed =
-    typeof startedAt === "number" && typeof rejectedAt === "number"
-      ? rejectedAt - startedAt
+    typeof startedAt === "number" && typeof at === "number"
+      ? at - startedAt
       : Number.NaN;
-  return `${label}:${
-    !Number.isFinite(elapsed) || elapsed < 0
-      ? "unmeasured"
-      : elapsed < 1_000
-        ? "lt1s"
-        : elapsed < 3_000
-          ? "lt3s"
-          : elapsed < 6_000
-            ? "lt6s"
-            : elapsed < 7_000
-              ? "lt7s"
-              : "gte7s"
-  }`;
+  return !Number.isFinite(elapsed) || elapsed < 0
+    ? "unmeasured"
+    : elapsed < 1_000
+      ? "lt1s"
+      : elapsed < 3_000
+        ? "lt3s"
+        : elapsed < 6_000
+          ? "lt6s"
+          : elapsed < 7_000
+            ? "lt7s"
+            : "gte7s";
+}
+
+type StatusDeliveryElapsedLabel = Exclude<StatusElapsedLabel, "unmeasured">;
+
+/**
+ * One sampled status run that returned a validated port from its first
+ * attempt: the final command's script selection, the marker read once from
+ * the returned stderr (none_delivered, unrecognized and unreadable included),
+ * coarse start-acknowledgement and wait-settlement times, and the first
+ * callback delivery of the entry frame and of the write-attempt prefix, by the
+ * same monotonic clock from before the start request. Each delivery is present
+ * only when the callback received in full exactly the frames of that marker.
+ * Never IDs, lengths, stdout or stderr text.
+ */
+export type BrowserStatusSuccess = {
+  script: StatusScriptSelection;
+  progress: StatusProgressLabel;
+  ack: StatusElapsedLabel;
+  elapsed: StatusElapsedLabel;
+  entry_delivery?: StatusDeliveryElapsedLabel;
+  write_delivery?: StatusDeliveryElapsedLabel;
+};
+
+// At most four fixed progress frames, with one disposition letter per frame.
+const STATUS_FRAME = "hp1:?\n";
+
+/**
+ * One opted-in status run's own SDK onStderr observer: when that callback first
+ * received the complete write-attempt prefix, by this server's monotonic clock.
+ * Not guest write, daemon receipt or transport latency. Frames may split across
+ * chunks or arrive before the start call resolves. Keeps only a count, at most
+ * four frame letters and two times; never throws, awaits or retains content.
+ * A non-string, foreign, invalid or oversized chunk, or a failed clock read for
+ * the prefix, closes it for this run. Only a sampled success run (timeEntry)
+ * also reads the clock when the entry frame first completes; a failed read
+ * there omits only that time.
+ */
+function statusWriteDeliveryObserver(timeEntry = false) {
+  // Received characters of at most four frames, or -1 once closed.
+  let received = 0;
+  let letters = "";
+  // null: the entry frame completed but its clock read failed.
+  let entryAt: number | null | undefined;
+  let deliveredAt: number | undefined;
+  const sequenceLabel = (sequence: string) =>
+    received >= 0 &&
+    received === sequence.length * STATUS_FRAME.length &&
+    Object.hasOwn(BROWSER_DAEMON_PROGRESS_SEQUENCES, sequence)
+      ? BROWSER_DAEMON_PROGRESS_SEQUENCES[
+          sequence as keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES
+        ]
+      : undefined;
+  const delivery = (
+    startedAt: number | undefined,
+    at: number | null | undefined,
+  ): StatusDeliveryElapsedLabel | undefined => {
+    if (typeof at !== "number") return undefined;
+    const bucket = statusElapsedLabel(startedAt, at);
+    return bucket === "unmeasured" ? undefined : bucket;
+  };
+  return {
+    onStderr(data: unknown): void {
+      try {
+        if (received < 0) return;
+        if (
+          typeof data !== "string" ||
+          data.length > 4 * STATUS_FRAME.length - received
+        ) {
+          received = -1;
+          return;
+        }
+        for (let index = 0; index < data.length; index++, received++) {
+          const char = data[index];
+          const offset = received % STATUS_FRAME.length;
+          const valid =
+            offset === 4
+              ? "ecwsdo".includes(char)
+              : char === STATUS_FRAME[offset];
+          if (!valid) {
+            received = -1;
+            return;
+          }
+          if (offset === 4) letters += char;
+        }
+        const completed = letters.slice(
+          0,
+          Math.floor(received / STATUS_FRAME.length),
+        );
+        const entryComplete =
+          timeEntry && entryAt === undefined && completed.startsWith("e");
+        const writeComplete =
+          deliveredAt === undefined && completed.startsWith("ecw");
+        if (!entryComplete && !writeComplete) return;
+        // One read serves both frames when one chunk completes them.
+        const at = monotonicNow();
+        const valid = typeof at === "number" && Number.isFinite(at);
+        if (entryComplete) entryAt = valid ? at : null;
+        if (writeComplete) {
+          if (valid) deliveredAt = at;
+          else received = -1;
+        }
+      } catch {
+        received = -1;
+      }
+    },
+    // Read once, only when the callback received exactly the complete
+    // sequence in the SDK's stderr. Failures only use the write time.
+    delivered(
+      label: StatusProgressLabel,
+      startedAt: number | undefined,
+    ): {
+      entry?: StatusDeliveryElapsedLabel;
+      write?: StatusDeliveryElapsedLabel;
+    } {
+      const sequence = letters;
+      const agreed = sequenceLabel(sequence) === label;
+      received = -1;
+      if (!agreed) return {};
+      return {
+        entry: sequence.startsWith("e")
+          ? delivery(startedAt, entryAt)
+          : undefined,
+        write: sequence.startsWith("ecw")
+          ? delivery(startedAt, deliveredAt)
+          : undefined,
+      };
+    },
+  };
 }
 
 /**
@@ -616,7 +998,13 @@ function statusWaitProgress(
  * then rejects with the existing closed state instead of the missing-socket exit.
  * Only that GET also passes observeProgress with onRejected: the helper then
  * writes fixed stderr progress frames. SDK-only wait rejections and delivered
- * helper deadline exits use separate bounded progress observations.
+ * helper deadline exits use separate bounded progress observations. That same
+ * run alone passes the SDK an onStderr observer that times the first
+ * complete write-attempt prefix for an rpc_deadline wait rejection.
+ * With that same observed run, onSucceeded receives
+ * one BrowserStatusSuccess, after a first attempt (no staged-miss retry) that
+ * exited 0 and returned a validated port, never for a closed, deferred,
+ * invalid or rejected status. It changes no command, option or result.
  */
 export async function getPrivateStreamPort(
   sandbox: Sandbox,
@@ -628,16 +1016,26 @@ export async function getPrivateStreamPort(
   recognizeClosed = false,
   observeProgress = false,
   deferDuringOpen = false,
+  onSucceeded?: (success: BrowserStatusSuccess) => void,
 ) {
   const observed = observeProgress && onRejected !== undefined;
+  // Only a sampled run reads the extra clocks and returned stderr.
+  const sampled = observed && onSucceeded !== undefined;
+  let succeeded:
+    | {
+        stagedPath: string | null;
+        startedAt: number | undefined;
+        acknowledgedAt: number | undefined;
+        completedAt: number | undefined;
+        writeDelivery: ReturnType<typeof statusWriteDeliveryObserver>;
+      }
+    | undefined;
   const closed: { recognize_closed?: true; observe_progress?: true } = {
     ...(recognizeClosed && { recognize_closed: true }),
     ...(observed && { observe_progress: true }),
   };
   const deferOpen = deferDuringOpen && !ownedListener;
-  const command = browserDaemonCommand(
-    session.directory,
-    browserSessionName,
+  const daemonRequest: Parameters<typeof browserDaemonCommand>[2] =
     ownedListener
       ? { action: "stream_status", owned_port: true, ...closed }
       : {
@@ -645,11 +1043,30 @@ export async function getPrivateStreamPort(
           ...(deferDuringWait && { defer_wait: true as const }),
           ...(deferOpen && { defer_open: true as const }),
           ...closed,
-        },
-  );
+        };
+  const buildCommand = (stagedPath: string | null) =>
+    stagedPath
+      ? stagedDaemonCommand(
+          stagedPath,
+          session.directory,
+          browserSessionName,
+          daemonRequest,
+        )
+      : browserDaemonCommand(
+          session.directory,
+          browserSessionName,
+          daemonRequest,
+        );
   const options = { ...buildSandboxCommandOptions(sandbox), timeoutMs: 7_000 };
-  let result: CommandResult;
-  if (!onRejected) result = await sandbox.commands.run(command, options);
+  let result!: CommandResult;
+  if (!onRejected)
+    result = await runStagedForegroundCommand(
+      sandbox,
+      session.sandboxId,
+      "daemon",
+      buildCommand,
+      options,
+    );
   else {
     // The SDK's foreground run is exactly this start then the same handle's
     // wait: one request, deadline, handshake timer and signal, no new timer.
@@ -660,65 +1077,110 @@ export async function getPrivateStreamPort(
         /* Observers cannot replace the SDK rejection. */
       }
     };
-    const startedAt = monotonicNow();
-    let handle: CommandHandle;
-    try {
-      handle = await sandbox.commands.run(command, {
-        ...options,
-        background: true,
-      });
-    } catch (error) {
-      report({ error, phase: "start" });
-      throw error;
-    }
-    const acknowledgedAt = monotonicNow();
-    try {
-      result = await handle.wait();
-    } catch (error) {
-      let progress: StatusWaitProgress | undefined;
-      let deliveredExitProgress: StatusProgressLabel | undefined;
+    for (let attempt = 0; ; attempt++) {
+      const stagedPath = await ensureStagedScript(
+        sandbox,
+        session.sandboxId,
+        "daemon",
+        attempt > 0,
+      );
+      const command = buildCommand(stagedPath);
+      // Only the opted-in GET's own run; nothing is observed otherwise.
+      const writeDelivery = observed
+        ? statusWriteDeliveryObserver(sampled)
+        : undefined;
+      const startedAt = monotonicNow();
+      let handle: CommandHandle;
       try {
-        if (observed) {
-          if (error instanceof CommandExitError) {
-            const result = Object.getOwnPropertyDescriptor(
-              error,
-              "result",
-            )?.value;
-            if (result?.exitCode === 3) {
-              const label = readStatusProgressLabel(() => result.stderr);
-              if (label !== "unrecognized" && label !== "unreadable")
-                deliveredExitProgress = label;
+        handle = await sandbox.commands.run(command, {
+          ...options,
+          background: true,
+          ...(writeDelivery && { onStderr: writeDelivery.onStderr }),
+        });
+      } catch (error) {
+        report({ error, phase: "start" });
+        throw error;
+      }
+      const acknowledgedAt = monotonicNow();
+      try {
+        result = await handle.wait();
+        // monotonicNow never throws; nothing here can reach the catch below.
+        const completedAt = sampled ? monotonicNow() : undefined;
+        if (attempt === 0 && isStagedScriptMissingResult(result, stagedPath))
+          continue;
+        if (sampled && attempt === 0 && writeDelivery)
+          succeeded = {
+            stagedPath,
+            startedAt,
+            acknowledgedAt,
+            completedAt,
+            writeDelivery,
+          };
+        break;
+      } catch (error) {
+        if (attempt === 0 && isStagedScriptMissingError(error, stagedPath))
+          continue;
+        let progress: StatusWaitProgress | undefined;
+        let progressLabel: StatusProgressLabel | undefined;
+        let deliveredExitProgress: StatusProgressLabel | undefined;
+        try {
+          if (observed) {
+            if (error instanceof CommandExitError) {
+              const result = Object.getOwnPropertyDescriptor(
+                error,
+                "result",
+              )?.value;
+              if (result?.exitCode === 3) {
+                const label = readStatusProgressLabel(() => result.stderr);
+                if (label !== "unrecognized" && label !== "unreadable")
+                  deliveredExitProgress = label;
+              }
+            } else {
+              const rejectedAt = monotonicNow();
+              progressLabel = readStatusProgressLabel(() => handle.stderr);
+              progress = `${progressLabel}:${statusElapsedLabel(startedAt, rejectedAt)}`;
             }
-          } else {
-            progress = statusWaitProgress(
-              () => handle.stderr,
-              startedAt,
-              monotonicNow(),
-            );
           }
+        } catch {
+          /* Optional progress cannot replace the SDK rejection. */
         }
-      } catch {
-        /* Optional progress cannot replace the SDK rejection. */
+        let timeoutOrigin: StatusWaitTimeoutOrigin | undefined;
+        try {
+          // The same opt-in; a delivered exit is never a TimeoutError.
+          if (observed) timeoutOrigin = statusWaitTimeoutOrigin(error);
+        } catch {
+          /* An unreadable value omits only this hint. */
+        }
+        let writeProgressDelivery: StatusDeliveryElapsedLabel | undefined;
+        try {
+          // Only the SDK's own command deadline, beside a sampled marker.
+          if (timeoutOrigin === "rpc_deadline" && progressLabel !== undefined)
+            writeProgressDelivery = writeDelivery?.delivered(
+              progressLabel,
+              startedAt,
+            ).write;
+        } catch {
+          /* Optional timing cannot replace the SDK rejection. */
+        }
+        const statusScript =
+          timeoutOrigin === "rpc_deadline" && progress !== undefined
+            ? statusScriptSelection(stagedPath)
+            : undefined;
+        report({
+          error,
+          phase: "wait",
+          ...(typeof startedAt === "number" &&
+            typeof acknowledgedAt === "number" && {
+              startAckMs: acknowledgedAt - startedAt,
+            }),
+          ...(progress !== undefined && { progress }),
+          ...(timeoutOrigin !== undefined && { timeoutOrigin }),
+          ...(deliveredExitProgress !== undefined && { deliveredExitProgress }),
+          ...(writeProgressDelivery !== undefined && { writeProgressDelivery }),
+          ...(statusScript !== undefined && { statusScript }),
+        });
+        throw error;
       }
-      let timeoutOrigin: StatusWaitTimeoutOrigin | undefined;
-      try {
-        // The same opt-in; a delivered exit is never a TimeoutError.
-        if (observed) timeoutOrigin = statusWaitTimeoutOrigin(error);
-      } catch {
-        /* An unreadable value omits only this hint. */
-      }
-      report({
-        error,
-        phase: "wait",
-        ...(typeof startedAt === "number" &&
-          typeof acknowledgedAt === "number" && {
-            startAckMs: acknowledgedAt - startedAt,
-          }),
-        ...(progress !== undefined && { progress }),
-        ...(timeoutOrigin !== undefined && { timeoutOrigin }),
-        ...(deliveredExitProgress !== undefined && { deliveredExitProgress }),
-      });
-      throw error;
     }
   }
   if (result.exitCode !== 0) throw new BrowserPreviewUnavailable("closed");
@@ -750,6 +1212,34 @@ export async function getPrivateStreamPort(
     (port as number) > 65535
   )
     throw new BrowserPreviewUnavailable("loading");
+  if (succeeded && onSucceeded) {
+    try {
+      const script = statusScriptSelection(succeeded.stagedPath);
+      if (script !== undefined) {
+        const progress = readStatusProgressLabel(() => result.stderr);
+        const { entry, write } = succeeded.writeDelivery.delivered(
+          progress,
+          succeeded.startedAt,
+        );
+        onSucceeded({
+          script,
+          progress,
+          ack: statusElapsedLabel(
+            succeeded.startedAt,
+            succeeded.acknowledgedAt,
+          ),
+          elapsed: statusElapsedLabel(
+            succeeded.startedAt,
+            succeeded.completedAt,
+          ),
+          ...(entry !== undefined && { entry_delivery: entry }),
+          ...(write !== undefined && { write_delivery: write }),
+        });
+      }
+    } catch {
+      /* Telemetry cannot change the returned port. */
+    }
+  }
   return port as number;
 }
 
@@ -1069,6 +1559,44 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // A declaration, not the daemon's active command, its progress or a cause. Absent is
   // unmeasured (older writer or helper, any other argv, count or stage, or budget).
   capture_active_other_command_v1?: "eval";
+  // Opted-in passive status only, a delivered exit3 awaiting_response beside the
+  // selected session's recent sticky OPEN that completed with exit 1 (so no queue
+  // counts above) and its recent live STARTED other wrapper, both matched again
+  // after one sample of the selected daemon's own listener: which connection kinds
+  // were visible (pending not yet accepted, held accepted by that daemon PID). They
+  // may include the helper's own connection. Not which client, command or lock
+  // owner, request acceptance or a cause. Absent is unmeasured (older helper, any
+  // unverified sample or record, budget, cap or any other stage or exit).
+  capture_failed_open_listener_queue_v1?: (typeof BROWSER_FAILED_OPEN_LISTENER_QUEUES)[number];
+  // Browser Preview GET's own fresh observed status only (no OPEN deferral needed), a
+  // delivered exit3 awaiting_response beside the queue counts above with exactly one
+  // held and at least one pending, after the selected session's older sticky OPEN that
+  // completed with exit 0 and its latest wrapper, an older completed other command
+  // that exited 1: whether that held connection's inode was already held in one sample
+  // taken before the helper connected (same socket, daemon PID and start ticks,
+  // listener and records). A timing observation, not which client it is, the lock
+  // owner, request acceptance or a cause. Absent is unmeasured (older helper, any
+  // unverified sample or record, budget, cap or any other stage or exit).
+  capture_completed_open_preconnect_held_v1?: "present" | "absent";
+  // Browser Preview GET's own fresh observed status only (no OPEN deferral needed), a
+  // delivered exit3 awaiting_response beside the queue counts above with exactly one
+  // held and at least one pending, after the selected session's sticky OPEN that
+  // completed with exit 0 and its latest wrapper, a recent live STARTED other command of
+  // class other whose exact incarnation is visible: whether that held connection's inode
+  // was already held in one sample taken before the helper connected (same socket, daemon
+  // PID and start ticks, listener and records). A timing observation, not which client
+  // it is, the wrapper's command, the lock owner, request acceptance or a cause. Absent
+  // is unmeasured (older helper, any unverified sample or record, budget, cap or any
+  // other stage or exit).
+  capture_live_other_preconnect_held_v1?: "present" | "absent";
+  // Likewise beside that same recent live STARTED other wrapper and successful sticky OPEN
+  // with its daemon PID recorded and visible to this UID, but with none pending and two to
+  // four held: how many of those held connections' inodes the one pre-connect sample also
+  // held (same socket, daemon PID and start ticks, listener and records). Sampled private
+  // set overlap only, not ownership, which client, the wrapper's command, the lock owner,
+  // request acceptance or a cause. Absent is unmeasured (older helper, any unverified
+  // sample or record, contradictory code, budget, cap or any other stage, count or exit).
+  capture_multiheld_preconnect_overlap_v1?: "none" | "some" | "all";
   capture_close_receipt_version?: 1;
   capture_close_receipt_status?:
     "unavailable" | "not_observed" | "unreadable" | "recorded";
@@ -1082,6 +1610,13 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // that refused it. Proves neither that a close ran nor its absence, and is no cause.
   // Absent is unmeasured (older helper, budget or an unclassified error).
   capture_close_proof_failure_v1?: (typeof BROWSER_CLOSE_PROOF_FAILURES)[number];
+  // That same recognizeClosed status exit2 with no close proof only, beside the selected
+  // session's lt10s sticky CLOSE completed with exit 0 that the helper matched to the
+  // latest wrapper's same completed exit-0 CLOSE: the wrapper's own recorded proof
+  // decision for that CLOSE (a pre-close check that skipped publication, or whether the
+  // existing replacement returned). Not a cause or the CLI's effect. Absent is
+  // unmeasured (older writer, any other record or stage, or budget).
+  capture_close_proof_publication_v1?: (typeof BROWSER_CLOSE_PROOF_PUBLICATIONS)[number];
   // Same recognizeClosed status exit2 with no close proof only: the helper reread
   // the selected session's latest wrapper and sticky OPEN records once and both still
   // showed that same plain OPEN STARTED with its exact incarnation visible. Not daemon
@@ -1104,9 +1639,25 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // check reporting the sandbox gone mid-request); unclassified for any other
   // TimeoutError. A hint about the SDK's error family, not a cause.
   capture_sdk_wait_timeout_origin_v1?: StatusWaitTimeoutOrigin;
+  // Opted-in non-fresh GET's own frame_bridge SDK TimeoutError only, as one
+  // pair: start means the SDK returned no process handle; wait means it did and
+  // that handle's wait rejected. The origin is the same closed hint as above.
+  capture_frame_bridge_sdk_phase_v1?: "start" | "wait";
+  capture_frame_bridge_timeout_origin_v1?: StatusWaitTimeoutOrigin;
   // Opted-in status wait only, with a settled helper-deadline result (exit 3).
   // A recognized frame establishes delivery on this command.
   capture_sdk_delivered_exit_progress_v1?: StatusProgressLabel;
+  // Same opted-in GET wait rejection with the rpc_deadline origin only, beside
+  // a marker whose exact recognized sequence includes the local write-attempt
+  // frame: coarse time from before the start request until this run's own SDK
+  // stderr callback first received that complete prefix, by this server's
+  // monotonic clock. Not guest write, daemon receipt or transport latency, and
+  // not a cause. Absent is unmeasured, never "not delivered".
+  capture_sdk_write_progress_delivery_v1?: StatusDeliveryElapsedLabel;
+  // Same rpc_deadline wait rejection beside that marker only: whether the final
+  // attempt's command was built from the staged /dev/shm or /tmp daemon helper
+  // path or the inline program. A selection, not execution or a cause.
+  capture_status_script_v1?: StatusScriptSelection;
   // Fresh_read only: the SDK read call or converting its result, with the SDK
   // projection only for sdk_read. Absent means unmeasured (other stages, older
   // builds, or a cleanup exception that replaced the failure), never none.
@@ -1117,6 +1668,16 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   capture_fresh_read_type_error_signal?:
     "fetch_failed" | "other_type_error" | "unreadable";
   capture_fresh_read_transport_code?: string;
+  // Opted-in GET fresh_stat only: whether that exact SDK stat call failed, the
+  // existing size bound refused its result, or a synchronous cleanup exception
+  // replaced either failure. Only sdk_rejected carries the closed SDK labels.
+  // Never the path, size or message; absent is unmeasured, never "none".
+  capture_fresh_stat_v1?: "sdk_rejected" | "size_rejected" | "cleanup_replaced";
+  capture_fresh_stat_error_kind?: string;
+  capture_fresh_stat_http_status?: number | "none" | "other";
+  capture_fresh_stat_type_error_signal?:
+    "fetch_failed" | "other_type_error" | "unreadable";
+  capture_fresh_stat_transport_code?: string;
 };
 
 /** The whole version-1 group; only an SDK read carries the bounded SDK labels. */
@@ -1142,6 +1703,31 @@ function freshReadContext(
       : {
           capture_fresh_read_type_error_signal: cloud.cloud_type_error_signal,
           capture_fresh_read_transport_code: cloud.cloud_transport_code,
+        }),
+  };
+}
+
+type FreshStatContext = Pick<
+  BrowserCaptureFailureContext,
+  Extract<keyof BrowserCaptureFailureContext, `capture_fresh_stat_${string}`>
+>;
+
+/** The whole version-1 group; only an SDK stat carries the bounded SDK labels. */
+function freshStatContext(
+  outcome: NonNullable<BrowserCaptureFailureContext["capture_fresh_stat_v1"]>,
+  error: unknown,
+): FreshStatContext {
+  if (outcome !== "sdk_rejected") return { capture_fresh_stat_v1: outcome };
+  const cloud = checkpointCloudErrorContext(error);
+  return {
+    capture_fresh_stat_v1: outcome,
+    capture_fresh_stat_error_kind: cloud.cloud_error_kind,
+    capture_fresh_stat_http_status: cloud.cloud_http_status,
+    ...(cloud.cloud_type_error_signal === undefined
+      ? {}
+      : {
+          capture_fresh_stat_type_error_signal: cloud.cloud_type_error_signal,
+          capture_fresh_stat_transport_code: cloud.cloud_transport_code,
         }),
   };
 }
@@ -1241,12 +1827,23 @@ function screenshotJpegSize(bytes: Buffer) {
  * then rejects with the existing closed state.
  * With onFailure, only that GET opts into observeStatusProgress for its own
  * port lookup, adding one bounded progress field to an SDK wait rejection,
- * plus a closed origin hint when that rejection is an SDK TimeoutError.
+ * plus a closed origin hint when that rejection is an SDK TimeoutError, and
+ * for the rpc_deadline origin a coarse first-delivery time of the helper's
+ * write-attempt prefix.
+ * For an observed lookup, the matching fresh or owned-port callback receives one
+ * closed BrowserStatusSuccess control when the status returns a validated
+ * port from its first attempt; it changes no command, result or failure.
  * Only that GET's passive fresh Agent refresh opts into freshScreenshotOnly for
  * its own port lookup: after status validates the selected session it skips the
  * frame bridge, whose image the fresh screenshot would replace anyway, and
  * returns that screenshot with its own verified JPEG dimensions. Every other
  * caller keeps the bridge frame and its dimensions.
+ * With onFailure, only that GET opts into observeFreshStat, adding one closed
+ * fresh_stat outcome group without changing the stat, read or cleanup calls.
+ * With onFailure, only that GET opts into observeFrameBridgeSdkPhase: its own
+ * non-fresh bridge run is then the pinned SDK's foreground run split into the
+ * same start (background) and one wait on that handle, so an SDK TimeoutError
+ * records which call rejected and its closed origin hint.
  */
 export async function captureBrowserFrame(
   sandbox: Sandbox,
@@ -1261,13 +1858,28 @@ export async function captureBrowserFrame(
     recognizeClosed?: boolean;
     observeStatusProgress?: boolean;
     freshScreenshotOnly?: boolean;
+    observeFreshStat?: boolean;
+    observeFrameBridgeSdkPhase?: boolean;
+    onStatusSuccess?: (control: BrowserStatusSuccess) => void;
+    onOwnedStatusSuccess?: (control: BrowserStatusSuccess) => void;
   },
 ) {
   let stage: BrowserCaptureFailureContext["capture_stage"] = "stream_status";
   let decodeDiagnostic: FrameDecodeDiagnostic = {};
   let returnedBridgeFailure: unknown;
+  // The exact bridge SDK rejection, for identity matching only.
+  let bridgeRejection: { error: unknown; phase: "start" | "wait" } | undefined;
+  const observeBridgeSdkPhase =
+    onFailure !== undefined &&
+    !requireFresh &&
+    streamPort === undefined &&
+    options?.observeFrameBridgeSdkPhase === true;
   let statusRejection: StatusCommandRejection | undefined;
   let freshReadPhase: "sdk_read" | "bytes_convert" | undefined;
+  // The exact fresh_stat failure this capture threw, for identity matching only.
+  let freshStatFailure:
+    { outcome: "sdk_rejected" | "size_rejected"; error: unknown } | undefined;
+  let freshStatCleanupReplaced = false;
   const deferDuringWait =
     requireFresh &&
     streamPort === undefined &&
@@ -1276,14 +1888,17 @@ export async function captureBrowserFrame(
     requireFresh &&
     streamPort === undefined &&
     options?.deferDuringOpen === true;
+  const statusObservesProgress =
+    onFailure !== undefined &&
+    streamPort === undefined &&
+    options?.observeStatusProgress === true;
+  const statusObservesFresh = statusObservesProgress && requireFresh;
   // This request's own status lookup that opts in, with or without owned_port.
   const statusRecognizesClosed =
     streamPort === undefined && options?.recognizeClosed === true;
   const screenshotRecognizesClosed = requireFresh && statusRecognizesClosed;
   const freshScreenshotOnly =
-    requireFresh &&
-    streamPort === undefined &&
-    options?.freshScreenshotOnly === true;
+    requireFresh && options?.freshScreenshotOnly === true;
   try {
     const port =
       streamPort ??
@@ -1300,6 +1915,11 @@ export async function captureBrowserFrame(
         options?.recognizeClosed === true,
         options?.observeStatusProgress === true,
         deferDuringOpen,
+        statusObservesProgress
+          ? requireFresh
+            ? options?.onStatusSuccess
+            : options?.onOwnedStatusSuccess
+          : undefined,
       ));
     // Assigned by the bridge frame, or only by the fresh screenshot below.
     let imageUrl = "";
@@ -1308,13 +1928,60 @@ export async function captureBrowserFrame(
     let capturedAt = 0;
     if (!freshScreenshotOnly) {
       stage = "frame_bridge";
-      const result = await sandbox.commands.run(
-        browserBridgeCommand(port, "frame"),
-        {
-          ...buildSandboxCommandOptions(sandbox),
-          timeoutMs: 8_000,
-        },
-      );
+      const buildBridgeCommand = (stagedPath: string | null) =>
+        stagedPath
+          ? stagedBridgeCommand(stagedPath, port, "frame")
+          : browserBridgeCommand(port, "frame");
+      const bridgeOptions = {
+        ...buildSandboxCommandOptions(sandbox),
+        timeoutMs: 8_000,
+      };
+      let result!: CommandResult;
+      if (!observeBridgeSdkPhase)
+        result = await runStagedForegroundCommand(
+          sandbox,
+          session.sandboxId,
+          "bridge",
+          buildBridgeCommand,
+          bridgeOptions,
+        );
+      else {
+        // The pinned SDK's foreground run is exactly this start then the same
+        // handle's wait: one request, deadline and timer, no retry or callback.
+        for (let attempt = 0; ; attempt++) {
+          const stagedPath = await ensureStagedScript(
+            sandbox,
+            session.sandboxId,
+            "bridge",
+            attempt > 0,
+          );
+          const bridgeCommand = buildBridgeCommand(stagedPath);
+          let handle: CommandHandle;
+          try {
+            handle = await sandbox.commands.run(bridgeCommand, {
+              ...bridgeOptions,
+              background: true,
+            });
+          } catch (error) {
+            bridgeRejection = { error, phase: "start" };
+            throw error;
+          }
+          try {
+            result = await handle.wait();
+            if (
+              attempt === 0 &&
+              isStagedScriptMissingResult(result, stagedPath)
+            )
+              continue;
+            break;
+          } catch (error) {
+            if (attempt === 0 && isStagedScriptMissingError(error, stagedPath))
+              continue;
+            bridgeRejection = { error, phase: "wait" };
+            throw error;
+          }
+        }
+      }
       if (result.exitCode !== 0) {
         returnedBridgeFailure = result;
         throw new BrowserPreviewUnavailable(
@@ -1374,17 +2041,33 @@ export async function captureBrowserFrame(
       let screenshotDeferred = false;
       try {
         stage = "fresh_screenshot";
-        const screenshot = await sandbox.commands.run(
-          browserDaemonCommand(session.directory, browserSessionName, {
-            action: "screenshot",
-            path,
-            format: "jpeg",
-            quality: 65,
-            ...(deferDuringWait && { defer_wait: true as const }),
-            ...(screenshotRecognizesClosed && {
-              recognize_closed: true as const,
-            }),
+        const screenshotRequest: Parameters<typeof browserDaemonCommand>[2] = {
+          action: "screenshot",
+          path,
+          format: "jpeg",
+          quality: 65,
+          ...(deferDuringWait && { defer_wait: true as const }),
+          ...(screenshotRecognizesClosed && {
+            recognize_closed: true as const,
           }),
+        };
+        const screenshot = await runStagedForegroundCommand(
+          sandbox,
+          session.sandboxId,
+          "daemon",
+          (stagedPath) =>
+            stagedPath
+              ? stagedDaemonCommand(
+                  stagedPath,
+                  session.directory,
+                  browserSessionName,
+                  screenshotRequest,
+                )
+              : browserDaemonCommand(
+                  session.directory,
+                  browserSessionName,
+                  screenshotRequest,
+                ),
           {
             ...buildSandboxCommandOptions(sandbox),
             timeoutMs: 8_000,
@@ -1409,12 +2092,21 @@ export async function captureBrowserFrame(
           throw new BrowserPreviewRefreshDeferred();
         }
         stage = "fresh_stat";
-        const info = await sandbox.files.getInfo(path, {
-          user: "root",
-          requestTimeoutMs: 4_000,
-        });
-        if (info.size < 4 || info.size > 675_000)
-          throw new BrowserPreviewUnavailable("disconnected");
+        let info: Awaited<ReturnType<typeof sandbox.files.getInfo>>;
+        try {
+          info = await sandbox.files.getInfo(path, {
+            user: "root",
+            requestTimeoutMs: 4_000,
+          });
+        } catch (error) {
+          freshStatFailure = { outcome: "sdk_rejected", error };
+          throw error;
+        }
+        if (info.size < 4 || info.size > 675_000) {
+          const error = new BrowserPreviewUnavailable("disconnected");
+          freshStatFailure = { outcome: "size_rejected", error };
+          throw error;
+        }
         stage = "fresh_read";
         freshReadPhase = "sdk_read";
         const bytes = await sandbox.files.read(path, {
@@ -1448,6 +2140,8 @@ export async function captureBrowserFrame(
           } catch (error) {
             // This cleanup exception replaces any read failure; never attribute it.
             freshReadPhase = undefined;
+            // Nor a stat failure: it is classified only as that replacement.
+            freshStatCleanupReplaced = stage === "fresh_stat";
             throw error;
           }
         }
@@ -1536,6 +2230,10 @@ export async function captureBrowserFrame(
         | "capture_open_start_write_order_v1"
         | "capture_open_preconnect_held_v1"
         | "capture_active_other_command_v1"
+        | "capture_failed_open_listener_queue_v1"
+        | "capture_completed_open_preconnect_held_v1"
+        | "capture_live_other_preconnect_held_v1"
+        | "capture_multiheld_preconnect_overlap_v1"
         | "capture_close_receipt_version"
         | "capture_close_receipt_status"
         | "capture_close_phase"
@@ -1544,6 +2242,7 @@ export async function captureBrowserFrame(
         | "capture_close_age"
         | "capture_close_open_order"
         | "capture_close_proof_failure_v1"
+        | "capture_close_proof_publication_v1"
         | "capture_open_pre_socket_v1"
       > = {};
       try {
@@ -1970,7 +2669,122 @@ export async function captureBrowserFrame(
                   parsed?.e1 === 1
                 )
                   precondition.capture_active_other_command_v1 = "eval";
+                // Only this request's own fresh observed status, at its delivered exit3
+                // (never an SDK wait origin), beside the completed OPEN branch above and
+                // the latest wrapper's older completed other command that exited 1.
+                const completedPreconnectHeld = parsed?.h;
+                if (
+                  stage === "stream_status" &&
+                  statusObservesFresh &&
+                  statusRejection?.error === error &&
+                  statusRejection.phase === "wait" &&
+                  statusRejection.timeoutOrigin === undefined &&
+                  precondition.capture_open_phase === "completed" &&
+                  precondition.capture_open_exit_code === 0 &&
+                  precondition.capture_open_age === "older" &&
+                  precondition.capture_wrapper_action === "other" &&
+                  precondition.capture_wrapper_phase === "completed" &&
+                  precondition.capture_wrapper_exit_code === 1 &&
+                  precondition.capture_wrapper_session_matches === true &&
+                  precondition.capture_wrapper_age === "older" &&
+                  queue[1] >= 1 &&
+                  queue[2] === 1 &&
+                  (completedPreconnectHeld === 1 ||
+                    completedPreconnectHeld === 2) &&
+                  Buffer.byteLength(stdout, "utf8") <= 544
+                )
+                  precondition.capture_completed_open_preconnect_held_v1 =
+                    completedPreconnectHeld === 1 ? "present" : "absent";
+                // Likewise, beside the completed OPEN branch above and the latest
+                // wrapper's recent live STARTED other command of class other.
+                const liveOtherStatusDeadline =
+                  stage === "stream_status" &&
+                  statusObservesFresh &&
+                  statusRejection?.error === error &&
+                  statusRejection.phase === "wait" &&
+                  statusRejection.timeoutOrigin === undefined &&
+                  precondition.capture_open_phase === "completed" &&
+                  precondition.capture_open_exit_code === 0 &&
+                  precondition.capture_open_age !== undefined &&
+                  precondition.capture_open_age !== "unknown" &&
+                  precondition.capture_wrapper_action === "other" &&
+                  precondition.capture_wrapper_phase === "started" &&
+                  precondition.capture_wrapper_session_matches === true &&
+                  precondition.capture_wrapper_process_visibility ===
+                    "same_incarnation_visible" &&
+                  precondition.capture_wrapper_command_class === "other" &&
+                  (precondition.capture_wrapper_age === "lt10s" ||
+                    precondition.capture_wrapper_age === "lt60s") &&
+                  Buffer.byteLength(stdout, "utf8") <= 544;
+                const liveOtherPreconnectHeld = parsed?.g;
+                if (
+                  liveOtherStatusDeadline &&
+                  queue[1] >= 1 &&
+                  queue[2] === 1 &&
+                  // The helper never sends both codes; either beside the other is malformed.
+                  parsed?.h === undefined &&
+                  (liveOtherPreconnectHeld === 1 ||
+                    liveOtherPreconnectHeld === 2)
+                )
+                  precondition.capture_live_other_preconnect_held_v1 =
+                    liveOtherPreconnectHeld === 1 ? "present" : "absent";
+                // This also requires a recorded daemon PID visible to the same UID,
+                // no pending connections, and two to four held. The packet cannot
+                // include a one-held or other OPEN diagnostic alongside m.
+                const multiHeldOverlap = parsed?.m;
+                if (
+                  liveOtherStatusDeadline &&
+                  precondition.capture_daemon_pid_status === "recorded" &&
+                  precondition.capture_daemon_process_visibility ===
+                    "same_uid" &&
+                  queue[1] === 0 &&
+                  queue[2] >= 2 &&
+                  queue[2] <= 4 &&
+                  ["h", "g", "ph1", "fq1"].every(
+                    (key) => parsed?.[key] === undefined,
+                  ) &&
+                  (multiHeldOverlap === 1 ||
+                    multiHeldOverlap === 2 ||
+                    multiHeldOverlap === 3)
+                )
+                  precondition.capture_multiheld_preconnect_overlap_v1 = (
+                    ["none", "some", "all"] as const
+                  )[multiHeldOverlap - 1];
               }
+              // Only this request's own OPEN opt-in, at its status lookup's delivered
+              // exit3 (never an SDK wait origin), beside the same published records the
+              // helper rechecked; its OPEN failed, so the queue counts above are absent.
+              const failedOpenQueue = parsed?.fq1;
+              if (
+                stage === "stream_status" &&
+                code === 3 &&
+                deferDuringOpen &&
+                statusRejection?.error === error &&
+                statusRejection.phase === "wait" &&
+                statusRejection.timeoutOrigin === undefined &&
+                precondition.capture_deadline_phase === "awaiting_response" &&
+                // The helper never sends both codes; either beside the other is malformed.
+                parsed?.q1 === undefined &&
+                precondition.capture_open_receipt_status === "recorded" &&
+                precondition.capture_open_phase === "completed" &&
+                precondition.capture_open_exit_code === 1 &&
+                precondition.capture_open_session_matches === true &&
+                (precondition.capture_open_age === "lt10s" ||
+                  precondition.capture_open_age === "lt60s") &&
+                precondition.capture_wrapper_action === "other" &&
+                precondition.capture_wrapper_phase === "started" &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_wrapper_process_visibility ===
+                  "same_incarnation_visible" &&
+                (precondition.capture_wrapper_age === "lt10s" ||
+                  precondition.capture_wrapper_age === "lt60s") &&
+                Number.isInteger(failedOpenQueue) &&
+                failedOpenQueue >= 0 &&
+                failedOpenQueue < BROWSER_FAILED_OPEN_LISTENER_QUEUES.length &&
+                Buffer.byteLength(stdout, "utf8") <= 544
+              )
+                precondition.capture_failed_open_listener_queue_v1 =
+                  BROWSER_FAILED_OPEN_LISTENER_QUEUES[failedOpenQueue];
               const openIdle = parsed?.open_idle;
               if (
                 precondition.capture_open_receipt_status === "recorded" &&
@@ -2025,11 +2839,37 @@ export async function captureBrowserFrame(
                   precondition.capture_close_open_order = order;
                 }
               }
+              // The helper also matches that CLOSE to the latest wrapper's record by
+              // session and timestamp; neither is exported, so recheck what is.
+              const closePublication = parsed?.c1;
+              if (
+                stage === "stream_status" &&
+                code === 2 &&
+                statusRecognizesClosed &&
+                precondition.capture_precondition_reason === "socket_stat" &&
+                precondition.capture_precondition_error === "missing" &&
+                precondition.capture_close_proof_failure_v1 ===
+                  "proof_absent" &&
+                precondition.capture_wrapper_action === "close" &&
+                precondition.capture_wrapper_phase === "completed" &&
+                precondition.capture_wrapper_exit_code === 0 &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_close_receipt_status === "recorded" &&
+                precondition.capture_close_phase === "completed" &&
+                precondition.capture_close_exit_code === 0 &&
+                precondition.capture_close_scope === "selected_session" &&
+                precondition.capture_close_age === "lt10s" &&
+                Number.isInteger(closePublication) &&
+                closePublication >= 0 &&
+                closePublication < BROWSER_CLOSE_PROOF_PUBLICATIONS.length
+              )
+                precondition.capture_close_proof_publication_v1 =
+                  BROWSER_CLOSE_PROOF_PUBLICATIONS[closePublication];
             }
           }
         } else
           kind =
-            error instanceof TimeoutError
+            unwrapE2BUnreachableError(error) instanceof TimeoutError
               ? "timeout"
               : error instanceof BrowserPreviewUnavailable
                 ? "preview_unavailable"
@@ -2053,7 +2893,10 @@ export async function captureBrowserFrame(
       let sdkPhase: ReturnType<typeof statusSdkPhaseContext> = {};
       let sdkProgress: Pick<
         BrowserCaptureFailureContext,
-        "capture_sdk_wait_progress_v1" | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_wait_progress_v1"
+        | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_write_progress_delivery_v1"
+        | "capture_status_script_v1"
       > = {};
       try {
         // Only this exact SDK rejection; an exit already proves a returned handle.
@@ -2064,7 +2907,13 @@ export async function captureBrowserFrame(
           !(error instanceof CommandExitError)
         ) {
           sdkPhase = statusSdkPhaseContext(statusRejection);
-          const { phase, progress, timeoutOrigin } = statusRejection;
+          const {
+            phase,
+            progress,
+            timeoutOrigin,
+            writeProgressDelivery,
+            statusScript,
+          } = statusRejection;
           sdkProgress = {
             ...(progress !== undefined && {
               capture_sdk_wait_progress_v1: progress,
@@ -2073,10 +2922,44 @@ export async function captureBrowserFrame(
               timeoutOrigin !== undefined && {
                 capture_sdk_wait_timeout_origin_v1: timeoutOrigin,
               }),
+            ...(phase === "wait" &&
+              progress !== undefined &&
+              timeoutOrigin === "rpc_deadline" &&
+              writeProgressDelivery !== undefined && {
+                capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
+              }),
+            ...(phase === "wait" &&
+              progress !== undefined &&
+              timeoutOrigin === "rpc_deadline" &&
+              statusScript !== undefined && {
+                capture_status_script_v1: statusScript,
+              }),
           };
         }
       } catch {
         /* An unreadable phase omits the group and keeps the original rejection. */
+      }
+      let bridgeSdkPhase: Pick<
+        BrowserCaptureFailureContext,
+        | "capture_frame_bridge_sdk_phase_v1"
+        | "capture_frame_bridge_timeout_origin_v1"
+      > = {};
+      try {
+        // Only this exact SDK TimeoutError; an exit or success records nothing.
+        if (
+          stage === "frame_bridge" &&
+          bridgeRejection &&
+          bridgeRejection.error === error
+        ) {
+          const timeoutOrigin = statusWaitTimeoutOrigin(error);
+          if (timeoutOrigin !== undefined)
+            bridgeSdkPhase = {
+              capture_frame_bridge_sdk_phase_v1: bridgeRejection.phase,
+              capture_frame_bridge_timeout_origin_v1: timeoutOrigin,
+            };
+        }
+      } catch {
+        /* An unreadable rejection omits the pair and keeps the original error. */
       }
       const deliveredExitProgress =
         stage === "stream_status" &&
@@ -2088,6 +2971,17 @@ export async function captureBrowserFrame(
       try {
         if (stage === "fresh_read" && freshReadPhase)
           freshRead = freshReadContext(freshReadPhase, error);
+      } catch {
+        /* An unreadable projection omits the group and keeps the rejection. */
+      }
+      let freshStat: FreshStatContext = {};
+      try {
+        if (options?.observeFreshStat === true && stage === "fresh_stat")
+          freshStat = freshStatCleanupReplaced
+            ? freshStatContext("cleanup_replaced", error)
+            : freshStatFailure && freshStatFailure.error === error
+              ? freshStatContext(freshStatFailure.outcome, error)
+              : {};
       } catch {
         /* An unreadable projection omits the group and keeps the rejection. */
       }
@@ -2105,6 +2999,8 @@ export async function captureBrowserFrame(
             capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
           }),
           ...freshRead,
+          ...freshStat,
+          ...bridgeSdkPhase,
         });
       } catch {
         /* Observers cannot change capture behavior. */
@@ -2162,13 +3058,29 @@ export async function resizeBrowserViewport(
   let returnedExitCode: number | "other" | undefined;
   let timeoutResult: unknown;
   try {
-    const result = await sandbox.commands.run(
-      browserDaemonCommand(session.directory, browserSessionName, {
-        action: "viewport",
-        width,
-        height,
-        deviceScaleFactor: 1,
-      }),
+    const viewportRequest: Parameters<typeof browserDaemonCommand>[2] = {
+      action: "viewport",
+      width,
+      height,
+      deviceScaleFactor: 1,
+    };
+    const result = await runStagedForegroundCommand(
+      sandbox,
+      session.sandboxId,
+      "daemon",
+      (stagedPath) =>
+        stagedPath
+          ? stagedDaemonCommand(
+              stagedPath,
+              session.directory,
+              browserSessionName,
+              viewportRequest,
+            )
+          : browserDaemonCommand(
+              session.directory,
+              browserSessionName,
+              viewportRequest,
+            ),
       {
         ...buildSandboxCommandOptions(sandbox),
         timeoutMs: 7_000,
@@ -2286,23 +3198,55 @@ export async function sendBrowserInput(
     const port =
       streamPort ??
       (await getPrivateStreamPort(sandbox, session, browserSessionName));
-    stage = "start_bridge";
-    const handle = await sandbox.commands.run(
-      browserBridgeCommand(port, "input"),
-      {
-        ...buildSandboxCommandOptions(sandbox),
-        background: true,
-        stdin: true,
-        timeoutMs: 8_000,
-      },
-    );
-    // Text, including passwords, remains only in protected process stdin.
-    stage = "send_stdin";
-    await handle.sendStdin(JSON.stringify(events));
-    stage = "close_stdin";
-    await handle.closeStdin();
-    stage = "wait_bridge";
-    const result = await handle.wait();
+    const payload = JSON.stringify(events);
+    let result!: CommandResult;
+    for (let attempt = 0; ; attempt++) {
+      const stagedPath = await ensureStagedScript(
+        sandbox,
+        session.sandboxId,
+        "bridge",
+        attempt > 0,
+      );
+      stage = "start_bridge";
+      const handle = await sandbox.commands.run(
+        stagedPath
+          ? stagedBridgeCommand(stagedPath, port, "input")
+          : browserBridgeCommand(port, "input"),
+        {
+          ...buildSandboxCommandOptions(sandbox),
+          background: true,
+          stdin: true,
+          timeoutMs: 8_000,
+        },
+      );
+      try {
+        // Text, including passwords, remains only in protected process stdin.
+        stage = "send_stdin";
+        await handle.sendStdin(payload);
+        stage = "close_stdin";
+        await handle.closeStdin();
+      } catch (stdinError) {
+        if (attempt === 0 && stagedPath !== null) {
+          const missing = await handle.wait().then(
+            (waited) => isStagedScriptMissingResult(waited, stagedPath),
+            (waitError) => isStagedScriptMissingError(waitError, stagedPath),
+          );
+          if (missing) continue;
+        }
+        throw stdinError;
+      }
+      stage = "wait_bridge";
+      try {
+        result = await handle.wait();
+        if (attempt === 0 && isStagedScriptMissingResult(result, stagedPath))
+          continue;
+        break;
+      } catch (waitError) {
+        if (attempt === 0 && isStagedScriptMissingError(waitError, stagedPath))
+          continue;
+        throw waitError;
+      }
+    }
     stage = "bridge_result";
     const resultCode = result.exitCode;
     if (resultCode !== 0) {

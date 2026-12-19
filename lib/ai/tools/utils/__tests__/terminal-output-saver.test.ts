@@ -1,5 +1,15 @@
-import { LocalFileRequestError } from "../local-sandbox-errors";
+import { IncompleteFileWriteError } from "../incomplete-file-write";
+import {
+  LocalFileRequestError,
+  markDesktopStopUnconfirmed,
+  NativePathResolutionError,
+} from "../local-sandbox-errors";
+import {
+  isDesktopTerminalWriteBlocked,
+  persistenceCommandError,
+} from "../persistence-failure";
 import { createHash } from "node:crypto";
+import { CommandExitError, NotEnoughSpaceError, SandboxError } from "e2b";
 import { describe, expect, it, jest } from "@jest/globals";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -421,6 +431,270 @@ describe("saveFullOutputToFile", () => {
     jest.useRealTimers();
   });
 
+  it("only follows a native chunk failure's direct data cause for a Desktop stop", () => {
+    const marked = markDesktopStopUnconfirmed(new Error("blocked"));
+    const chunk = new IncompleteFileWriteError(0, 2, "write", {
+      cause: marked,
+    });
+    expect(isDesktopTerminalWriteBlocked(chunk)).toBe(true);
+    expect(
+      isDesktopTerminalWriteBlocked(new Error("wrapped", { cause: marked })),
+    ).toBe(false);
+    expect(
+      isDesktopTerminalWriteBlocked(
+        new IncompleteFileWriteError(0, 2, "write", {
+          cause: new Error("blocked"),
+        }),
+      ),
+    ).toBe(false);
+    const getter = jest.fn(() => marked);
+    Object.defineProperty(chunk, "cause", { get: getter });
+    expect(isDesktopTerminalWriteBlocked(chunk)).toBe(false);
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  // HAC-311: the relay marks an error only from its own receipt of Desktop's
+  // native stop-unconfirmed frame. A second save would hit the same blocked
+  // setup command. Unmarked twins still retry.
+  it.each([
+    [
+      "native path resolution",
+      () =>
+        new NativePathResolutionError("command_failed", {
+          commandId: "0f8fad5b-d9cb-469f-a165-70867728950e",
+          receiverMode: "desktop_isolated",
+        }),
+    ],
+    [
+      "shell persistence command",
+      () =>
+        persistenceCommandError("Failed to create directory", {
+          exitCode: -1,
+          stderr: "PRIVATE /Users/someone/project stderr",
+        }),
+    ],
+  ] as const)(
+    "skips the retry only for a %s failure marked stop-unconfirmed",
+    async (_source, createError) => {
+      jest.useFakeTimers();
+      const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const save = async (error: Error) => {
+        const sandbox = createSandbox({
+          sandboxKind: "centrifugo",
+          nativeFileRelay: true,
+        });
+        // A replayed write would succeed, exposing any false recovery.
+        sandbox.files.write
+          .mockRejectedValueOnce(error)
+          .mockResolvedValueOnce(undefined);
+        const terminalWriter = jest.fn(async () => undefined);
+        const message = saveTruncatedOutput({
+          handler: {
+            wasTruncated: () => true,
+            getFullOutput: () => "PRIVATE output",
+            wasFullOutputCapped: () => false,
+          } as any,
+          sandbox: sandbox as any,
+          terminalWriter,
+          scopeId: CHAT_ID,
+        });
+        await jest.advanceTimersByTimeAsync(250);
+        return { message: await message, writes: sandbox.files.write };
+      };
+      try {
+        const control = createError();
+        expect(classifyTerminalOutputPersistenceFailure(control)).toBe(
+          "unknown",
+        );
+        const unmarked = await save(control);
+        expect(unmarked.writes).toHaveBeenCalledTimes(2);
+        expect(unmarked.message).not.toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE);
+        expect(event.mock.calls.at(-1)?.[1]).toMatchObject({
+          result: "recovered",
+          retry_decision: "retried",
+          attempt_count: 2,
+        });
+        expect(event.mock.calls.at(-1)?.[1]).not.toHaveProperty(
+          "desktop_stop_unconfirmed",
+        );
+
+        event.mockClear();
+        info.mockClear();
+        warn.mockClear();
+        const marked = await save(markDesktopStopUnconfirmed(createError()));
+        expect(marked.writes).toHaveBeenCalledTimes(1);
+        expect(marked.message).toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE);
+        expect(event.mock.calls).toHaveLength(1);
+        const [name, fields] = event.mock.calls[0];
+        expect(name).toBe("terminal_output_persistence_result");
+        expect(fields).toMatchObject({
+          provider: "desktop",
+          result: "failed",
+          failure_category: "unknown",
+          retry_decision: "not_retryable",
+          attempt_count: 1,
+          desktop_stop_unconfirmed: true,
+        });
+        expect(info).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        const logged = JSON.parse(warn.mock.calls[0][0] as string);
+        expect(logged).toMatchObject({ desktop_stop_unconfirmed: true });
+        expect(logged).not.toHaveProperty("desktop_output_write_origin_v1");
+        expect(JSON.stringify([event.mock.calls, logged])).not.toMatch(
+          /PRIVATE|someone|0f8fad5b/,
+        );
+      } finally {
+        event.mockRestore();
+        info.mockRestore();
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  // Only a Desktop write that stays unknown after its retry carries the final
+  // error's bounded origin; the first error and private text never leak.
+  const nativeFilesystemError = () =>
+    new LocalFileRequestError(
+      "native_error",
+      "PRIVATE native write",
+      "filesystem",
+    );
+  const chunkedPathError = () =>
+    new IncompleteFileWriteError(1, 3, "write", {
+      cause: new NativePathResolutionError("command_failed", {
+        commandId: "PRIVATE-command",
+        receiverMode: "desktop_isolated",
+      }),
+    });
+  it.each([
+    [
+      "a direct native_error",
+      chunkedPathError,
+      nativeFilesystemError,
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "local_file_request",
+        desktop_output_chunked_v1: false,
+        desktop_output_file_failure_v1: "filesystem",
+      },
+    ],
+    [
+      "a native_error with an invalid file failure",
+      chunkedPathError,
+      () =>
+        new LocalFileRequestError(
+          "native_error",
+          "PRIVATE native write",
+          "PRIVATE_failure" as any,
+        ),
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "local_file_request",
+        desktop_output_chunked_v1: false,
+      },
+    ],
+    [
+      "a chunk wrapper's own cause",
+      nativeFilesystemError,
+      chunkedPathError,
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "windows_path_command_failed",
+        desktop_output_chunked_v1: true,
+      },
+    ],
+    [
+      "a chunked native refusal",
+      chunkedPathError,
+      () =>
+        new IncompleteFileWriteError(0, 2, "write", {
+          cause: nativeFilesystemError(),
+        }),
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "local_file_request",
+        desktop_output_chunked_v1: true,
+        desktop_output_file_failure_v1: "filesystem",
+      },
+    ],
+    [
+      "an accessor in place of a chunk cause (omitted)",
+      nativeFilesystemError,
+      () =>
+        Object.defineProperty(chunkedPathError(), "cause", {
+          get: nativeFilesystemError,
+        }),
+      "unknown",
+      {},
+    ],
+    [
+      "a non-unknown retry failure (omitted)",
+      chunkedPathError,
+      () => new LocalFileRequestError("dispatch_error", "PRIVATE relay"),
+      "transport",
+      {},
+    ],
+    ["a recovered retry (omitted)", chunkedPathError, null, "unknown", {}],
+  ] as const)(
+    "bounds the final Desktop write origin for %s",
+    async (_case, firstError, retryError, category, expected) => {
+      jest.useFakeTimers();
+      const sandbox = createSandbox({
+        sandboxKind: "centrifugo",
+        nativeFileRelay: true,
+      });
+      sandbox.files.write.mockRejectedValueOnce(firstError());
+      if (retryError) sandbox.files.write.mockRejectedValueOnce(retryError());
+      const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const desktopOutputFields = (fields: object) =>
+        Object.fromEntries(
+          Object.entries(fields).filter(([key]) =>
+            key.startsWith("desktop_output_"),
+          ),
+        );
+      try {
+        const saved = saveFullOutputToFile(
+          sandbox as any,
+          "PRIVATE output",
+          CHAT_ID,
+        );
+        await jest.advanceTimersByTimeAsync(250);
+        const result = await saved;
+        if (retryError) expect(result).toBeNull();
+        else expect(result).not.toBeNull();
+        expect(sandbox.files.write).toHaveBeenCalledTimes(2);
+        expect(event.mock.calls).toHaveLength(1);
+        const fields = event.mock.calls[0][1] as object;
+        expect(fields).toMatchObject({
+          provider: "desktop",
+          result: retryError ? "failed" : "recovered",
+          failure_category: category,
+          failure_stage: "write_output",
+          retry_decision: "retried",
+          attempt_count: 2,
+        });
+        const logs = [...info.mock.calls, ...warn.mock.calls];
+        expect(logs).toHaveLength(1);
+        const logged = JSON.parse(logs[0][0] as string);
+        expect(desktopOutputFields(fields)).toEqual(expected);
+        expect(desktopOutputFields(logged)).toEqual(expected);
+        expect(JSON.stringify([event.mock.calls, logged])).not.toContain(
+          "PRIVATE",
+        );
+      } finally {
+        event.mockRestore();
+        info.mockRestore();
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    },
+  );
+
   it("classifies inactive desktop connections as relay unavailable", () => {
     expect(
       classifyTerminalOutputPersistenceFailure({
@@ -554,36 +828,78 @@ describe("saveFullOutputToFile", () => {
     jest.useRealTimers();
   });
 
-  it("tells the agent when truncated output could not be persisted", async () => {
-    const sandbox = createSandbox();
-    sandbox.files.write.mockRejectedValueOnce(new Error("Permission denied"));
-    const terminalWriter = jest.fn(async () => undefined);
-    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
-    const handler = {
-      wasTruncated: () => true,
-      getFullOutput: () => "full output",
-      wasFullOutputCapped: () => false,
-    };
+  it.each([
+    [
+      "a generic write permission failure",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValueOnce(
+          new Error("Permission denied"),
+        ),
+      1,
+      "",
+    ],
+    [
+      "an E2B mkdir permission exit",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.commands.run.mockRejectedValueOnce(
+          new CommandExitError({
+            exitCode: 1,
+            error: "exit status 1",
+            stdout: "",
+            stderr:
+              "mkdir: cannot create directory 'PRIVATE': Permission denied",
+          }),
+        ),
+      0,
+      "\n[Cloud workspace permissions blocked creation of the output folder. Tell the user. Do not change permissions or ownership to work around this.]",
+    ],
+    [
+      "an opaque E2B NotEnoughSpaceError write",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValueOnce(
+          new NotEnoughSpaceError("PRIVATE opaque envd body"),
+        ),
+      1,
+      "\n[The Cloud workspace is out of storage space. Tell the user before attempting more writes. Do not delete files without their permission.]",
+    ],
+  ] as const)(
+    "tells the agent when truncated output could not be persisted after %s",
+    async (_source, arrange, writeCalls, guidance) => {
+      const sandbox = createSandbox();
+      arrange(sandbox);
+      const terminalWriter = jest.fn(async () => undefined);
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const handler = {
+        wasTruncated: () => true,
+        getFullOutput: () => "full output",
+        wasFullOutputCapped: () => false,
+      };
 
-    await expect(
-      saveTruncatedOutput({
-        handler: handler as any,
-        sandbox: sandbox as any,
-        terminalWriter,
-        scopeId: CHAT_ID,
-      }),
-    ).resolves.toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE);
-    expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
-      "Do not rerun the original command unchanged",
-    );
-    expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
-      "use a safe, read-only follow-up",
-    );
-    expect(terminalWriter).toHaveBeenCalledWith(
-      FULL_OUTPUT_SAVE_FAILED_MESSAGE,
-    );
-    warnSpy.mockRestore();
-  });
+      try {
+        const message = await saveTruncatedOutput({
+          handler: handler as any,
+          sandbox: sandbox as any,
+          terminalWriter,
+          scopeId: CHAT_ID,
+        });
+        expect(message).toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE + guidance);
+        expect(terminalWriter.mock.calls).toEqual([[message]]);
+        expect(message).not.toMatch(/PRIVATE|exit status|envd|cannot create/);
+        expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+        expect(sandbox.files.write).toHaveBeenCalledTimes(writeCalls);
+        expect(sandbox.files.list).not.toHaveBeenCalled();
+        expect(sandbox.files.remove).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+      expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
+        "Do not rerun the original command unchanged",
+      );
+      expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
+        "use a safe, read-only follow-up",
+      );
+    },
+  );
 
   it.each([
     [true, undefined],
@@ -684,6 +1000,484 @@ describe("saveFullOutputToFile", () => {
 
     warnSpy.mockRestore();
     jest.useRealTimers();
+  });
+
+  it("enables gzip upload with an abort signal for cloud outputs >= 1 KiB while keeping Desktop writes uncompressed", async () => {
+    const largeOutput = "nmap scan line 10.0.0.1:443 open https\n".repeat(120);
+    const cloudSandbox = createSandbox();
+    const cloudSavedPath = await saveFullOutputToFile(
+      cloudSandbox as any,
+      largeOutput,
+      CHAT_ID,
+    );
+    expect(cloudSavedPath).toContain(
+      `/home/user/terminal_full_output/chat-${CHAT_KEY}/`,
+    );
+    expect(cloudSandbox.files.write).toHaveBeenCalledWith(
+      cloudSavedPath,
+      largeOutput,
+      expect.objectContaining({
+        gzip: true,
+        signal: expect.any(AbortSignal),
+      }),
+    );
+
+    const desktopSandbox = createSandbox({
+      sandboxKind: "centrifugo",
+      nativeFileRelay: true,
+    });
+    const desktopSavedPath = await saveFullOutputToFile(
+      desktopSandbox as any,
+      largeOutput,
+      CHAT_ID,
+    );
+    expect(desktopSavedPath).not.toBeNull();
+    expect(desktopSandbox.files.write).toHaveBeenCalledWith(
+      desktopSavedPath,
+      largeOutput,
+    );
+  });
+
+  it("does not double-write a cloud gzip save after a non-encoding failure like ENOSPC", async () => {
+    const largeOutput = "line\n".repeat(400);
+    const cloudSandbox = createSandbox();
+    cloudSandbox.files.write.mockRejectedValueOnce(
+      new Error("ENOSPC: no space left on device"),
+    );
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const eventSpy = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+    try {
+      await expect(
+        saveFullOutputToFile(cloudSandbox as any, largeOutput, CHAT_ID),
+      ).resolves.toBeNull();
+      expect(cloudSandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(eventSpy).toHaveBeenCalledWith(
+        "terminal_output_persistence_result",
+        expect.objectContaining({
+          provider: "e2b",
+          result: "failed",
+          failure_category: "no_space",
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      eventSpy.mockRestore();
+    }
+  });
+});
+
+describe("terminal output cloud write diagnostics", () => {
+  const CLOUD_KEYS = [
+    "cloud_error_kind",
+    "cloud_http_status",
+    "cloud_type_error_signal",
+    "cloud_transport_code",
+  ];
+  const LARGE_OUTPUT = "PRIVATE output line\n".repeat(100);
+
+  // Returns the PostHog result and the parsed console line for one save.
+  const runSave = async (
+    sandbox: ReturnType<typeof createSandbox>,
+    output = LARGE_OUTPUT,
+  ) => {
+    jest.useFakeTimers();
+    const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const saved = saveFullOutputToFile(sandbox as any, output, CHAT_ID);
+      await jest.advanceTimersByTimeAsync(250);
+      const result = await saved;
+      expect(event).toHaveBeenCalledTimes(1);
+      expect(event.mock.calls[0][0]).toBe("terminal_output_persistence_result");
+      const logs = [...info.mock.calls, ...warn.mock.calls].map(([line]) =>
+        JSON.parse(line as string),
+      );
+      expect(JSON.stringify([event.mock.calls, logs])).not.toMatch(
+        /PRIVATE|10\.0\.0\.5/,
+      );
+      return {
+        result,
+        fields: event.mock.calls[0][1] as Record<string, unknown>,
+        log: logs[0],
+      };
+    } finally {
+      event.mockRestore();
+      info.mockRestore();
+      warn.mockRestore();
+      jest.useRealTimers();
+    }
+  };
+
+  const expectNoCloudFields = (...records: Array<Record<string, unknown>>) => {
+    for (const record of records)
+      for (const key of CLOUD_KEYS) expect(record).not.toHaveProperty(key);
+  };
+
+  it.each([
+    [
+      "fetch transport",
+      () =>
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("PRIVATE connect 10.0.0.5:49983"), {
+            code: "ECONNRESET",
+            host: "PRIVATE.e2b.app",
+            cause: { code: "PRIVATE_DEEP" },
+          }),
+        }),
+      {
+        cloud_error_kind: "other_error",
+        cloud_http_status: "none",
+        cloud_type_error_signal: "fetch_failed",
+        cloud_transport_code: "ECONNRESET",
+      },
+    ],
+    [
+      "SDK",
+      () =>
+        Object.assign(new SandboxError("502: PRIVATE upstream body"), {
+          statusCode: 502,
+        }),
+      { cloud_error_kind: "sandbox_error", cloud_http_status: 502 },
+    ],
+  ] as const)(
+    "adds cloud context to an unknown %s failure of a compressed E2B write",
+    async (_source, createError, expected) => {
+      const sandbox = createSandbox();
+      const error = createError();
+      sandbox.files.write.mockRejectedValue(error);
+      const { result, fields, log } = await runSave(sandbox);
+
+      expect(result).toBeNull();
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.write).toHaveBeenCalledWith(
+        expect.any(String),
+        LARGE_OUTPUT,
+        expect.objectContaining({ gzip: true }),
+      );
+      const { timestamp, level, event: name, ...logged } = log;
+      expect(name).toBe("terminal_output_persistence_failure");
+      expect(logged).toEqual(fields);
+      // Keep the cloud fields bounded on both sinks.
+      expect(
+        Object.fromEntries(
+          CLOUD_KEYS.filter((key) => key in fields).map((key) => [
+            key,
+            fields[key],
+          ]),
+        ),
+      ).toStrictEqual(expected);
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        sandbox_provider: "e2b",
+        result: "failed",
+        failure_category: "unknown",
+        failure_stage: "write_output",
+        retry_decision: "not_retryable",
+        attempt_count: 1,
+      });
+    },
+  );
+
+  it("omits cloud context for an unknown E2B mkdir failure", async () => {
+    const sandbox = createSandbox();
+    sandbox.commands.run.mockResolvedValue({
+      exitCode: 1,
+      stdout: "",
+      stderr: "PRIVATE opaque stderr",
+    });
+    const { fields, log } = await runSave(sandbox);
+    expect(fields).toMatchObject({
+      failure_category: "unknown",
+      failure_stage: "ensure_directory",
+    });
+    expect(sandbox.files.write).not.toHaveBeenCalled();
+    expectNoCloudFields(fields, log);
+  });
+
+  const DIRECTORY_KEYS = [
+    "directory_error_kind_v1",
+    "directory_exit_category_v1",
+  ];
+
+  // E2B rejects a nonzero foreground command with CommandExitError, whose
+  // message is only the SDK's exit status. The stderr cause stays private.
+  it.each([
+    [
+      "permission-denied command exit",
+      () =>
+        new CommandExitError({
+          exitCode: 1,
+          error: "exit status 1",
+          stdout: "",
+          stderr: "mkdir: cannot create directory 'PRIVATE': Permission denied",
+        }),
+      {
+        directory_error_kind_v1: "command_exit",
+        directory_exit_category_v1: "permission",
+      },
+    ],
+    [
+      "opaque command exit",
+      () =>
+        new CommandExitError({
+          exitCode: 1,
+          error: "exit status 1",
+          stdout: "",
+          stderr: "PRIVATE opaque stderr",
+        }),
+      {
+        directory_error_kind_v1: "command_exit",
+        directory_exit_category_v1: "unknown",
+      },
+    ],
+    [
+      "unreachable sandbox",
+      () =>
+        Object.assign(new Error("PRIVATE"), {
+          name: "SandboxUnreachableError",
+        }),
+      { directory_error_kind_v1: "sandbox_unreachable" },
+    ],
+    [
+      "sandbox stopped",
+      () =>
+        Object.assign(new Error("PRIVATE"), { name: "SandboxNotRunningError" }),
+      { directory_error_kind_v1: "sandbox_not_running" },
+    ],
+    [
+      "fetch failure",
+      () => new TypeError("fetch failed"),
+      { directory_error_kind_v1: "fetch_failed" },
+    ],
+    [
+      "command with an accessor instead of data",
+      () =>
+        Object.assign(new Error("PRIVATE"), {
+          name: "CommandExitError",
+          result: {
+            get stderr() {
+              throw new Error("PRIVATE");
+            },
+          },
+        }),
+      { directory_error_kind_v1: "command_exit" },
+    ],
+    [
+      "opaque SDK",
+      () => new SandboxError("PRIVATE opaque envd body"),
+      { directory_error_kind_v1: "sandbox_error" },
+    ],
+  ] as const)(
+    "reports a bounded kind for an unknown rejected E2B mkdir %s failure",
+    async (_source, createError, expected) => {
+      const sandbox = createSandbox();
+      sandbox.commands.run.mockRejectedValue(createError());
+      const { result, fields, log } = await runSave(sandbox);
+
+      expect(result).toBeNull();
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.write).not.toHaveBeenCalled();
+      const { timestamp, level, event: name, ...logged } = log;
+      expect(name).toBe("terminal_output_persistence_failure");
+      expect(level).toBe("warn");
+      expect(typeof timestamp).toBe("string");
+      expect(logged).toEqual(fields);
+      expect(
+        Object.fromEntries(
+          DIRECTORY_KEYS.filter((key) => key in fields).map((key) => [
+            key,
+            fields[key],
+          ]),
+        ),
+      ).toStrictEqual(expected);
+      expectNoCloudFields(fields, log);
+      // The exit category refines the diagnostic only, not the category.
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        sandbox_provider: "e2b",
+        result: "failed",
+        failure_category: "unknown",
+        failure_stage: "ensure_directory",
+        retry_decision: "not_retryable",
+        attempt_count: 1,
+      });
+      expect(JSON.stringify([fields, log])).not.toMatch(
+        /exit status|denied|cannot create|stderr|envd/i,
+      );
+    },
+  );
+
+  it.each([
+    [
+      "resolved nonzero mkdir",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.commands.run.mockResolvedValue({
+          exitCode: 1,
+          stdout: "",
+          stderr: "PRIVATE opaque stderr",
+        }),
+      { failure_category: "unknown", failure_stage: "ensure_directory" },
+    ],
+    [
+      "classified rejected mkdir",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.commands.run.mockRejectedValue(
+          new CommandExitError({
+            exitCode: 1,
+            error: "PRIVATE Permission denied",
+            stdout: "",
+            stderr: "PRIVATE opaque stderr",
+          }),
+        ),
+      { failure_category: "permission", failure_stage: "ensure_directory" },
+    ],
+    [
+      "unknown write",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValue(
+          new SandboxError("PRIVATE opaque envd body"),
+        ),
+      { failure_category: "unknown", failure_stage: "write_output" },
+    ],
+  ] as const)(
+    "omits the directory diagnostic for an E2B %s failure",
+    async (_source, arrange, expected) => {
+      const sandbox = createSandbox();
+      arrange(sandbox);
+      const { result, fields, log } = await runSave(sandbox);
+      expect(result).toBeNull();
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        result: "failed",
+        attempt_count: 1,
+        ...expected,
+      });
+      expect(log).toMatchObject(expected);
+      for (const record of [fields, log])
+        for (const key of DIRECTORY_KEYS)
+          expect(record).not.toHaveProperty(key);
+    },
+  );
+
+  it.each([
+    [
+      "transport",
+      Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET" }),
+    ],
+    ["no_space", new Error("ENOSPC: no space left on device")],
+  ])(
+    "omits cloud context for a classified %s E2B write failure",
+    async (category, error) => {
+      const sandbox = createSandbox();
+      sandbox.files.write.mockRejectedValue(error);
+      const { fields, log } = await runSave(sandbox);
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        failure_category: category,
+        failure_stage: "write_output",
+      });
+      expectNoCloudFields(fields, log);
+    },
+  );
+
+  // E2B maps an envd 507 to NotEnoughSpaceError without setting statusCode,
+  // and its message is only the opaque response body.
+  it.each([
+    ["as envd raises it", undefined, "none"],
+    ["with an API status", 507, 507],
+  ] as const)(
+    "reports an opaque E2B NotEnoughSpaceError write %s as no_space with cloud context",
+    async (_shape, statusCode, cloudStatus) => {
+      const error = new NotEnoughSpaceError("PRIVATE opaque envd body");
+      if (statusCode !== undefined) error.statusCode = statusCode;
+      const sandbox = createSandbox();
+      sandbox.files.write.mockRejectedValue(error);
+      const { result, fields, log } = await runSave(sandbox);
+
+      expect(result).toBeNull();
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      const { timestamp, level, event: name, ...logged } = log;
+      expect(name).toBe("terminal_output_persistence_failure");
+      expect(level).toBe("warn");
+      expect(typeof timestamp).toBe("string");
+      expect(logged).toEqual(fields);
+      expect(
+        Object.fromEntries(
+          CLOUD_KEYS.filter((key) => key in fields).map((key) => [
+            key,
+            fields[key],
+          ]),
+        ),
+      ).toStrictEqual({
+        cloud_error_kind: "no_space",
+        cloud_http_status: cloudStatus,
+      });
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        sandbox_provider: "e2b",
+        result: "failed",
+        failure_category: "no_space",
+        failure_stage: "write_output",
+        retry_decision: "not_retryable",
+        attempt_count: 1,
+      });
+    },
+  );
+
+  it("keeps a near-match for the SDK disk-space signal unknown", async () => {
+    const sandbox = createSandbox();
+    sandbox.files.write.mockRejectedValue(
+      Object.assign(new Error("PRIVATE opaque body"), {
+        name: "NotEnoughSpaceErrorExtra",
+      }),
+    );
+    const { fields, log } = await runSave(sandbox);
+    expect(fields).toMatchObject({
+      provider: "e2b",
+      result: "failed",
+      failure_category: "unknown",
+      failure_stage: "write_output",
+      retry_decision: "not_retryable",
+      attempt_count: 1,
+      cloud_error_kind: "other_error",
+    });
+    expect(log).toMatchObject({ failure_category: "unknown" });
+  });
+
+  it.each([
+    ["Desktop", true],
+    ["local", false],
+  ])(
+    "omits cloud context for an unknown %s write failure",
+    async (_surface, nativeFileRelay) => {
+      const sandbox = createSandbox({
+        sandboxKind: "centrifugo",
+        nativeFileRelay,
+      });
+      const error = new TypeError("fetch failed", {
+        cause: { code: "ECONNRESET" },
+      });
+      sandbox.files.write.mockRejectedValue(error);
+      sandbox.commands.run.mockRejectedValue(error);
+      const { fields, log } = await runSave(sandbox);
+      expect(fields).toMatchObject({
+        provider: nativeFileRelay ? "desktop" : "centrifugo",
+        result: "failed",
+        failure_category: "unknown",
+        failure_stage: "write_output",
+      });
+      expectNoCloudFields(fields, log);
+    },
+  );
+
+  it("omits cloud context from a successful E2B save", async () => {
+    const { result, fields, log } = await runSave(createSandbox());
+    expect(result).not.toBeNull();
+    expect(fields).toMatchObject({ provider: "e2b", result: "saved" });
+    expect(log).toBeUndefined();
+    expectNoCloudFields(fields);
   });
 });
 

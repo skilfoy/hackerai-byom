@@ -14,12 +14,22 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { ChatSDKError, serializeChatSDKErrorForStream } from "@/lib/errors";
 import { getPaidDailyFreeAllowanceCtaText } from "@/lib/limit-pressure";
 import { resetExtraUsageResumeRetryGuardForTests } from "@/lib/chat/extra-usage-resume-retry";
+import {
+  __resetVisualActivityForTests,
+  __setDesktopWindowVisibleForTests,
+} from "@/lib/utils/visual-activity";
 
 let mockSubscription: "free" | "pro" = "pro";
 const mockSetSelectedModel = jest.fn();
@@ -65,6 +75,11 @@ jest.mock("@/lib/analytics/client", () => ({
   capturePaidDailyFreeAllowanceClick: jest.fn(),
   capturePaidDailyFreeAllowanceImpression: jest.fn(),
   captureUpgradeCtaImpression: jest.fn(),
+}));
+
+const mockOpenUrl = jest.fn();
+jest.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: (url: string) => mockOpenUrl(url),
 }));
 
 const mockConvexAction = jest.fn();
@@ -203,6 +218,7 @@ describe("MessageErrorState", () => {
     expect(screen.queryByRole("button", { name: /^reconnect$/i })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith();
     expect(onReconnect).not.toHaveBeenCalled();
   });
 
@@ -360,6 +376,72 @@ describe("MessageErrorState", () => {
     });
   });
 
+  it("opens Desktop checkout in the system browser without retrying the chat there", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    try {
+      jest.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 7, 22));
+      mockOpenUrl.mockResolvedValue(undefined);
+      const user = userEvent.setup();
+      const error = new ChatSDKError(
+        "rate_limit:chat",
+        "You've hit your monthly usage limit.",
+        { capReason: "monthly_exhausted" },
+      );
+      mockConvexAction.mockResolvedValue({
+        url: "https://checkout.stripe.com/c/pay/cs_test",
+        checkoutSessionId: "cs_test",
+      });
+
+      const onRetry = jest.fn();
+      render(
+        <TestWrapper>
+          <MessageErrorState error={error} onRetry={onRetry} />
+        </TestWrapper>,
+      );
+      expect(
+        screen.queryByRole("button", { name: "Continue" }),
+      ).not.toBeInTheDocument();
+      await user.click(
+        screen.getByRole("button", { name: "Add $15 and continue" }),
+      );
+      expect(
+        screen.getByText(/Checkout opens in your browser/),
+      ).toBeInTheDocument();
+      await user.click(
+        screen.getByRole("button", { name: /^\$30(?: Recommended)?$/ }),
+      );
+      await user.click(screen.getByRole("button", { name: "Purchase" }));
+
+      await waitFor(() =>
+        expect(mockOpenUrl).toHaveBeenCalledWith(
+          "https://checkout.stripe.com/c/pay/cs_test",
+        ),
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+      );
+      // The chat doesn't retry by itself; the user continues once paid.
+      expect(onRetry).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Continue" }));
+      expect(onRetry).toHaveBeenCalledTimes(1);
+      expect(mockConvexAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          amountDollars: 30,
+          resumeAfterPurchase: false,
+          enableExtraUsageAfterPurchase: true,
+        }),
+      );
+    } finally {
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        configurable: true,
+        value: undefined,
+      });
+    }
+  });
+
   it("opens Checkout directly and marks the stopped task for resume", async () => {
     jest.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 7, 22));
     const user = userEvent.setup();
@@ -481,6 +563,7 @@ describe("MessageErrorState", () => {
     );
 
     expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith({ source: "extra_usage_resume" });
     expect(window.location.search).not.toContain("extra-usage-resume");
     expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
       "extra_usage_resume_retry",
@@ -672,5 +755,88 @@ describe("MessageErrorState", () => {
       limitRescue: { type: "paid_daily_free_allowance" },
       selectedModel: "byom-openrouter",
     });
+  });
+
+  it.each([
+    ["refill", /refill in/i],
+    ["intro", /monthly.*in/i],
+  ] as const)(
+    "labels the %s countdown without promising a reset",
+    (allowancePeriod, label) => {
+      mockSubscription = "free";
+      const error = new ChatSDKError(
+        "rate_limit:chat",
+        "Free allowance used.",
+        {
+          capReason: "free_monthly_exhausted",
+          subscription: "free",
+          allowancePeriod,
+          resetTimestamp: Date.now() + 120_000,
+        },
+      );
+      render(
+        <TestWrapper>
+          <MessageErrorState error={error} onRetry={jest.fn()} />
+        </TestWrapper>,
+      );
+      expect(screen.getByText(label)).toBeVisible();
+      expect(screen.queryByText(/Resets in/i)).not.toBeInTheDocument();
+    },
+  );
+
+  it("stops the reset countdown timer once resetTimestamp passes and pauses while hidden", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(100_000);
+    mockSubscription = "free";
+
+    try {
+      const error = new ChatSDKError(
+        "rate_limit:chat",
+        "Rate limit exceeded.",
+        {
+          capReason: "daily_requests",
+          resetTimestamp: 105_000,
+        },
+      );
+
+      render(
+        <TestWrapper>
+          <MessageErrorState error={error} onRetry={jest.fn()} />
+        </TestWrapper>,
+      );
+
+      expect(screen.getByText("Resets in 5s")).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Try again in 5s" }),
+      ).toBeDisabled();
+      expect(jest.getTimerCount()).toBe(1);
+
+      act(() => {
+        jest.advanceTimersByTime(2_000);
+      });
+      expect(screen.getByText("Resets in 3s")).toBeVisible();
+
+      // Hide window: shared countdown timer stops completely.
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Advance past resetTimestamp while hidden.
+      act(() => {
+        jest.advanceTimersByTime(5_000);
+      });
+
+      // Returning visible snaps immediately to expired state and does not re-arm a timer.
+      act(() => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+      expect(screen.queryByText(/Resets in/i)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try Again" })).toBeEnabled();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      __resetVisualActivityForTests();
+      jest.useRealTimers();
+    }
   });
 });

@@ -2,9 +2,13 @@
 
 import { useDeletionConfirmation } from "@/app/hooks/useDeletionConfirmation";
 import React, { useEffect, useId, useState, useRef } from "react";
+import dynamic from "next/dynamic";
 import { useRouter, usePathname } from "next/navigation";
 import { ConvexError } from "convex/values";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateActions,
+  useOptimisticChatId,
+} from "../contexts/GlobalState";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -66,11 +70,13 @@ import { useDraggable } from "@dnd-kit/core";
 import { useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
+  hasOpenChatComputerSidebarState,
   markSidebarTaskVisited,
+  removeChatComputerSidebarState,
   removeDraft,
 } from "@/lib/utils/client-storage";
+import { evictCachedComputerWorkspaceFileTabs } from "@/lib/utils/computer-sidebar-tab-cache";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
-import { ShareDialog } from "./ShareDialog";
 import { MoveChatToProjectDialog } from "./MoveChatToProjectDialog";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { usePinChat, useUnpinChat } from "../hooks/useChats";
@@ -78,9 +84,18 @@ import { useMoveChatToProjectAction } from "../hooks/useMoveChatToProjectAction"
 import type { SidebarChatDragData } from "./sidebar-chat-drag";
 import { formatTaskTitle, formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { useSidebarProjectList } from "@/app/contexts/SidebarProjectList";
+import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import { useSidebarTaskUnreadCompletion } from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import type { SidebarInputReason } from "./sidebar-chat-status";
-import { getRouteChatIdFromPathname } from "./chat-route";
+import {
+  getRouteChatIdFromPathname,
+  NEW_CHAT_OPTIMISTIC_ID,
+} from "./chat-route";
+
+const ShareDialog = dynamic(
+  () => import("./ShareDialog").then((module) => module.ShareDialog),
+  { ssr: false },
+);
 
 interface ChatItemProps {
   id: string;
@@ -145,10 +160,12 @@ const ChatItem: React.FC<ChatItemProps> = ({
     initializeNewChat,
     initializeChat,
     getChatNavigationRevision,
-    optimisticChatId,
     setOptimisticChatId,
-  } = useGlobalState();
+  } = useGlobalStateActions();
+  const optimisticChatId = useOptimisticChatId();
+  const routePresentation = useOptionalChatRoutePresentation();
   const isMobile = useIsMobile();
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const renameChat = useMutation(api.chats.renameChat);
   const pinChat = usePinChat();
   const unpinChat = useUnpinChat();
@@ -230,12 +247,72 @@ const ChatItem: React.FC<ChatItemProps> = ({
       tabIndex: 0,
     },
   });
+  // React bubbles events from portaled task dialogs through this row, so only
+  // presses that start inside the row's own DOM may activate a drag.
+  const forwardRowDragEvent =
+    (listener: NonNullable<typeof dragListeners>[string] | undefined) =>
+    (event: React.MouseEvent | React.TouchEvent) => {
+      if (event.currentTarget.contains(event.target as Node)) {
+        listener?.(event);
+      }
+    };
+  const rowDragListeners = isMobile
+    ? {}
+    : {
+        ...dragListeners,
+        onMouseDown: forwardRowDragEvent(dragListeners?.onMouseDown),
+        onTouchStart: forwardRowDragEvent(dragListeners?.onTouchStart),
+      };
 
   useEffect(() => {
-    if (optimisticChatId && optimisticChatId === routeChatId) {
+    if (
+      optimisticChatId &&
+      (optimisticChatId === routeChatId ||
+        (optimisticChatId === NEW_CHAT_OPTIMISTIC_ID && routeChatId === null))
+    ) {
       setOptimisticChatId(null);
     }
   }, [optimisticChatId, routeChatId, setOptimisticChatId]);
+
+  useEffect(() => {
+    return () => {
+      if (prefetchTimerRef.current) {
+        clearTimeout(prefetchTimerRef.current);
+      }
+    };
+  }, []);
+
+  const schedulePrefetch = () => {
+    if (
+      isCurrentlyActive ||
+      isMobile ||
+      typeof router.prefetch !== "function"
+    ) {
+      return;
+    }
+    if (prefetchTimerRef.current) {
+      clearTimeout(prefetchTimerRef.current);
+    }
+    prefetchTimerRef.current = setTimeout(() => {
+      prefetchTimerRef.current = null;
+      router.prefetch(`/c/${id}`);
+    }, 100);
+  };
+
+  const cancelPrefetch = () => {
+    if (prefetchTimerRef.current) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  };
+
+  const scheduleAfterDropdownClose = (openDialog: () => void) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(openDialog));
+      return;
+    }
+    setTimeout(openDialog, 16);
+  };
 
   const handleClick = () => {
     // Don't navigate if dialog is open or dropdown is open
@@ -250,13 +327,21 @@ const ChatItem: React.FC<ChatItemProps> = ({
       return;
     }
 
-    closeSidebar();
+    if (!hasOpenChatComputerSidebarState(id)) {
+      closeSidebar({ preserveForChat: true });
+    }
 
     if (isMobile) {
       setChatSidebarOpen(false);
     }
 
     markSidebarTaskVisited(id, Math.max(Date.now(), lastRunFinishedAt ?? 0));
+    routePresentation?.setChatPreview({
+      id,
+      title,
+      ...(branchedFromTitle ? { branchedFromTitle } : {}),
+      ...(shareId ? { shareId } : {}),
+    });
 
     // Clear input and transient state only when switching to a different chat
     if (!isCurrentlyActive) {
@@ -276,9 +361,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
     e.stopPropagation();
     setIsDropdownOpen(false);
 
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowDeleteDialog(true);
-    }, 50);
+    });
   };
 
   const handleDeleteConfirm = async () => {
@@ -302,8 +387,10 @@ const ChatItem: React.FC<ChatItemProps> = ({
       );
       setShowDeleteDialog(false);
 
-      // Remove draft from localStorage immediately after successful deletion
       removeDraft(id);
+      removeChatComputerSidebarState(id);
+      evictCachedComputerWorkspaceFileTabs(id);
+      routePresentation?.evictChatCache(id);
 
       // Return home only if the deleted chat still owns navigation: it was
       // active, the live route still shows it, and no newer navigation began.
@@ -336,27 +423,24 @@ const ChatItem: React.FC<ChatItemProps> = ({
   const handleRename = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    // Close dropdown first, then open dialog with a small delay to avoid focus conflicts
+    // Close dropdown first, then open dialog on the next paint to avoid focus conflicts
     setIsDropdownOpen(false);
     setEditTitle(taskTitle); // Set the current title when opening dialog
     renameBaselineRef.current = taskTitle;
 
-    // Small delay to ensure dropdown is fully closed before opening dialog
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowRenameDialog(true);
-    }, 50);
+    });
   };
 
   const handleShare = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    // Close dropdown first, then open share dialog
     setIsDropdownOpen(false);
 
-    // Small delay to ensure dropdown is fully closed before opening dialog
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowShareDialog(true);
-    }, 50);
+    });
   };
 
   const handleMoveToProject = (e: React.MouseEvent) => {
@@ -364,14 +448,14 @@ const ChatItem: React.FC<ChatItemProps> = ({
     e.stopPropagation();
     setIsDropdownOpen(false);
 
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowMoveProjectDialog(true);
-    }, 50);
+    });
   };
 
   const handleCreateProject = () => {
     setIsDropdownOpen(false);
-    window.setTimeout(() => setShowCreateProjectDialog(true), 50);
+    scheduleAfterDropdownClose(() => setShowCreateProjectDialog(true));
   };
 
   const handlePin = async (e: React.MouseEvent) => {
@@ -487,21 +571,31 @@ const ChatItem: React.FC<ChatItemProps> = ({
         showDeleteDialog ||
         isDragging
           ? undefined
-          : { contentVisibility: "auto", containIntrinsicSize: "auto 20px" }
+          : { contentVisibility: "auto", containIntrinsicSize: "auto 36px" }
       }
-      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg py-2 pe-0.5 ${rowStartPaddingClass} hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
+      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg py-2 pe-0.5 ${rowStartPaddingClass} transition-colors duration-150 motion-reduce:transition-none hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
         isCurrentlyActive
           ? "bg-sidebar-accent text-sidebar-accent-foreground"
           : ""
       } ${isDragging ? "opacity-50" : ""}`}
       {...(!isMobile ? dragAttributes : {})}
-      {...(!isMobile ? dragListeners : {})}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
-      onFocus={() => setIsFocusedWithin(true)}
+      {...rowDragListeners}
+      onMouseEnter={() => {
+        setIsHovered(true);
+        schedulePrefetch();
+      }}
+      onMouseLeave={() => {
+        setIsHovered(false);
+        cancelPrefetch();
+      }}
+      onFocus={() => {
+        setIsFocusedWithin(true);
+        schedulePrefetch();
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           setIsFocusedWithin(false);
+          cancelPrefetch();
         }
       }}
       onClick={handleClick}
@@ -536,7 +630,8 @@ const ChatItem: React.FC<ChatItemProps> = ({
                 </TooltipTrigger>
                 <TooltipContent side="right">
                   <p className="text-xs">
-                    Branched from: {formatTaskTitle(branchedFromTitle)}
+                    Branched from:{" "}
+                    <bdi>{formatTaskTitle(branchedFromTitle)}</bdi>
                   </p>
                 </TooltipContent>
               </Tooltip>
@@ -577,7 +672,7 @@ const ChatItem: React.FC<ChatItemProps> = ({
         {showStreamingIndicator ? (
           <div className="flex size-8 flex-shrink-0 items-center justify-center">
             <LoaderCircle
-              className="size-4 animate-spin text-muted-foreground"
+              className="size-4 animate-spin motion-reduce:animate-none text-muted-foreground"
               data-testid="chat-item-streaming-icon"
               aria-hidden="true"
             />
@@ -716,7 +811,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
                           className={CHAT_OPTION_ICON_CLASS}
                           aria-hidden="true"
                         />
-                        <span className="min-w-0 truncate">{project.name}</span>
+                        <span className="min-w-0 truncate" dir="auto">
+                          {project.name}
+                        </span>
                       </DropdownMenuItem>
                     ))}
                     {projectPaginationStatus === "LoadingMore" ? (
@@ -725,7 +822,7 @@ const ChatItem: React.FC<ChatItemProps> = ({
                         disabled
                       >
                         <LoaderCircle
-                          className={`${CHAT_OPTION_ICON_CLASS} animate-spin`}
+                          className={`${CHAT_OPTION_ICON_CLASS} animate-spin motion-reduce:animate-none`}
                           aria-hidden="true"
                         />
                         Loading more projects…
@@ -779,50 +876,52 @@ const ChatItem: React.FC<ChatItemProps> = ({
       </div>
 
       {/* Rename Dialog */}
-      <Dialog open={showRenameDialog} onOpenChange={setShowRenameDialog}>
-        <DialogContent className="sm:max-w-[425px]">
-          <DialogHeader>
-            <DialogTitle>Rename Task</DialogTitle>
-            <DialogDescription>
-              Enter a new name for this task.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-4 py-4">
-            <Label htmlFor={renameInputId}>Task name</Label>
-            <Input
-              ref={inputRef}
-              id={renameInputId}
-              name="taskTitle"
-              autoComplete="off"
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-              onKeyDown={handleInputKeyDown}
-              disabled={isRenaming}
-              placeholder="Task name…"
-              maxLength={100}
-              className="w-full"
-              autoFocus={isMobile === false}
-            />
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={handleCancelRename}
-              disabled={isRenaming}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              onClick={handleSaveRename}
-              disabled={isRenaming || !editTitle.trim()}
-            >
-              {isRenaming ? "Saving…" : "Save"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {showRenameDialog ? (
+        <Dialog open={showRenameDialog} onOpenChange={setShowRenameDialog}>
+          <DialogContent className="sm:max-w-[425px]">
+            <DialogHeader>
+              <DialogTitle>Rename Task</DialogTitle>
+              <DialogDescription>
+                Enter a new name for this task.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid gap-4 py-4">
+              <Label htmlFor={renameInputId}>Task name</Label>
+              <Input
+                ref={inputRef}
+                id={renameInputId}
+                name="taskTitle"
+                autoComplete="off"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                onKeyDown={handleInputKeyDown}
+                disabled={isRenaming}
+                placeholder="Task name…"
+                maxLength={100}
+                className="w-full"
+                autoFocus={isMobile === false}
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleCancelRename}
+                disabled={isRenaming}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                onClick={handleSaveRename}
+                disabled={isRenaming || !editTitle.trim()}
+              >
+                {isRenaming ? "Saving…" : "Save"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
 
       {/* Share Dialog */}
       {showShareDialog && (
@@ -856,52 +955,56 @@ const ChatItem: React.FC<ChatItemProps> = ({
       ) : null}
 
       {/* Delete Confirmation Dialog */}
-      <AlertDialog
-        pending={isDeleting}
-        open={showDeleteDialog}
-        onOpenChange={setShowDeleteDialog}
-      >
-        <AlertDialogContent onClick={(e) => e.stopPropagation()}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete task?</AlertDialogTitle>
-            <AlertDialogDescription asChild>
-              <div>
-                <p>
-                  This will delete <strong>{taskTitle}</strong>.
-                </p>
-                <p className="mt-2 text-sm text-muted-foreground">
-                  Visit{" "}
-                  <button
-                    type="button"
-                    className="underline hover:text-foreground"
-                    disabled={isDeleting}
-                    onClick={() => {
-                      setShowDeleteDialog(false);
-                      openSettingsDialog();
-                    }}
-                  >
-                    settings
-                  </button>{" "}
-                  to delete any notes saved during this task.
-                </p>
-              </div>
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => {
-                event.preventDefault();
-                void handleDeleteConfirm();
-              }}
-              disabled={isDeleting}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              {isDeleting ? "Deleting…" : "Delete"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {showDeleteDialog ? (
+        <AlertDialog
+          pending={isDeleting}
+          open={showDeleteDialog}
+          onOpenChange={setShowDeleteDialog}
+        >
+          <AlertDialogContent onClick={(e) => e.stopPropagation()}>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete task?</AlertDialogTitle>
+              <AlertDialogDescription asChild>
+                <div>
+                  <p>
+                    This will delete <strong>{taskTitle}</strong>.
+                  </p>
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    Visit{" "}
+                    <button
+                      type="button"
+                      className="underline hover:text-foreground"
+                      disabled={isDeleting}
+                      onClick={() => {
+                        setShowDeleteDialog(false);
+                        openSettingsDialog();
+                      }}
+                    >
+                      settings
+                    </button>{" "}
+                    to delete any notes saved during this task.
+                  </p>
+                </div>
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={isDeleting}>
+                Cancel
+              </AlertDialogCancel>
+              <AlertDialogAction
+                onClick={(event) => {
+                  event.preventDefault();
+                  void handleDeleteConfirm();
+                }}
+                disabled={isDeleting}
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              >
+                {isDeleting ? "Deleting…" : "Delete"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      ) : null}
     </div>
   );
 };

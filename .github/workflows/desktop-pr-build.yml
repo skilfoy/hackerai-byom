@@ -8,10 +8,12 @@ on:
     types: [checks_requested]
   # The release build starts through workflow_run, which cannot write caches.
   # Main pushes rebuild here so PR and release builds restore a warm cache.
+  # The Desktop README does not affect packages; PR detection also excludes it.
   push:
     branches: [main]
     paths:
       - "packages/desktop/**"
+      - "!packages/desktop/README.md"
       - ".github/workflows/desktop-pr-build.yml"
   workflow_dispatch:
 
@@ -45,7 +47,8 @@ jobs:
             echo 'desktop=true' >> "$GITHUB_OUTPUT"
           else
             git diff --name-only "$BASE_SHA...$HEAD_SHA" -- \
-            packages/desktop ':(glob)packages/*/package.json' \
+            packages/desktop ':(exclude)packages/desktop/README.md' \
+            ':(glob)packages/*/package.json' \
             package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc \
             '.github/workflows/desktop-*.yml' \
             .github/scripts/prepare-desktop-release.sh \
@@ -104,7 +107,7 @@ jobs:
           run_install: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 20
+          node-version: 22.23.4
           cache: pnpm
       - name: Install Rust stable (Linux, Windows)
         if: runner.os != 'macOS'
@@ -176,7 +179,9 @@ jobs:
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev xdg-utils patchelf
       - name: Install Desktop dependencies
         working-directory: packages/desktop
-        run: pnpm install --frozen-lockfile
+        env:
+          HUSKY: "0"
+        run: pnpm install --frozen-lockfile --prefer-offline
       # Build the production binary and installers without release credentials.
       # These artifacts are for build validation, never updater publication.
       - name: Compile and package HackerAI Desktop

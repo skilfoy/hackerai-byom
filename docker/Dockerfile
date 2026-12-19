@@ -147,9 +147,11 @@ RUN sh /tmp/install_brotli.sh && rm /tmp/install_brotli.sh
 
 # Kali can lag emergency trust-store/runtime releases. Verify the official
 # Debian, Node.js and Go release checksums before installing these fixed builds.
+# Debian's mirrors drop superseded versions, so fetch the pinned package from
+# the permanent snapshot archive.
 RUN set -eux; \
     curl --fail --silent --show-error --location --retry 3 \
-      https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20260816+nmu1_all.deb \
+      https://snapshot.debian.org/archive/debian/20261020T202723Z/pool/main/c/ca-certificates/ca-certificates_20260816+nmu1_all.deb \
       -o /tmp/ca-certificates.deb; \
     echo '14a35850411e3a26ac4802638ccafe437dae4c79a1d10b3a264d1a404a286305 */tmp/ca-certificates.deb' | sha256sum -c -; \
     dpkg -i /tmp/ca-certificates.deb; \
@@ -263,6 +265,11 @@ RUN set -eux; \
     if [ -f /opt/jwt_tool/jwt_tool.py ]; then chmod +x /opt/jwt_tool/jwt_tool.py; fi && \
     # Git repository dumper
     git clone https://github.com/internetwache/GitTools.git /opt/gittools && \
+    # A dumped .git/config is target-controlled and git acts on its settings.
+    # Keep it as evidence beside the repo instead of leaving it live. The grep
+    # fails the build if upstream changes the patched line.
+    sed -i 's|^ *local target="\$BASEGITDIR\$objname"$|&; if [ "$objname" = "config" ]; then target="${target}.untrusted"; fi|' /opt/gittools/Dumper/gitdumper.sh && \
+    grep -q 'target="${target}.untrusted"' /opt/gittools/Dumper/gitdumper.sh && \
     chmod +x /opt/gittools/Dumper/gitdumper.sh /opt/gittools/Extractor/extractor.sh && \
     ln -sf /opt/gittools/Dumper/gitdumper.sh /usr/local/bin/gitdumper && \
     ln -sf /opt/gittools/Extractor/extractor.sh /usr/local/bin/gitextractor
@@ -330,9 +337,9 @@ ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV AGENT_BROWSER_USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 ENV AGENT_BROWSER_ARGS="--disable-blink-features=AutomationControlled,--no-first-run,--no-default-browser-check,--disable-dev-shm-usage,--no-sandbox,--lang=en-US"
 ENV AGENT_BROWSER_SCREENSHOT_DIR=/home/user/agent-browser-screenshots
-# Keep the browser daemon available across one maximum-length terminal command
-# plus a five-minute buffer, then reclaim abandoned Chromium processes.
-ENV AGENT_BROWSER_IDLE_TIMEOUT_MS=900000
+# Reclaim idle Chromium daemons after 6 minutes when no human handoff keepalive
+# is running so unclosed browsers do not sit in RAM or bloat pause snapshots.
+ENV AGENT_BROWSER_IDLE_TIMEOUT_MS=360000
 
 RUN npm install -g --cache /tmp/npm-cache agent-browser@0.39.3 && \
     rm -rf /tmp/npm-cache && \
@@ -447,6 +454,22 @@ RUN set -eux; \
     node --version && \
     ruby --version && \
     echo "=== All critical tools validated successfully ==="
+
+# ============================================================================
+# Temporary Storage
+# ============================================================================
+# systemd mounts /tmp and /dev/shm as RAM-backed filesystems of half the memory
+# each. Their files are memory no process owns, so the kernel cannot free it by
+# killing anything: filling both leaves the guest agent unresponsive and the
+# workspace resumable only through a cold reboot. Keep /tmp on the root disk
+# and bound /dev/shm. Both apply where systemd boots the image (E2B); a plain
+# Docker container ignores them. /dev/shm must stay memory-backed: the managed
+# browser keeps its private session files there.
+RUN set -eux; \
+    mkdir -p /etc/systemd/system; \
+    ln -sf /dev/null /etc/systemd/system/tmp.mount; \
+    echo 'tmpfs /dev/shm tmpfs rw,nosuid,nodev,size=512M 0 0' >> /etc/fstab; \
+    test "$(stat -c %a /tmp)" = 1777
 
 # ============================================================================
 # Final Cleanup & Permissions

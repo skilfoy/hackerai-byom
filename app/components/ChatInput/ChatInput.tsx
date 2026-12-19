@@ -15,8 +15,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useNextActions } from "@/app/hooks/useNextActions";
-import { useLatestRef } from "@/app/hooks/useLatestRef";
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { RegionalSubscriptionGate } from "../RegionalSubscriptionGate";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
@@ -29,6 +29,8 @@ import {
 import { TodoPanel } from "../TodoPanel";
 import { getTodoPanelViewState } from "@/lib/utils/todo-utils";
 import type { ChatStatus } from "@/types";
+import { AGENT_STEER_MAX_TEXT_LENGTH } from "@/lib/chat/agent-steer";
+import { resolveFollowUpBehavior } from "@/lib/chat/follow-up-behavior";
 import { FileUploadPreview } from "../FileUploadPreview";
 import { QueuedMessagesPanel } from "../QueuedMessagesPanel";
 import { useFileUpload } from "@/app/hooks/useFileUpload";
@@ -37,15 +39,17 @@ import {
   readGeneratedTextAttachment,
 } from "@/app/hooks/useTauri";
 import {
+  EMPTY_DRAFT_SNAPSHOT,
   getDraftAttachmentsById,
-  getDraftContentById,
   isDraftGoalModeById,
   removeDraft,
   removeDraftAttachments,
+  replaceDraftIfCurrent,
   setDraftGoalMode,
   upsertDraftAttachments,
   type ConversationDraftAttachment,
 } from "@/lib/utils/client-storage";
+import { useComposerDraft } from "./useComposerDraft";
 import {
   RateLimitWarning,
   type RateLimitWarningData,
@@ -89,6 +93,7 @@ import { isDesktopPreference } from "@/lib/sandbox/environment";
 import { WifiOff } from "lucide-react";
 import { GoalTargetIcon } from "@/components/icons/goal-target";
 import { GoalModeButton } from "./GoalModeButton";
+import { SavedLoginPicker } from "@/app/components/saved-logins/SavedLoginPicker";
 import { getGoalSuggestionDraft } from "./goal-suggestion";
 import { Button } from "@/components/ui/button";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
@@ -99,6 +104,12 @@ import { useSelectedComputerConnection } from "@/app/hooks/useSelectedComputerCo
 import { DisconnectedComputerNotice } from "./DisconnectedComputerNotice";
 import { cancelLocalAutoContinue } from "@/app/services/local-auto-continue-client";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
+import { FreeAgentGateNotice } from "./FreeAgentGateNotice";
+import {
+  FREE_AGENT_GATE_SEND_DISABLED_REASON,
+  useFreeAgentActivationExposure,
+} from "@/app/hooks/useFreeAgentActivation";
+import { connectionMatchesPreference } from "@/lib/sandbox/environment";
 
 /**
  * Picking another environment while the stopped computer is away must stick:
@@ -125,6 +136,7 @@ interface ChatInputProps {
   latestMessageIsAssistant?: boolean;
   predictionModeReady?: boolean;
   goalPanel?: (placement: "attached" | "detached") => React.ReactNode;
+  hasActiveAgentRun?: boolean;
   hasActiveGoalRun?: boolean;
   pauseGoalOnSend?: boolean;
   onSubmit: (
@@ -179,7 +191,7 @@ const ChatInputLoadingState = ({
         {topNotice}
       </div>
       <div
-        className="chat-input-glass-surface relative z-10 flex h-[98px] flex-col justify-center gap-2 rounded-[22px] border border-black/8 px-4 shadow-[0px_12px_32px_0px_rgba(0,0,0,0.02)] dark:border-border"
+        className="chat-input-glass-surface relative z-10 flex h-[98px] flex-col justify-center gap-2 rounded-[22px] border border-black/8 px-4 dark:border-border"
         data-testid="chat-input-loading-surface"
       >
         <div className="h-3 w-32 animate-pulse rounded-full bg-muted-foreground/15 motion-reduce:animate-none" />
@@ -333,6 +345,7 @@ const ChatInputContent = ({
   latestMessageIsAssistant,
   predictionModeReady = true,
   goalPanel,
+  hasActiveAgentRun = false,
   hasActiveGoalRun = false,
   pauseGoalOnSend = false,
   onSubmit,
@@ -389,6 +402,9 @@ const ChatInputContent = ({
     defaultLocalSandboxPreference,
     todos,
     sidebarOpen,
+    freeAgentActivationStatus,
+    freeAgentGateActive = false,
+    agentPermissionMode,
   } = useGlobalState();
   const { user } = useAuth();
   const input = useComposerInput();
@@ -431,6 +447,13 @@ const ChatInputContent = ({
             ...(storedApprovalRequest.autoReview
               ? { autoReview: storedApprovalRequest.autoReview }
               : {}),
+            // Only the server record knows the mode the run started with.
+            ...(storedApprovalRequest.runPermissionMode
+              ? { runPermissionMode: storedApprovalRequest.runPermissionMode }
+              : {}),
+            ...(storedApprovalRequest.isHostSafetyCheck
+              ? { isHostSafetyCheck: true }
+              : {}),
           }
         : (activeToolApprovalRequest ?? storedApprovalRequest),
     [activeToolApprovalRequest, storedApprovalRequest],
@@ -444,11 +467,21 @@ const ChatInputContent = ({
   >(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const isMobile = useIsMobile();
-  // Tab suggestions need a large viewport and a fine pointer (including hybrid
-  // touch devices with a mouse or trackpad). Unsupported queries never match.
-  const predictionCapable = useMediaQuery(
+  // Large screens with a fine pointer (including hybrid touch devices with a
+  // mouse or trackpad) accept with Tab. Narrow screens and touch-only devices
+  // accept with Space. A large screen matching neither, such as a browser
+  // without `any-pointer`, stays ineligible.
+  const tabPredictionCapable = useMediaQuery(
     "(min-width: 768px) and (any-pointer: fine)",
   );
+  const spacePredictionCapable = useMediaQuery(
+    "(max-width: 767px), (any-pointer: coarse)",
+  );
+  const predictionAcceptKey = tabPredictionCapable
+    ? "tab"
+    : spacePredictionCapable
+      ? "space"
+      : undefined;
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const showAgentApprovalPrompt =
@@ -529,6 +562,13 @@ const ChatInputContent = ({
     hasFilePreviews
       ? "detached"
       : "attached";
+  const freeAgentGatePlacement =
+    showAgentApprovalPrompt ||
+    hasJoinedComposerPanels ||
+    hasFilePreviews ||
+    hasQuestionPanel
+      ? "detached"
+      : "attached";
 
   useEffect(() => {
     if (
@@ -566,8 +606,6 @@ const ChatInputContent = ({
     (isNewChat && !!chatId && pendingNewChatSubmission === chatId)
       ? "new"
       : chatId || NULL_THREAD_DRAFT_ID;
-  const skipNextAttachmentPersistRef = useRef(false);
-  const hasPersistedDraftAttachmentsRef = useRef(false);
   const isSubmittingAttachmentsRef = useRef(false);
   const isSubmittingRef = useRef(false);
   // A new chat whose unconfirmed goal start kept its message; its Goal mode
@@ -789,8 +827,6 @@ const ChatInputContent = ({
     prevDraftIdRef.current = draftId;
 
     if (!restoreDraftAttachments) {
-      hasPersistedDraftAttachmentsRef.current = false;
-      skipNextAttachmentPersistRef.current = true;
       setUploadedFiles([]);
       return;
     }
@@ -808,8 +844,6 @@ const ChatInputContent = ({
         uploadedFilesRef.current = [];
         removeDraft("new");
         removeDraft(draftId);
-        hasPersistedDraftAttachmentsRef.current = false;
-        skipNextAttachmentPersistRef.current = true;
         isSubmittingAttachmentsRef.current = false;
         return;
       }
@@ -824,46 +858,14 @@ const ChatInputContent = ({
       if (draftAttachments.length > 0) {
         upsertDraftAttachments(draftId, draftAttachments);
         removeDraftAttachments("new");
-        hasPersistedDraftAttachmentsRef.current = true;
       }
 
-      if (uploadedFilesRef.current.length > 0) {
-        skipNextAttachmentPersistRef.current = true;
-        return;
-      }
+      if (uploadedFilesRef.current.length > 0) return;
     }
 
     const draftAttachments = getDraftAttachmentsById(draftId);
-    hasPersistedDraftAttachmentsRef.current = draftAttachments.length > 0;
-    skipNextAttachmentPersistRef.current = true;
     setUploadedFiles(draftAttachments.map(draftAttachmentToUploadedFile));
   }, [draftId, restoreDraftAttachments, setUploadedFiles]);
-
-  useEffect(() => {
-    if (skipNextAttachmentPersistRef.current) {
-      skipNextAttachmentPersistRef.current = false;
-      return;
-    }
-
-    if (!restoreDraftAttachments) {
-      return;
-    }
-
-    const draftAttachments = uploadedFiles
-      .map(uploadedFileToDraftAttachment)
-      .filter(
-        (attachment): attachment is NonNullable<typeof attachment> =>
-          attachment !== null,
-      );
-
-    if (draftAttachments.length > 0) {
-      upsertDraftAttachments(draftId, draftAttachments);
-      hasPersistedDraftAttachmentsRef.current = true;
-    } else if (hasPersistedDraftAttachmentsRef.current) {
-      removeDraftAttachments(draftId);
-      hasPersistedDraftAttachmentsRef.current = false;
-    }
-  }, [draftId, restoreDraftAttachments, uploadedFiles]);
 
   // Free agent mode constraints:
   // 1. Requires a connected local sandbox — Desktop may use either its
@@ -904,7 +906,12 @@ const ChatInputContent = ({
     // Only warn when the same selected sandbox loses availability. Restoring a
     // different task or resolving plan access is not a connection lifecycle event.
     if (!freeAgentSandboxAvailable) {
-      if (freeDesktopAgentOnlyActive || sandboxPreference !== "e2b") {
+      // The activation gate is Agent-only: never fall back to Ask there.
+      if (
+        freeDesktopAgentOnlyActive ||
+        freeAgentGateActive ||
+        sandboxPreference !== "e2b"
+      ) {
         if (wasConnected) {
           const selectedDesktop = isDesktopPreference(sandboxPreference);
           toast.info(
@@ -932,6 +939,7 @@ const ChatInputContent = ({
     }
   }, [
     freeAgentSandboxAvailable,
+    freeAgentGateActive,
     freeDesktopAgentOnlyActive,
     isFreeAgent,
     sandboxPreference,
@@ -959,13 +967,42 @@ const ChatInputContent = ({
           ? "Select a local sandbox to use Agent"
           : "Reconnect the selected local sandbox to use Agent"
       : undefined;
+  // Gated users without a selected computer keep an editable draft, but only
+  // setup can enable sending. A selected-but-offline computer uses reconnect.
+  const freeAgentGateNeedsComputer =
+    freeAgentGateActive && sandboxPreference === "e2b";
+  const freeAgentGateComputerName = freeAgentGateActive
+    ? (localConnections?.find((connection) =>
+        connectionMatchesPreference(connection, sandboxPreference),
+      )?.name ?? null)
+    : null;
   const {
     selectedNativeDesktop,
     computerConnectionPending,
     selectedComputerUnavailable,
     sendDisabledReason: computerSendDisabledReason,
   } = useSelectedComputerConnection();
-  const [goalMode, setGoalMode] = useComposerGoalMode(draftId);
+  const [goalMode, setGoalMode, getGoalMode] = useComposerGoalMode(draftId);
+  const ownerRef = useCommittedRef(user?.id);
+  const captureSubmission = useComposerDraft({
+    draftId,
+    // A reply answer replaces the textarea, which then restores no draft.
+    enabled: !isResolvingInitialState && !questionKey,
+    input,
+    uploadedFiles,
+    goalMode,
+    getInput,
+    getGoalMode,
+    getAttachments: restoreDraftAttachments
+      ? () =>
+          getUploadedFiles()
+            .map(uploadedFileToDraftAttachment)
+            .filter(
+              (attachment): attachment is ConversationDraftAttachment =>
+                attachment !== null,
+            )
+      : undefined,
+  });
   // A workspace-selection refusal belongs to the chat, environment and Goal
   // mode that sent it. Any change there makes its Retry unsafe (for example,
   // a goal Retry becoming an ordinary send), so drop the selector.
@@ -995,41 +1032,23 @@ const ChatInputContent = ({
     setWorkspaceRecovery((current) =>
       current?.scope === scope ? null : current,
     );
-  const [goalEnabled, setGoalEnabled] = useState<boolean | null>(null);
+  const goalEligibilityResolved =
+    chatModeAccessResolved && !isCheckingProPlan && !isResolvingInitialState;
+  const goalEnabled =
+    goalEligibilityResolved && chatMode === "agent" && subscription !== "free";
   const [dismissedGoalSuggestionInput, setDismissedGoalSuggestionInput] =
     useState<string | null>(null);
   useEffect(() => {
-    setGoalEnabled(null);
     // Entitlements and the saved chat mode hydrate after the first render.
     // Do not erase a restored goal draft while that state is unresolved.
-    if (!chatModeAccessResolved || isCheckingProPlan || isResolvingInitialState)
-      return;
+    if (!goalEligibilityResolved) return;
     if (chatMode !== "agent" || subscription === "free") {
       setGoalMode(false);
-      return;
     }
-    const abort = new AbortController();
-    fetch("/api/agent-goal", { signal: abort.signal, cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!abort.signal.aborted) setGoalEnabled(data?.enabled === true);
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) setGoalEnabled(false);
-      });
-    return () => abort.abort();
-  }, [
-    chatId,
-    chatMode,
-    chatModeAccessResolved,
-    isCheckingProPlan,
-    isResolvingInitialState,
-    subscription,
-    setGoalMode,
-  ]);
+  }, [chatMode, goalEligibilityResolved, subscription, setGoalMode]);
   const goalSendDisabledReason =
     goalMode && !goalEnabled
-      ? goalEnabled === false
+      ? goalEligibilityResolved
         ? "Goal mode is unavailable. Exit goal mode to send a normal message."
         : "Checking goal availability…"
       : undefined;
@@ -1063,7 +1082,11 @@ const ChatInputContent = ({
       ? "Finish editing the queued message before sending a new request"
       : undefined) ??
     (user && !pendingUserWait
-      ? (freeDesktopSandboxUnavailableReason ?? computerSendDisabledReason)
+      ? (freeDesktopSandboxUnavailableReason ??
+        (freeAgentGateNeedsComputer
+          ? FREE_AGENT_GATE_SEND_DISABLED_REASON
+          : undefined) ??
+        computerSendDisabledReason)
       : undefined) ??
     attachmentFailureMessage;
 
@@ -1200,7 +1223,7 @@ const ChatInputContent = ({
       isWaitingForReply,
     // Temporary conditions hide the same batch without consuming it.
     suspended:
-      !predictionCapable ||
+      !predictionAcceptKey ||
       isOffline ||
       !!effectiveSendDisabledReason ||
       isResolvingInitialState ||
@@ -1209,6 +1232,22 @@ const ChatInputContent = ({
       !!editingQueuedMessageId ||
       messageQueue.length > 0,
   });
+
+  // Preview the same action as Enter. A steer needs a running Agent and
+  // text only. While the server dispatches a queued row, all drafts queue.
+  const dispatching = messageQueue.some((message) => message.dispatching);
+  const followUpAction = (alternate: boolean) => {
+    if (dispatching) return "queue";
+    const behavior = resolveFollowUpBehavior(queueBehavior, alternate);
+    if (
+      behavior === "steer" &&
+      (!hasActiveAgentRun ||
+        uploadedFiles.length > 0 ||
+        input.trim().length > AGENT_STEER_MAX_TEXT_LENGTH)
+    )
+      return "queue";
+    return behavior;
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1298,9 +1337,7 @@ const ChatInputContent = ({
       const submittedScope = workspaceRecoveryScope;
       const submittedGeneration = workspaceRecoveryGenerationRef.current;
       goalCarryChatIdRef.current = null;
-      const submittedDraftAttachments = JSON.stringify(
-        getDraftAttachmentsById(draftId),
-      );
+      const submission = captureSubmission(user?.id);
       try {
         isSubmittingAttachmentsRef.current =
           clearDraftOnSubmit && uploadedFiles.length > 0;
@@ -1313,6 +1350,10 @@ const ChatInputContent = ({
         finishPredictionSubmission(accepted !== false);
         if (accepted !== false && isMountedRef.current)
           clearWorkspaceRecovery(submittedScope);
+        if (ownerRef.current !== user?.id) {
+          isSubmittingAttachmentsRef.current = false;
+          return;
+        }
         if (accepted !== false && isGoalSubmission) setGoalMode(false);
         const unchanged =
           getInput() === submittedInput &&
@@ -1325,14 +1366,25 @@ const ChatInputContent = ({
           prevDraftIdRef.current === draftId ||
           (draftId === "new" && prevDraftIdRef.current === chatId);
         if (
+          accepted === false &&
+          isMountedRef.current &&
+          sameDraft &&
+          unchanged
+        )
+          submission?.restoreAfterRefusal();
+        // A departed composer clears only the draft it saved; a newer edit
+        // or another tab's draft has replaced that record.
+        if (
           accepted !== false &&
           (!sameDraft || !isMountedRef.current) &&
           clearDraftOnSubmit &&
-          getDraftContentById(draftId) === submittedInput &&
-          JSON.stringify(getDraftAttachmentsById(draftId)) ===
-            submittedDraftAttachments
+          submission?.record !== undefined
         )
-          removeDraft(draftId);
+          replaceDraftIfCurrent(
+            draftId,
+            submission.record,
+            EMPTY_DRAFT_SNAPSHOT,
+          );
         if (!isMountedRef.current) return;
         if (
           accepted === false ||
@@ -1344,11 +1396,12 @@ const ChatInputContent = ({
         }
         if (clearDraftOnSubmit) {
           uploadedFilesRef.current = [];
-          removeDraft(draftId);
-          if (draftId === "new" && chatId) {
-            removeDraft(chatId);
-          }
-          if (draftId !== "new") {
+          // An existing chat's draft clears through useComposerDraft as the
+          // composer empties, unless another tab has saved it since.
+          if (draftId === "new") {
+            removeDraft("new");
+            if (chatId) removeDraft(chatId);
+          } else {
             isSubmittingAttachmentsRef.current = false;
           }
           setInput("");
@@ -1392,7 +1445,7 @@ const ChatInputContent = ({
           // new-chat transition clears the submitted draft at that point.
           // If Goal mode is still on (the start was not confirmed and its
           // message stays), that draft keeps Goal mode as it moves too.
-          if (draftId === "new" && chatId && isDraftGoalModeById("new"))
+          if (draftId === "new" && chatId && getGoalMode())
             goalCarryChatIdRef.current = chatId;
           setPendingNewChatSubmission(null);
         }
@@ -1443,6 +1496,13 @@ const ChatInputContent = ({
     setInput(`${input}${separator}${content}`);
     await handleRemoveFile(index);
   };
+
+  useFreeAgentActivationExposure({
+    userId: user?.id,
+    status: freeAgentActivationStatus,
+    visible: !isResolvingInitialState,
+    surface: "chat_input",
+  });
 
   if (isResolvingInitialState) {
     return <ChatInputLoadingState topNotice={topNotice} />;
@@ -1570,6 +1630,7 @@ const ChatInputContent = ({
           {user &&
             isAgent &&
             isEmptyNewChat &&
+            !freeAgentGateNeedsComputer &&
             !showAgentApprovalPrompt &&
             !isWaitingForReply && (
               <div
@@ -1586,7 +1647,7 @@ const ChatInputContent = ({
                     compact
                     size="sm"
                     menuAlign="end"
-                    className="h-8 rounded-full border bg-background/95 shadow-sm backdrop-blur-md"
+                    className="h-8 rounded-full border bg-background/95 shadow-sm"
                   />
                 </div>
               </div>
@@ -1681,10 +1742,26 @@ const ChatInputContent = ({
         {showAgentApprovalPrompt && (
           <AgentApprovalPrompt
             request={approvalRequest}
+            selectedPermissionMode={agentPermissionMode}
             hasConnectionError={status === "error"}
             onRetryConnection={onReconnect}
             onStop={() => void handleAgentStop()}
           />
+        )}
+        {/* One stable mount keeps setup open across placement changes. The tab
+            tucks behind the composer unless another panel already joins it. */}
+        {user && freeAgentGateActive && freeAgentActivationStatus && (
+          <div
+            className={`min-w-0 shrink-0 ${freeAgentGatePlacement === "attached" ? "order-2" : "order-first"}`}
+            data-testid="chat-input-free-agent-gate-slot"
+          >
+            <FreeAgentGateNotice
+              status={freeAgentActivationStatus}
+              needsComputer={freeAgentGateNeedsComputer}
+              connectedComputerName={freeAgentGateComputerName}
+              placement={freeAgentGatePlacement}
+            />
+          </div>
         )}
         <div
           hidden={showAgentApprovalPrompt}
@@ -1715,7 +1792,7 @@ const ChatInputContent = ({
             />
           )}
           <div
-            className={`chat-input-glass-surface relative z-10 order-2 flex shrink-0 max-h-[min(300px,50dvh)] min-w-0 touch-manipulation flex-col gap-3 overflow-hidden border border-black/8 py-3 transition-colors dark:border-border ${landingAppearance ? "min-h-[130px] shadow-[0_18px_55px_rgba(0,0,0,0.24)]" : "min-h-[96px] shadow-[0px_12px_32px_0px_rgba(0,0,0,0.02)]"} ${hasQuestionPanel ? "rounded-b-[22px]" : uploadedFiles && uploadedFiles.length > 0 ? "rounded-b-[22px] border-t-0" : "rounded-[22px]"}`}
+            className={`chat-input-glass-surface relative z-10 order-2 flex shrink-0 max-h-[min(300px,50dvh)] min-w-0 touch-manipulation flex-col gap-3 overflow-hidden border border-black/8 py-3 transition-colors dark:border-border ${landingAppearance ? "min-h-[130px] shadow-[0_18px_55px_rgba(0,0,0,0.24)]" : "min-h-[96px]"} ${hasQuestionPanel ? "rounded-b-[22px]" : uploadedFiles && uploadedFiles.length > 0 ? "rounded-b-[22px] border-t-0" : "rounded-[22px]"}`}
             data-testid="chat-input-surface"
             data-panels-joined={hasJoinedComposerPanels || undefined}
             onClick={(event) => {
@@ -1753,6 +1830,12 @@ const ChatInputContent = ({
                   submissionPending)
               }
               prediction={nextActions.batch?.suggestions[0]}
+              predictionAcceptKey={predictionAcceptKey}
+              predictionSettleKey={
+                isGenerating
+                  ? `${draftId}:busy`
+                  : `${draftId}:${completedPredictionTurn?.messageId ?? latestMessageId ?? "idle"}`
+              }
               onAcceptPrediction={() => nextActions.accept(0, "keyboard")}
               onPredictionExposed={nextActions.exposed}
               onPredictionTyping={nextActions.recordTyping}
@@ -1857,6 +1940,11 @@ const ChatInputContent = ({
                     }
                   : undefined
               }
+              savedLoginControl={
+                user && isAgent && chatId && !isWaitingForReply ? (
+                  <SavedLoginPicker chatId={chatId} />
+                ) : undefined
+              }
               goalControl={
                 goalMode && !isWaitingForReply ? (
                   <GoalModeButton
@@ -1866,6 +1954,22 @@ const ChatInputContent = ({
                 ) : undefined
               }
               allowSendWhileGenerating={hasActiveGoalRun}
+              followUp={
+                isGenerating &&
+                !hasActiveGoalRun &&
+                !isWaitingForReply &&
+                !hideStop &&
+                agentSteeringEnabled &&
+                isAgent &&
+                !goalMode &&
+                !showGoalSuggestion &&
+                !pauseGoalOnSend
+                  ? {
+                      primary: followUpAction(false),
+                      alternate: followUpAction(true),
+                    }
+                  : undefined
+              }
               pausesGoal={
                 pauseGoalOnSend &&
                 !isWaitingForReply &&

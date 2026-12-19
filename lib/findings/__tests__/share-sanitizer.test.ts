@@ -1,4 +1,7 @@
-import { sanitizeFindingPartsForShare } from "../share-sanitizer";
+import {
+  sanitizeFindingLinksForShare,
+  sanitizeFindingPartsForShare,
+} from "../share-sanitizer";
 
 const privateInput = {
   title: "Cross-tenant invoice access",
@@ -12,7 +15,7 @@ const privateInput = {
 };
 
 describe("public finding sanitizer", () => {
-  it("removes retest and hunt observations from shared chats and forks in every tool state", () => {
+  it("removes retest, hunt and bug bounty report parts from shared chats and forks in every tool state", () => {
     const parts = [
       "get_finding_retests",
       "start_finding_retest",
@@ -23,6 +26,7 @@ describe("public finding sanitizer", () => {
       "start_finding_hunt",
       "record_finding_hunt_candidate",
       "complete_finding_hunt",
+      "compose_bounty_report",
     ].flatMap((toolName) =>
       [
         "input-streaming",
@@ -234,4 +238,62 @@ it("drops private report reads/lists and sanitizes update inputs from shares and
   expect(JSON.stringify(sanitizeFindingPartsForShare(parts))).not.toMatch(
     /secret|private-id|evidence|changes|reason/,
   );
+});
+
+// Reminders posted before their note stopped linking the finding, and
+// scheduled reports, put the private finding ID in message text.
+describe("finding links in shared text", () => {
+  it("keeps a legacy reminder note's title and drops its finding ID", () => {
+    const note = {
+      type: "text",
+      text: "**Scheduled retest.** It is time to retest [IDOR on \\[invoices\\]](/findings?finding=private-finding-id). Nothing has been sent to the target.\n\n[Manage schedules](/schedules)",
+    };
+    expect(sanitizeFindingPartsForShare([note])).toEqual([
+      {
+        type: "text",
+        text: "**Scheduled retest.** It is time to retest IDOR on \\[invoices\\]. Nothing has been sent to the target.\n\n[Manage schedules](/schedules)",
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      "a scheduled report line",
+      "- [XSS](/findings?finding=private%20id) · [source](/c/task#message=m)",
+      "- XSS · [source](/c/task#message=m)",
+    ],
+    [
+      "an absolute URL with another parameter first",
+      "Open https://app.example/findings?tab=open&finding=private-id now",
+      "Open https://app.example/findings now",
+    ],
+    [
+      "an autolink",
+      "See <https://app.example/findings?finding=private-id>.",
+      "See <https://app.example/findings>.",
+    ],
+  ])("removes the ID from %s", (_label, text, shared) => {
+    expect(sanitizeFindingLinksForShare(text)).toBe(shared);
+    expect(sanitizeFindingPartsForShare([{ type: "reasoning", text }])).toEqual(
+      [{ type: "reasoning", text: shared }],
+    );
+  });
+
+  it("leaves Findings links that name no finding", () => {
+    const text = "[Findings](/findings) and /findings?tab=open";
+    expect(sanitizeFindingLinksForShare(text)).toBe(text);
+  });
+});
+
+it("drops a prepared retest request and keeps the rest of the message", () => {
+  const note = { type: "text", text: "Scheduled retest." };
+  expect(
+    sanitizeFindingPartsForShare([
+      note,
+      {
+        type: "data-finding-retest-reminder",
+        data: { findingId: "private-finding-id", request: "Retest it" },
+      },
+    ]),
+  ).toEqual([note]);
 });

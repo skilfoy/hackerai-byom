@@ -83,7 +83,8 @@ export const isCloudAcquisitionBudgetSpent = (error: unknown): boolean =>
  * including timeouts, provider 5xx/busy, connect/resume and workspace-guard
  * store errors, is transient: retrying is safe because every acquisition
  * re-runs the workspace guards. A missing pinned workspace is never replaced
- * automatically; it needs the customer-confirmed recovery flow.
+ * automatically, and a workspace whose saved memory E2B refuses to restore is
+ * never rebooted automatically; both need the customer-confirmed recovery flow.
  */
 export function classifyPermanentCloudFailure(
   error: unknown,
@@ -107,6 +108,17 @@ export function classifyPermanentCloudFailure(
     identity === "validate" ||
     (identity === "get_info" && (errorKind === "not_found" || status === 404))
   )
+    return "workspace_recovery_required";
+  // E2B refuses every memory restore of this snapshot until it is rebooted,
+  // which only the consent-gated recovery flow or support may do.
+  if (
+    diagnostics?.e2b_connect_conflict_message_signal ===
+    "guest_agent_unresponsive"
+  )
+    return "workspace_recovery_required";
+  // Repeated resume timeouts of this workspace: further resumes are held and
+  // the customer is sent to the same consent-gated recovery.
+  if (diagnostics?.cloud_resume_timeout_hold === true)
     return "workspace_recovery_required";
   if (
     errorKind === "template" ||

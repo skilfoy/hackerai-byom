@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -15,7 +16,9 @@ export const suites = [
   {
     name: "desktop",
     files: [
+      "scripts/desktop-qa/preview-login.test.mjs",
       "scripts/desktop-qa/qa.test.mjs",
+      "scripts/desktop-qa/terminal-output.test.mjs",
       "scripts/desktop-qa/verify-targets.test.mjs",
     ],
   },
@@ -87,17 +90,20 @@ const markdownRendererPaths = new Set([
   "app/components/CodeHighlight.tsx",
   "app/components/MarkdownTable.tsx",
   "app/hooks/useAttachmentDownload.ts",
+  "components/ui/code-action-buttons.tsx",
+  "components/ui/tooltip.tsx",
   "lib/chat/markdown-autolinks.ts",
   "lib/chat/sandbox-attachment-links.ts",
 ]);
 
-// The trigger-runtime wait-stop fixture runs the actual wait_for_user tool and
-// its stop helper against the installed SDK.
+// The trigger-runtime fixtures run these application modules against the
+// installed SDK.
 const triggerRuntimeAppPaths = new Set([
   "lib/ai/tools/wait-for-user.ts",
   "lib/ai/tools/utils/wait-for-user-stop.ts",
   "lib/chat/user-input-questions.ts",
   "lib/chat/agent-user-wait.ts",
+  "lib/chat/consume-agent-ui-stream.ts",
 ]);
 
 /** Select inspected tooling dependencies, falling back to all for unknown paths. */
@@ -133,24 +139,36 @@ export function selectSuites(paths) {
     // Other application paths are not imported by the tooling suites above.
     // Unknown paths (including configs, lockfiles and new tooling) run
     // everything; expand this allowlist only after inspecting dependencies.
-    else if (/^(app|lib|convex|types|__mocks__|public|e2e)\//.test(path))
+    else if (
+      /^(app|components|hooks|lib|convex|types|__mocks__|public|e2e)\//.test(
+        path,
+      )
+    )
       continue;
     else return suites;
   }
   return suites.filter((suite) => selected.has(suite.name));
 }
 
-/** Run each selected Node suite serially and propagate the first failure. */
+/** Run selected Node tooling suites concurrently across isolated test-file processes. */
 export function runSuites(selected, cwd = root) {
-  for (const suite of selected) {
-    console.log(`Tooling tests: ${suite.name}`);
-    const result = spawnSync(process.execPath, ["--test", ...suite.files], {
+  if (!selected.length) return 0;
+  const files = selected.flatMap((suite) => suite.files);
+  if (!files.length) return 0;
+  console.log(
+    `Tooling tests: ${selected.map((suite) => suite.name).join(", ")}`,
+  );
+  const concurrency = Math.max(1, Math.min(4, availableParallelism()));
+  const result = spawnSync(
+    process.execPath,
+    ["--test", `--test-concurrency=${concurrency}`, ...files],
+    {
       cwd,
       stdio: "inherit",
-    });
-    if (result.error || result.signal || result.status !== 0)
-      return result.status || 1;
-  }
+    },
+  );
+  if (result.error || result.signal || result.status !== 0)
+    return result.status || 1;
   return 0;
 }
 

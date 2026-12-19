@@ -15,7 +15,7 @@ import {
 import {
   AcknowledgedCommandOutput,
   type AcknowledgedCommandSettlement,
-} from "@/lib/centrifugo/acknowledged-command-output";
+} from "@/packages/local/src/acknowledged-command-output";
 import { sanitizeDesktopAckEvent } from "../desktop-ack-privacy";
 import {
   applyDesktopRuntimeIdentity,
@@ -32,6 +32,7 @@ import {
   NATIVE_AUTHORIZATION_RESPONSE_READ_PROPERTIES,
   NATIVE_AUTHORIZATION_RESPONSE_READ_TIMING_PROPERTIES,
   NATIVE_AUTHORIZATION_TRANSPORT_PROPERTIES,
+  parseNativeAuthorizationSendConnector,
   type NativeAuthorizationCauseDiagnostic,
   type NativeAuthorizationConnectorDiagnostic,
   type NativeAuthorizationDiagnostic,
@@ -1578,6 +1579,454 @@ describe("native authorization send receipt", () => {
       expect(
         enrich({ terminalType: "error", ...group, ...progress }).properties,
       ).toEqual({ terminalType: "error", ...group });
+    });
+
+    it("parses native TCP timing only as the exact closed v5 shape", () => {
+      const progress = {
+        version: 2,
+        phase: "pending",
+        attempts: 1,
+        elapsedMs: 8_000,
+        tcpProgress: "tcp_connected",
+      };
+      const offsets = {
+        tcpFirstAttemptMs: 2,
+        tcpConnectedMs: 7_990,
+        tcpAttempts: 2,
+      };
+      const timed = { ...progress, ...offsets, version: 5 };
+      const parsed = {
+        phase: "pending",
+        attempts: 1,
+        elapsedMs: 8_000,
+        tcpProgress: "tcp_connected",
+      };
+      expect(parseNativeAuthorizationSendConnector(timed, "windows")).toEqual({
+        ...parsed,
+        ...offsets,
+      });
+      const getAttempts = jest.fn(() => timed.tcpAttempts);
+      const accessor = Object.defineProperty({ ...timed }, "tcpAttempts", {
+        enumerable: true,
+        get: getAttempts,
+      });
+      expect(
+        parseNativeAuthorizationSendConnector(accessor, "windows"),
+      ).toBeNull();
+      expect(getAttempts).not.toHaveBeenCalled();
+
+      // Equal offsets at the bounds, a returned connection, eight attempts.
+      for (const change of [
+        { tcpFirstAttemptMs: 0, tcpConnectedMs: 0 },
+        {
+          elapsedMs: 60_000,
+          tcpFirstAttemptMs: 60_000,
+          tcpConnectedMs: 60_000,
+        },
+        { phase: "connected", elapsedMs: 12, tcpConnectedMs: 12 },
+        { phase: "failed", tcpConnectedMs: 8_000, tcpAttempts: 8 },
+      ])
+        expect(
+          parseNativeAuthorizationSendConnector(
+            { ...timed, ...change },
+            "windows",
+          ),
+        ).toEqual({ ...parsed, ...offsets, ...change });
+      // The legacy v2 still parses unchanged, without any offset.
+      expect(
+        parseNativeAuthorizationSendConnector(progress, "windows"),
+      ).toEqual(parsed);
+      for (const [value, platform] of [
+        // Windows only.
+        [timed, "linux"],
+        [timed, null],
+        // Only v5, only all three offsets, and nothing else beside them.
+        [{ ...timed, version: 2 }, "windows"],
+        [{ ...timed, version: 6 }, "windows"],
+        [{ ...progress, version: 5 }, "windows"],
+        [{ ...progress, version: 5, tcpFirstAttemptMs: 2 }, "windows"],
+        [{ ...timed, tcpAttempts: undefined }, "windows"],
+        [{ ...timed, poolCheckout: "observed" }, "windows"],
+        [{ ...timed, address: "PRIVATE" }, "windows"],
+        // Offsets belong only to a single call's returned TCP stream.
+        [{ ...timed, tcpProgress: "tcp_attempt_observed" }, "windows"],
+        [{ ...timed, tcpProgress: "no_tcp_attempt_observed" }, "windows"],
+        [
+          { ...timed, phase: "multiple", attempts: 2, elapsedMs: null },
+          "windows",
+        ],
+        [
+          { ...timed, phase: "not_started", attempts: 0, elapsedMs: null },
+          "windows",
+        ],
+        // In order within the call's own time and the bound.
+        [{ ...timed, tcpFirstAttemptMs: 7_991 }, "windows"],
+        [{ ...timed, tcpConnectedMs: 8_001 }, "windows"],
+        [
+          {
+            ...timed,
+            elapsedMs: 60_001,
+            tcpFirstAttemptMs: 0,
+            tcpConnectedMs: 0,
+          },
+          "windows",
+        ],
+        [{ ...timed, tcpFirstAttemptMs: -1 }, "windows"],
+        [{ ...timed, tcpConnectedMs: 12.5 }, "windows"],
+        [{ ...timed, tcpConnectedMs: "12" }, "windows"],
+        [{ ...timed, tcpConnectedMs: null }, "windows"],
+        // 1..8 whole attempts.
+        [{ ...timed, tcpAttempts: 0 }, "windows"],
+        [{ ...timed, tcpAttempts: 9 }, "windows"],
+        [{ ...timed, tcpAttempts: 1.5 }, "windows"],
+      ] as const)
+        expect(
+          parseNativeAuthorizationSendConnector(value, platform),
+        ).toBeNull();
+    });
+
+    it("keeps TCP timing only beside a validated Windows send receipt", () => {
+      const windows = { ...group, native_platform: "windows" };
+      const progress = {
+        ...connector,
+        native_authorization_connector_version: 2,
+        native_authorization_connector_tcp_progress: "tcp_connected",
+      };
+      const timed = {
+        ...progress,
+        native_authorization_connector_version: 5,
+        native_authorization_connector_tcp_first_attempt_ms: 1,
+        native_authorization_connector_tcp_connected_ms: 30,
+        native_authorization_connector_tcp_attempts: 1,
+      };
+      expect(
+        settle({
+          ...terminalError,
+          nativeAuthorization: windows,
+          nativeAuthorizationConnector: timed,
+        })?.properties,
+      ).toMatchObject({ ...windows, ...timed });
+      expect(
+        enrich({ terminalType: "error", ...windows, ...timed }).properties,
+      ).toEqual({ terminalType: "error", ...windows, ...timed });
+      // A v2 group still reads exactly as before, without the new keys.
+      expect(
+        enrich({ terminalType: "error", ...windows, ...progress }).properties,
+      ).toEqual({ terminalType: "error", ...windows, ...progress });
+      for (const [diagnostic, snapshot] of [
+        [group, timed],
+        [windows, { ...timed, native_authorization_connector_version: 2 }],
+        [
+          windows,
+          { ...progress, native_authorization_connector_tcp_attempts: 1 },
+        ],
+        [
+          windows,
+          {
+            ...timed,
+            native_authorization_connector_tcp_connected_ms: undefined,
+          },
+        ],
+        [
+          windows,
+          {
+            ...timed,
+            native_authorization_connector_tcp_progress: "tcp_attempt_observed",
+          },
+        ],
+        [
+          windows,
+          { ...timed, native_authorization_connector_tcp_connected_ms: 32 },
+        ],
+        [windows, { ...timed, native_authorization_connector_tcp_attempts: 9 }],
+        [
+          windows,
+          { ...timed, native_authorization_connector_tcp_attempts: "PRIVATE" },
+        ],
+        [
+          windows,
+          {
+            ...timed,
+            native_authorization_connector_pool_checkout: "observed",
+          },
+        ],
+      ] as const) {
+        expect(
+          connectorKeys(
+            settle({
+              ...terminalError,
+              nativeAuthorization: diagnostic,
+              nativeAuthorizationConnector: snapshot,
+            })?.properties,
+          ),
+        ).toEqual([]);
+        const enriched = enrich({
+          terminalType: "error",
+          ...diagnostic,
+          ...snapshot,
+        });
+        expect(connectorKeys(enriched.properties)).toEqual([]);
+        expect(JSON.stringify(enriched)).not.toContain("PRIVATE");
+      }
+    });
+
+    it("keeps a pooled checkout only beside a validated Windows send timeout", () => {
+      const timeout = {
+        ...group,
+        native_platform: "windows",
+        native_authorization_send_timeout: true,
+      };
+      const pooled = {
+        native_authorization_connector_version: 3,
+        native_authorization_connector_phase: "not_started",
+        native_authorization_connector_attempts: 0,
+        native_authorization_connector_elapsed_ms: null,
+        native_authorization_connector_pool_checkout: "observed",
+      };
+      expect(
+        settle({
+          ...terminalError,
+          nativeAuthorization: timeout,
+          nativeAuthorizationConnector: pooled,
+        })?.properties,
+      ).toMatchObject({ ...timeout, ...pooled });
+      expect(
+        enrich({ terminalType: "error", ...timeout, ...pooled }).properties,
+      ).toEqual({ terminalType: "error", ...timeout, ...pooled });
+      for (const [diagnostic, snapshot] of [
+        // Not Windows, or not a timeout.
+        [{ ...timeout, native_platform: "linux" }, pooled],
+        [{ ...timeout, native_authorization_send_timeout: false }, pooled],
+        // Any other version, a call, or TCP progress beside it.
+        [timeout, { ...pooled, native_authorization_connector_version: 1 }],
+        [timeout, { ...pooled, native_authorization_connector_version: 2 }],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_phase: "pending",
+            native_authorization_connector_attempts: 1,
+            native_authorization_connector_elapsed_ms: 9,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_tcp_progress:
+              "no_tcp_attempt_observed",
+          },
+        ],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_pool_checkout: "PRIVATE",
+          },
+        ],
+      ] as const) {
+        expect(
+          connectorKeys(
+            settle({
+              ...terminalError,
+              nativeAuthorization: diagnostic,
+              nativeAuthorizationConnector: snapshot,
+            })?.properties,
+          ),
+        ).toEqual([]);
+        const enriched = enrich({
+          terminalType: "error",
+          ...diagnostic,
+          ...snapshot,
+        });
+        expect(connectorKeys(enriched.properties)).toEqual([]);
+        expect(JSON.stringify(enriched)).not.toContain("PRIVATE");
+      }
+    });
+
+    it("parses a native lease settlement only as the exact closed v4 shape", () => {
+      const pooled = {
+        version: 3,
+        phase: "not_started",
+        attempts: 0,
+        elapsedMs: null,
+        poolCheckout: "observed",
+      };
+      for (const clientRetirement of [
+        "retired",
+        "already_replaced",
+        "already_empty",
+      ])
+        expect(
+          parseNativeAuthorizationSendConnector(
+            { ...pooled, version: 4, clientRetirement },
+            "windows",
+          ),
+        ).toEqual({
+          phase: "not_started",
+          attempts: 0,
+          elapsedMs: null,
+          poolCheckout: "observed",
+          clientRetirement,
+        });
+      // The legacy v3 still parses unchanged.
+      expect(parseNativeAuthorizationSendConnector(pooled, "windows")).toEqual({
+        phase: "not_started",
+        attempts: 0,
+        elapsedMs: null,
+        poolCheckout: "observed",
+      });
+      const settled = { ...pooled, version: 4, clientRetirement: "retired" };
+      for (const [value, platform] of [
+        [settled, "linux"],
+        [settled, null],
+        [{ ...settled, version: 3 }, "windows"],
+        [{ ...pooled, version: 4 }, "windows"],
+        [{ ...settled, clientRetirement: "PRIVATE" }, "windows"],
+        [{ ...settled, clientRetirement: 7 }, "windows"],
+        [{ ...settled, clientRetirement: null }, "windows"],
+        [{ ...settled, generation: 7 }, "windows"],
+        [{ ...settled, poolCheckout: "not_observed" }, "windows"],
+        [
+          { ...settled, phase: "pending", attempts: 1, elapsedMs: 9 },
+          "windows",
+        ],
+        [
+          Object.defineProperty({ ...pooled, version: 4 }, "clientRetirement", {
+            enumerable: true,
+            get: () => "retired",
+          }),
+          "windows",
+        ],
+      ] as const)
+        expect(
+          parseNativeAuthorizationSendConnector(value, platform),
+        ).toBeNull();
+    });
+
+    it("keeps a lease settlement only beside a Windows send timeout's pooled checkout", () => {
+      const timeout = {
+        ...group,
+        native_platform: "windows",
+        native_authorization_send_timeout: true,
+        native_authorization_send_connect: false,
+      };
+      const pooled = {
+        native_authorization_connector_version: 3,
+        native_authorization_connector_phase: "not_started",
+        native_authorization_connector_attempts: 0,
+        native_authorization_connector_elapsed_ms: null,
+        native_authorization_connector_pool_checkout: "observed",
+      };
+      for (const retirement of [
+        "retired",
+        "already_replaced",
+        "already_empty",
+      ]) {
+        const settled = {
+          ...pooled,
+          native_authorization_connector_version: 4,
+          native_authorization_connector_client_retirement: retirement,
+        };
+        expect(
+          settle({
+            ...terminalError,
+            nativeAuthorization: timeout,
+            nativeAuthorizationConnector: settled,
+          })?.properties,
+        ).toMatchObject({ ...timeout, ...settled });
+        expect(
+          enrich({ terminalType: "error", ...timeout, ...settled }).properties,
+        ).toEqual({ terminalType: "error", ...timeout, ...settled });
+      }
+      const settled = {
+        ...pooled,
+        native_authorization_connector_version: 4,
+        native_authorization_connector_client_retirement: "retired",
+      };
+      for (const [diagnostic, snapshot] of [
+        // Retirement requires a Windows timeout outside the connect phase.
+        [{ ...timeout, native_platform: "linux" }, settled],
+        [{ ...timeout, native_authorization_send_timeout: false }, settled],
+        [{ ...timeout, native_authorization_send_connect: true }, settled],
+        // v4 without its settlement, or any other version with one.
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_version: 4,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...pooled,
+            native_authorization_connector_client_retirement: "retired",
+          },
+        ],
+        [timeout, { ...settled, native_authorization_connector_version: 5 }],
+        // A settlement without a pooled checkout, beside a call or progress.
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_pool_checkout: undefined,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_phase: "pending",
+            native_authorization_connector_attempts: 1,
+            native_authorization_connector_elapsed_ms: 9,
+          },
+        ],
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_tcp_progress:
+              "no_tcp_attempt_observed",
+          },
+        ],
+        // Only the closed values: never a generation or other text.
+        [
+          timeout,
+          {
+            ...settled,
+            native_authorization_connector_client_retirement: "PRIVATE",
+          },
+        ],
+        [
+          timeout,
+          { ...settled, native_authorization_connector_client_retirement: 7 },
+        ],
+      ] as const) {
+        expect(
+          connectorKeys(
+            settle({
+              ...terminalError,
+              nativeAuthorization: diagnostic,
+              nativeAuthorizationConnector: snapshot,
+            })?.properties,
+          ),
+        ).toEqual([]);
+        const enriched = enrich({
+          terminalType: "error",
+          ...diagnostic,
+          ...snapshot,
+        });
+        expect(connectorKeys(enriched.properties)).toEqual([]);
+        expect(JSON.stringify(enriched)).not.toContain("PRIVATE");
+      }
+      // A v3 group still reads exactly as before, without the new key.
+      const legacy = enrich({ terminalType: "error", ...timeout, ...pooled });
+      expect(legacy.properties).toEqual({
+        terminalType: "error",
+        ...timeout,
+        ...pooled,
+      });
     });
 
     it("never admits Windows TCP progress from an accessor terminal type", () => {
@@ -5972,7 +6421,9 @@ describe("volume reduction and reliability counters", () => {
       settle(routine);
     }
     expect(capture).not.toHaveBeenCalled();
-    jest.advanceTimersByTime(60_000);
+    jest.advanceTimersByTime(5 * 60_000 - 1);
+    expect(capture).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
     expect(capture).toHaveBeenCalledTimes(1);
     expect(summaries()[0][0].properties).toMatchObject({
       schemaVersion: 2,
@@ -5985,7 +6436,7 @@ describe("volume reduction and reliability counters", () => {
       pendingAtEnd: 0,
       telemetry_sample_rate: 1,
     });
-    jest.advanceTimersByTime(120_000);
+    jest.advanceTimersByTime(10 * 60_000);
     expect(capture).toHaveBeenCalledTimes(1);
   });
 
@@ -6015,7 +6466,7 @@ describe("volume reduction and reliability counters", () => {
 
   it("keeps pending starts across windows without counting them as success", () => {
     const settle = start("long-running");
-    jest.advanceTimersByTime(60_000);
+    jest.advanceTimersByTime(5 * 60_000);
     settle(routine);
     telemetry.flush();
     expect(summaries().map(([{ properties }]) => properties)).toEqual([
@@ -6044,12 +6495,13 @@ describe("volume reduction and reliability counters", () => {
     { outcome: "incomplete", reason: "stopped" },
     { outcome: "canceled", reason: "canceled" },
     { terminalType: "error" },
-    { terminalExitCode: 1 },
+    { terminalExitCode: 127 },
+    { terminalExitCode: 130 },
+    { terminalExitCode: -1 },
     { terminalExitCode: null },
     { replayAttempts: 1 },
     { publishFailures: 1 },
     { resumeRequests: 1 },
-    { durationMs: 30_000 },
   ])("keeps unsampled diagnostic details: %p", (change) => {
     start("diagnostic")({ ...routine, ...change } as typeof result);
     const details = capture.mock.calls.filter(
@@ -6060,7 +6512,7 @@ describe("volume reduction and reliability counters", () => {
       ...change,
       telemetry_sampled: false,
       telemetry_sample_rate: 1,
-      telemetry_detail_sample_rate: 0.01,
+      telemetry_detail_sample_rate: 0.001,
     });
     expect(
       capture.mock.calls.some(
@@ -6069,7 +6521,27 @@ describe("volume reduction and reliability counters", () => {
     ).toBe(false);
   });
 
-  it("pairs a stable 1% start/final cohort by command key and keeps diagnostics outside it", () => {
+  it("leaves ordinary exits and slow successes to the summary counters", () => {
+    for (const [index, change] of [
+      { terminalExitCode: 1 },
+      { terminalExitCode: 2 },
+      { durationMs: 30_000 },
+      { terminalExitCode: 1, durationMs: 120_000 },
+    ].entries())
+      start(`ordinary-${index}`)({ ...routine, ...change });
+    expect(capture).not.toHaveBeenCalled();
+    telemetry.flush();
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(summaries()[0][0].properties).toMatchObject({
+      startedCount: 4,
+      settledCount: 4,
+      acknowledgedCount: 4,
+      nonzeroExitCount: 3,
+      slowCount: 2,
+    });
+  });
+
+  it("pairs a stable 0.1% start/final cohort by command key and keeps diagnostics outside it", () => {
     const { sampleDiagnosticOperation: hash } = jest.requireActual<
       typeof import("../diagnostic-sampling")
     >("../diagnostic-sampling");
@@ -6077,24 +6549,24 @@ describe("volume reduction and reliability counters", () => {
     const key = (commandId: string) =>
       JSON.stringify(["connection", commandId]);
     const ids = Array.from({ length: 2000 }, (_, index) => `command-${index}`);
-    const cohort = ids.find((id) => hash(key(id), 0.01))!;
-    const formerTenth = ids.find(
-      (id) => hash(key(id)) && !hash(key(id), 0.01),
+    const cohort = ids.find((id) => hash(key(id), 0.001))!;
+    const formerCohort = ids.find(
+      (id) => hash(key(id), 0.01) && !hash(key(id), 0.001),
     )!;
     const details = () =>
       capture.mock.calls
         .map(([event]) => event)
         .filter(({ event }) => event !== "desktop_ack_delivery_summary");
 
-    start(formerTenth)(routine);
+    start(formerCohort)(routine);
     expect(details()).toEqual([]);
 
     start(cohort)(routine);
     const cohortDetail = {
       commandId: cohort,
       telemetry_sampled: true,
-      telemetry_sample_rate: 0.01,
-      telemetry_detail_sample_rate: 0.01,
+      telemetry_sample_rate: 0.001,
+      telemetry_detail_sample_rate: 0.001,
     };
     expect(details()).toEqual([
       expect.objectContaining({
@@ -6110,17 +6582,17 @@ describe("volume reduction and reliability counters", () => {
     ]);
 
     capture.mockClear();
-    start(formerTenth)({ ...routine, terminalExitCode: 1 });
+    start(formerCohort)({ ...routine, terminalExitCode: 127 });
     start(`${cohort}-retry`);
     expect(details()).toEqual([
       expect.objectContaining({
         event: "desktop_ack_command_settled",
         properties: expect.objectContaining({
-          commandId: formerTenth,
-          terminalExitCode: 1,
+          commandId: formerCohort,
+          terminalExitCode: 127,
           telemetry_sampled: false,
           telemetry_sample_rate: 1,
-          telemetry_detail_sample_rate: 0.01,
+          telemetry_detail_sample_rate: 0.001,
         }),
       }),
     ]);

@@ -1,14 +1,16 @@
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { captureGoalLifecycle } from "@/lib/goals/analytics";
+import { captureAgentRunAdmitted } from "@/lib/analytics/agent-admission";
 import { api, api as goalApi } from "@/convex/_generated/api";
 import {
   createIsolatedConvexClient,
   getConvexClient,
-  isConvexOutcomeUnknownError,
   type ConvexCallScope,
 } from "@/lib/db/convex-client";
 import { withAgentConvexScope } from "@/lib/api/agent-convex";
-import { getGoal, goalServiceKey, reconcileGoal } from "@/lib/goals/server";
+import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import type { Id } from "@/convex/_generated/dataModel";
+import { goalServiceKey, reconcileGoal } from "@/lib/goals/server";
 import type { GoalReconciliationStep } from "@/lib/goals/reconciliation-diagnostics";
 import type { GoalContract } from "@/lib/goals/contracts";
 import { validGoalRequest } from "@/lib/goals/contracts";
@@ -26,21 +28,21 @@ import {
   subscriptionFirstCountryFromRequest,
 } from "@/lib/experiments/regional-subscription-first.server";
 import { NextRequest, NextResponse } from "next/server";
-import { createHash } from "crypto";
-import { tasks, auth, idempotencyKeys, sessions } from "@trigger.dev/sdk";
+import { ConvexError } from "convex/values";
+import { tasks, sessions } from "@trigger.dev/sdk";
 import type { agentLongTask } from "@/trigger/agent-long";
 import { geolocation } from "@vercel/functions";
 import type { UIMessage } from "ai";
 
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
+import { canUseRetestReminders } from "@/lib/schedules/access";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { assertTermsAccepted } from "@/lib/legal/terms-acceptance.server";
 import {
   getChatById,
   getUserCustomization,
   handleInitialChatAndUserMessage,
   type InitialChatPersistenceStep,
-  setActiveTriggerRun,
-  replaceActiveTriggerRun,
 } from "@/lib/db/actions";
 import {
   assertFreeAgentGates,
@@ -52,6 +54,7 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   handleAgentRouteError,
+  unavailableAgentChat,
   type AgentStartGuardBoundary,
 } from "@/lib/api/agent-route-errors";
 import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
@@ -80,7 +83,6 @@ import type {
   LimitRescueRequest,
   SandboxPreference,
   SelectedModel,
-  SubscriptionTier,
   AgentPermissionMode,
 } from "@/types";
 import { isLimitRescueRequest } from "@/types";
@@ -96,16 +98,18 @@ import {
   hasLocalDesktopSourcePaths,
   prepareLocalDesktopAttachmentsForTrigger,
   rewriteSandboxFilePathsInMessages,
+  rewriteSandboxFilePathsInText,
   stripLocalDesktopSourcePaths,
   uploadSandboxFiles,
 } from "@/lib/utils/sandbox-file-utils";
 import {
-  AGENT_APPROVAL_PROTOCOL_VERSION,
-  AGENT_APPROVAL_TOKEN_EXPIRATION,
-  cancelAgentTriggerRun,
-  closeAgentApprovalSession,
-} from "@/lib/api/agent-approval-session";
+  buildLocalDesktopAttachmentTagOverlay,
+  type LocalDesktopAttachmentTag,
+} from "@/lib/utils/local-desktop-attachment-overlay";
+import { AGENT_APPROVAL_PROTOCOL_VERSION } from "@/lib/api/agent-approval-session";
 import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
+import { resolveFreeAllowanceResetAssignment } from "@/lib/experiments/free-allowance-reset";
+import PostHogClient from "@/app/posthog";
 import {
   buildAgentApprovalSessionId,
   buildAgentRunDedupeKeyParts,
@@ -114,6 +118,7 @@ import {
   getAgentTriggerMachine,
   getAgentTriggerPriority,
   isAgentRunAssociationUnconfirmed,
+  type AgentRunFinalizationStep,
   type AgentRunPreviousOwner,
 } from "@/lib/api/agent-run-start";
 
@@ -138,6 +143,22 @@ import {
 // for an in-flight setup command's bounded Stop and the response.
 const DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS = 45_000;
 
+/** agentGoals.control uses this refusal for both active and achieved goals. */
+const GOAL_RESUME_UNSETTLED =
+  "Wait for the current run to settle before resuming";
+/** agentGoals.start uses this refusal while a run or goal is active. */
+const GOAL_START_ACTIVE = "Pause or stop the active run first";
+const isGoalRefusal = (error: unknown, refusal: string) => {
+  try {
+    return (
+      error instanceof ConvexError &&
+      Object.getOwnPropertyDescriptor(error, "data")?.value === refusal
+    );
+  } catch {
+    return false;
+  }
+};
+
 // Trigger.dev rejects a single trigger payload above 3 MiB. tasks.trigger()
 // offloads large packets, but sessions.start() sends triggerConfig.basePayload
 // inline, so enforce the documented payload boundary before either path.
@@ -148,6 +169,10 @@ export const getAgentTriggerPayloadSizeBytes = (payload: unknown): number =>
 
 export const isAgentTriggerPayloadSizeTooLarge = (sizeBytes: number): boolean =>
   sizeBytes > AGENT_TRIGGER_PAYLOAD_MAX_BYTES;
+
+// Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.7.7)
+// caps its JSON body at 32 KiB, and the SDK posts the whole envelope inline.
+export const AGENT_SESSION_START_MAX_BODY_BYTES = 32 * 1024;
 
 export const isAgentTriggerRequestSizeTooLarge = ({
   payloadBytes,
@@ -224,6 +249,25 @@ export const getAgentApprovalDeploymentPin = (
   return externalDeploymentId ? { externalDeploymentId } : {};
 };
 
+/**
+ * The compact Desktop attachment transfer needs a worker that applies its tag
+ * overlay; an older worker would ignore it and answer from saved history
+ * without the tags. Only a positive same-build pin proves that: no legacy
+ * TRIGGER_VERSION lock, and the selected externalDeploymentId is exactly this
+ * app build's validated commit. An explicit TRIGGER_EXTERNAL_DEPLOYMENT_ID for
+ * another release, a missing pin, or a missing or malformed commit returns
+ * undefined, in every environment.
+ */
+export const getAgentCompactSessionDeploymentId = (
+  pin: { lockToVersion?: string; externalDeploymentId?: string },
+  environment: AgentDeploymentEnvironment = process.env,
+): string | undefined => {
+  if (pin.lockToVersion) return undefined;
+  const commit = environment.VERCEL_GIT_COMMIT_SHA?.trim();
+  if (!commit || !/^[0-9a-f]{40}$/.test(commit)) return undefined;
+  return pin.externalDeploymentId === commit ? commit : undefined;
+};
+
 export const shouldRequireAgentApprovalDeploymentPin = (
   environment: AgentDeploymentEnvironment = process.env,
 ) =>
@@ -253,7 +297,10 @@ type AgentTriggerRequestBody = {
   isAutomaticContinuation?: boolean;
   limitRescue?: LimitRescueRequest;
   agentRunRequestId?: string;
+  retestReminder?: boolean;
   projectId?: string;
+  /** The composer's saved logins, sent while the chat does not exist yet. */
+  savedLoginIds?: string[];
   /** Only the server's automatic continuation of a claimed stop sends this. */
   localAutoContinue?: { stoppedRunId: string };
 };
@@ -390,6 +437,19 @@ const parseAgentTriggerRequestBody = async (
       response: new NextResponse("Invalid goal request", { status: 400 }),
     };
   }
+  if (
+    body.savedLoginIds !== undefined &&
+    (!Array.isArray(body.savedLoginIds) ||
+      body.savedLoginIds.length > 2 ||
+      !body.savedLoginIds.every(
+        (id) => typeof id === "string" && id.length > 0 && id.length <= 64,
+      ))
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse("Invalid saved logins", { status: 400 }),
+    };
+  }
   return {
     ok: true,
     body: {
@@ -398,6 +458,7 @@ const parseAgentTriggerRequestBody = async (
       chatId: body.chatId,
       todos: Array.isArray(body.todos) ? (body.todos as Todo[]) : undefined,
       regenerate: body.regenerate === true,
+      retestReminder: body.retestReminder === true,
       sandboxPreference:
         typeof body.sandboxPreference === "string"
           ? (body.sandboxPreference as SandboxPreference)
@@ -421,6 +482,10 @@ const parseAgentTriggerRequestBody = async (
           ? body.agentRunRequestId
           : undefined,
       projectId: requireOptionalIdentifier("projectId", body.projectId),
+      ...(Array.isArray(body.savedLoginIds) &&
+        body.savedLoginIds.length > 0 && {
+          savedLoginIds: body.savedLoginIds as string[],
+        }),
       ...(localAutoContinue && {
         localAutoContinue: {
           stoppedRunId: localAutoContinue.stoppedRunId as string,
@@ -449,6 +514,7 @@ export const createAgentTriggerPost = ({
     // Observational only: names the existing guard callsite still in progress.
     let guardBoundary: AgentStartGuardBoundary | undefined;
     let goalReconciliationStep: GoalReconciliationStep | undefined;
+    let runFinalizationStep: AgentRunFinalizationStep | undefined;
     const diagnosticContext: {
       requestId?: string;
       userId?: string;
@@ -479,6 +545,9 @@ export const createAgentTriggerPost = ({
             : {}),
           ...(stage === "prepare_desktop_attachments" && desktopAttachmentStep
             ? { desktop_attachment_step: desktopAttachmentStep }
+            : {}),
+          ...(stage === "create_tokens_and_associate_run" && runFinalizationStep
+            ? { run_finalization_step: runFinalizationStep }
             : {}),
           elapsed_ms: Date.now() - routeStartedAt,
         }),
@@ -527,9 +596,11 @@ export const createAgentTriggerPost = ({
         isAutomaticContinuation,
         limitRescue,
         agentRunRequestId,
+        retestReminder,
         projectId: requestedProjectId,
         goal: goalRequest,
         localAutoContinue,
+        savedLoginIds,
       } = parsedBody.body;
 
       diagnosticContext.chatId = chatId.slice(0, 128);
@@ -540,31 +611,91 @@ export const createAgentTriggerPost = ({
         organizationId,
         freeQuotaSubject: legacyQuotaSubject,
         freeUsageQuotaSubject,
-      } = await getUserIDAndPro(req);
+        analyticsAccountCohort,
+        accountCreatedAt,
+        authSessionBinding,
+      } = await getUserIDAndPro(req, undefined, undefined, {
+        // Only an automatic continuation is bound to its sign-in session.
+        sessionBinding: localAutoContinue !== undefined,
+      });
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
+      // Resolved once from this authenticated session; the worker records
+      // exposure at its first cost-cap check. Never rejects. Workers deployed
+      // before the capped refill reject its version-2 assignment and run the
+      // monthly allowance on the same month buckets.
+      const freeAllowanceResetPromise =
+        subscription === "free"
+          ? resolveFreeAllowanceResetAssignment({
+              posthog: PostHogClient(),
+              userId,
+              subscription,
+              freeUsageSubject: freeQuotaSubject ?? userId,
+              accountCreatedAt,
+              analyticsAccountCohort,
+            })
+          : Promise.resolve(undefined);
       diagnosticContext.userId = userId.slice(0, 128);
-      if (localAutoContinue) {
-        // Only the one claimed start of this stop may run as automatic.
-        stage = "local_auto_continue_claim";
-        const claim = await getConvexClient().query(
-          api.agentLocalAutoContinues.getClaim,
-          {
-            serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
-            stoppedRunId: localAutoContinue.stoppedRunId,
-          },
+      // An open reminder card can still reflect an earlier experiment result.
+      // Recheck before the request can save a message or start a run.
+      if (
+        retestReminder &&
+        !(await canUseRetestReminders(userId, subscription))
+      )
+        throw new ChatSDKError(
+          "forbidden:api",
+          "Retest reminders are currently disabled.",
         );
+      // The exact returning connection an automatic continuation must use.
+      let localAutoContinueConnectionId: string | undefined;
+      let localAutoContinueDeploymentId: string | undefined;
+      if (localAutoContinue) {
+        if (
+          process.env.VERCEL_ENV === "production" ||
+          process.env.VERCEL_ENV === "preview"
+        ) {
+          // A hosted web deployment may only start an automatic continuation
+          // on its own worker build, which understands the connection pin.
+          localAutoContinueDeploymentId = process.env.VERCEL_GIT_COMMIT_SHA;
+          if (
+            !localAutoContinueDeploymentId ||
+            !/^[0-9a-f]{40}$/.test(localAutoContinueDeploymentId) ||
+            process.env.TRIGGER_VERSION?.trim()
+          ) {
+            return new NextResponse(
+              "Automatic continuation is temporarily unavailable.",
+              { status: 503 },
+            );
+          }
+        }
+        // Only the one claimed start of this stop may run as automatic, and
+        // only for the sign-in session that ran the stopped run.
+        stage = "local_auto_continue_claim";
+        const claim =
+          authSessionBinding === undefined
+            ? null
+            : await getConvexClient().query(
+                api.agentLocalAutoContinues.getClaim,
+                {
+                  serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+                  stoppedRunId: localAutoContinue.stoppedRunId,
+                  authSessionBinding,
+                },
+              );
         // Bound to the computer that came back: a generic Desktop
         // preference could otherwise select another connected one.
         if (
           !claim ||
           claim.userId !== userId ||
           claim.chatId !== chatId ||
-          claim.sandboxPreference !== sandboxPreference
+          claim.sandboxPreference !== sandboxPreference ||
+          typeof claim.connectionId !== "string" ||
+          !claim.connectionId
         )
           return new NextResponse(
             "This automatic continuation is no longer pending.",
             { status: 409 },
           );
+        localAutoContinueConnectionId = claim.connectionId;
       }
       let selectedModelOverride: SelectedModel | undefined = toConnectionModel(
         normalizeSelectedModelOverrideForSubscription(
@@ -584,6 +715,12 @@ export const createAgentTriggerPost = ({
       guardBoundary = "account_access_gate";
       await assertUserCanMakeCostIncurringRequest(userId, {
         retryNetworkFailure: true,
+        signal: req.signal,
+      });
+      guardBoundary = "terms_acceptance_gate";
+      await assertTermsAccepted({
+        userId,
+        accountCreatedAt,
         signal: req.signal,
       });
       guardBoundary = undefined;
@@ -693,6 +830,9 @@ export const createAgentTriggerPost = ({
         guardBoundary = "chat_owner_gate";
         throw new ChatSDKError("forbidden:chat");
       }
+      if (existingChat?.deletion_started_at !== undefined)
+        throw unavailableAgentChat();
+
       stage = "reconcile_goal";
       const existingGoal = existingChat
         ? await reconcileGoal(
@@ -778,6 +918,7 @@ export const createAgentTriggerPost = ({
         stripLocalDesktopSourcePaths(requestMessages);
       let messagesForTrigger = messagesForPersistence;
       let localDesktopAttachmentsPrepared = false;
+      let localDesktopAttachmentTags: LocalDesktopAttachmentTag[] | undefined;
 
       if (hasLocalDesktopSourcePaths(requestMessages)) {
         stage = "prepare_desktop_attachments";
@@ -788,11 +929,14 @@ export const createAgentTriggerPost = ({
           );
         }
 
-        let { messages: preparedMessages, sandboxFiles } =
-          prepareLocalDesktopAttachmentsForTrigger(
-            requestMessages,
-            getUploadBasePath("desktop"),
-          );
+        let {
+          messages: preparedMessages,
+          sandboxFiles,
+          attachmentTags,
+        } = prepareLocalDesktopAttachmentsForTrigger(
+          requestMessages,
+          getUploadBasePath("desktop"),
+        );
         if (sandboxFiles.length > 0) {
           const sandboxManager = new HybridSandboxManager(
             userId,
@@ -801,6 +945,14 @@ export const createAgentTriggerPost = ({
             process.env.CONVEX_SERVICE_ROLE_KEY!,
             null,
             subscription,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            localAutoContinue
+              ? { connectionId: localAutoContinueConnectionId ?? null }
+              : undefined,
           );
           desktopAttachmentStep = "sandbox_context";
           await sandboxManager.getSandboxContextForPrompt();
@@ -861,43 +1013,74 @@ export const createAgentTriggerPost = ({
             preparedMessages,
             uploadResult.pathRewrites,
           );
+          attachmentTags = attachmentTags?.map((tag) => ({
+            ...tag,
+            text: rewriteSandboxFilePathsInText(
+              tag.text,
+              uploadResult.pathRewrites,
+            ),
+          }));
         }
         messagesForTrigger = preparedMessages;
         localDesktopAttachmentsPrepared = true;
+        localDesktopAttachmentTags = attachmentTags;
       }
 
       const reserveGoal = async () => {
         if (!goalRequest) return;
         const goalClient = getGoalConvex().client;
+        // Only existing chats reserve before persistence. A later failure
+        // cannot tell the composer its send was refused.
+        const conflictOn =
+          (refusal: string, cause: string) => (error: unknown) => {
+            if (!existingChat || !isGoalRefusal(error, refusal)) throw error;
+            const conflict = new ChatSDKError("bad_request:api", cause);
+            conflict.statusCode = 409;
+            throw conflict;
+          };
         const savedGoal =
           goalRequest.action === "start"
-            ? await goalClient.mutation(goalApi.agentGoals.start, {
-                serviceKey: goalServiceKey(),
-                chatId,
-                userId,
-                ...(goalRequest.expectedGeneration !== undefined
-                  ? { expectedGeneration: goalRequest.expectedGeneration }
-                  : {}),
-                objective: goalRequest.objective,
-                criteria: goalRequest.criteria,
-                verificationCommand: goalRequest.verificationCommand,
-                constraints: goalRequest.constraints,
-                boundaries: goalRequest.boundaries,
-                stopWhen: goalRequest.stopWhen,
-                sandboxPreference: sandboxPreference ?? "e2b",
-                permissionMode: agentPermissionMode,
-                selectedModel: selectedModelOverride ?? "auto",
-              })
-            : await goalClient.mutation(goalApi.agentGoals.control, {
-                serviceKey: goalServiceKey(),
-                chatId,
-                userId,
-                action: "resume",
-                ...(goalRequest.resumeOnReply ? { resumeOnReply: true } : {}),
-                ...(goalRequest.expectedGeneration !== undefined
-                  ? { generation: goalRequest.expectedGeneration }
-                  : {}),
-              });
+            ? await goalClient
+                .mutation(goalApi.agentGoals.start, {
+                  serviceKey: goalServiceKey(),
+                  chatId,
+                  userId,
+                  ...(goalRequest.expectedGeneration !== undefined
+                    ? { expectedGeneration: goalRequest.expectedGeneration }
+                    : {}),
+                  objective: goalRequest.objective,
+                  criteria: goalRequest.criteria,
+                  verificationCommand: goalRequest.verificationCommand,
+                  constraints: goalRequest.constraints,
+                  boundaries: goalRequest.boundaries,
+                  stopWhen: goalRequest.stopWhen,
+                  sandboxPreference: sandboxPreference ?? "e2b",
+                  permissionMode: agentPermissionMode,
+                  selectedModel: selectedModelOverride ?? "auto",
+                })
+                .catch(
+                  conflictOn(
+                    GOAL_START_ACTIVE,
+                    "Check /goal status. Pause or stop the active run before starting another goal.",
+                  ),
+                )
+            : await goalClient
+                .mutation(goalApi.agentGoals.control, {
+                  serviceKey: goalServiceKey(),
+                  chatId,
+                  userId,
+                  action: "resume",
+                  ...(goalRequest.resumeOnReply ? { resumeOnReply: true } : {}),
+                  ...(goalRequest.expectedGeneration !== undefined
+                    ? { generation: goalRequest.expectedGeneration }
+                    : {}),
+                })
+                .catch(
+                  conflictOn(
+                    GOAL_RESUME_UNSETTLED,
+                    "Check /goal status. If a run is active, wait for it to finish before resuming.",
+                  ),
+                );
         reservedGoal = { chatId, userId, generation: savedGoal.generation };
         await captureGoalLifecycle(
           goalRequest.action === "start" ? "admitted" : "resumed",
@@ -933,6 +1116,34 @@ export const createAgentTriggerPost = ({
         ),
       );
       initialPersistenceStep = undefined;
+      // An existing chat's picker writes its own choice; a new chat's choice
+      // rides on this first request and must land before the worker reads it.
+      if (
+        !existingChat &&
+        savedLoginIds &&
+        (await isSavedTestLoginsEnabled(userId))
+      ) {
+        try {
+          await getConvexClient().mutation(
+            api.savedLogins.setForChatForBackend,
+            {
+              serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+              userId,
+              chatId,
+              savedLoginIds: savedLoginIds as Id<"saved_logins">[],
+            },
+          );
+        } catch {
+          // The run starts without them; the composer shows none selected.
+          console.warn(
+            JSON.stringify({
+              level: "warn",
+              event: "saved_login_selection_failed",
+              chat_id: chatId,
+            }),
+          );
+        }
+      }
       // The user acted first: once their message or Resume is saved, it
       // replaces any automatic continuation still waiting for this chat's
       // computer, even if dispatch below fails. The claim also refuses after
@@ -983,7 +1194,9 @@ export const createAgentTriggerPost = ({
       const triggerRequestedAt = Date.now();
       const triggerPriority = getAgentTriggerPriority(subscription);
       const triggerMachine = getAgentTriggerMachine(subscription);
-      const approvalDeploymentPin = getAgentApprovalDeploymentPin();
+      const approvalDeploymentPin = localAutoContinueDeploymentId
+        ? { externalDeploymentId: localAutoContinueDeploymentId }
+        : getAgentApprovalDeploymentPin();
       const approvalWorkerVersion = approvalDeploymentPin.lockToVersion;
       const approvalExternalDeploymentId =
         approvalDeploymentPin.externalDeploymentId;
@@ -1024,6 +1237,7 @@ export const createAgentTriggerPost = ({
       // Approval protocol rollout order is Convex -> Trigger worker -> Vercel.
       // The v2 worker must reject unsupported approvalProtocolVersion values;
       // old workers ignore this field, so the route that emits v2 deploys last.
+      const freeAllowanceReset = await freeAllowanceResetPromise;
       const agentPayload = {
         ...(reservedGoal ? { goalGeneration: reservedGoal.generation } : {}),
         chatId,
@@ -1031,13 +1245,14 @@ export const createAgentTriggerPost = ({
         subscription,
         organizationId,
         freeQuotaSubject,
+        ...(freeAllowanceReset && { freeAllowanceReset }),
         regionalSubscriptionCountry,
         messages: messagesForPayload,
         localDesktopAttachmentsPrepared,
-        // Trigger's sessions.start() caps the entire inline body at 32 KiB.
-        // The Agent worker loads todos from Convex, so the session doesn't need
-        // the client's duplicate list. Keep the field's array shape.
-        baseTodos: approvalSessionId || !Array.isArray(todos) ? [] : todos,
+        // The Agent worker always hydrates todos from Convex (trigger/agent-long.ts),
+        // so neither approval sessions nor tasks.trigger payloads need the client's
+        // duplicate list. Keep the field's array shape for payload compatibility.
+        baseTodos: [],
         sandboxPreference,
         agentPermissionMode: permissionSnapshot.mode,
         approvalSessionId,
@@ -1062,6 +1277,9 @@ export const createAgentTriggerPost = ({
           }),
         ...(localAutoContinue && {
           localAutoContinueOfRunId: localAutoContinue.stoppedRunId,
+          // The worker may use this connection only, never the environment's
+          // latest one, which another sign-in session may have registered.
+          localAutoContinueConnectionId,
         }),
         regenerate,
         limitRescue,
@@ -1124,10 +1342,22 @@ export const createAgentTriggerPost = ({
         idempotencyKey: triggerIdempotencyKey,
         idempotencyKeyTTL: "6h",
         metadata: triggerMetadata,
+        ...(localAutoContinueDeploymentId && {
+          externalDeploymentId: localAutoContinueDeploymentId,
+        }),
       };
       let triggerRequestBodyBytes: number | undefined;
       const triggerPayloadTooLargeResponse = async (
         reason: "payload_limit_exceeded" | "trigger_api_413",
+        rejected: {
+          payloadBytes?: number;
+          requestBodyBytes: number | undefined;
+          messageCount?: number;
+        } = {
+          payloadBytes: triggerPayloadBytes,
+          requestBodyBytes: triggerRequestBodyBytes,
+          messageCount: messagesForPayload.length,
+        },
       ) => {
         console.warn(
           JSON.stringify({
@@ -1141,10 +1371,13 @@ export const createAgentTriggerPost = ({
             reason,
             http_status: 413,
             trigger_api_method: triggerApiMethod,
-            trigger_payload_bytes: triggerPayloadBytes,
-            trigger_request_body_bytes: triggerRequestBodyBytes,
-            trigger_payload_limit_bytes: AGENT_TRIGGER_PAYLOAD_MAX_BYTES,
-            trigger_payload_message_count: messagesForPayload.length,
+            trigger_payload_bytes: rejected.payloadBytes,
+            trigger_request_body_bytes: rejected.requestBodyBytes,
+            trigger_payload_limit_bytes:
+              triggerApiMethod === "sessions.start"
+                ? AGENT_SESSION_START_MAX_BODY_BYTES
+                : AGENT_TRIGGER_PAYLOAD_MAX_BYTES,
+            trigger_payload_message_count: rejected.messageCount,
             base_todos_count: Array.isArray(todos) ? todos.length : 0,
             local_desktop_attachments_prepared: localDesktopAttachmentsPrepared,
             agent_permission_mode: permissionSnapshot.mode,
@@ -1180,10 +1413,94 @@ export const createAgentTriggerPost = ({
       if (approvalSessionBody)
         triggerRequestBodyBytes =
           getAgentTriggerPayloadSizeBytes(approvalSessionBody);
+      // Prepared Desktop history that cannot fit sessions.start sends only its
+      // generated attachment tags, which the worker applies to the saved
+      // history after matching each row's saved Desktop file parts. Only a
+      // fresh user start saved the latest user message for this request, and
+      // only a worker pinned to this exact app build is known to apply the
+      // overlay. Every other envelope is sent unchanged, so Trigger's own 413
+      // keeps its existing handled response.
+      const compactDeploymentId =
+        approvalSessionBody &&
+        triggerRequestBodyBytes! > AGENT_SESSION_START_MAX_BODY_BYTES &&
+        localDesktopAttachmentsPrepared &&
+        !regenerate &&
+        !isAutoContinue &&
+        !isAutomaticContinuation &&
+        !localAutoContinue &&
+        !goalRequest &&
+        !reservedGoal
+          ? getAgentCompactSessionDeploymentId(approvalDeploymentPin)
+          : undefined;
+      const attachmentTagOverlay = compactDeploymentId
+        ? buildLocalDesktopAttachmentTagOverlay({
+            attachmentTags: localDesktopAttachmentTags,
+            persistedMessages: messagesForPersistence,
+            rawLocalPaths: requestMessages.flatMap((message) =>
+              (message.parts ?? []).flatMap((part: any) =>
+                typeof part?.localPath === "string" ? [part.localPath] : [],
+              ),
+            ),
+          })
+        : undefined;
+      const compactSessionBody =
+        approvalSessionBody && attachmentTagOverlay
+          ? {
+              ...approvalSessionBody,
+              metadata: { ...triggerMetadata, triggerPayloadMessageCount: 0 },
+              triggerConfig: {
+                ...approvalTriggerConfig,
+                basePayload: {
+                  ...agentPayload,
+                  messages: [],
+                  localDesktopAttachmentTagOverlay: attachmentTagOverlay,
+                },
+                externalDeploymentId: compactDeploymentId,
+              },
+            }
+          : undefined;
+      let compactMeasurements:
+        | {
+            payloadBytes?: number;
+            requestBodyBytes: number;
+            messageCount?: number;
+          }
+        | undefined;
+      if (compactSessionBody) {
+        // The SDK keeps an explicit, trimmed id as is, so these serialized
+        // bytes are the bytes on the wire. Check the pin survived
+        // serialization rather than trusting the object.
+        const serialized = JSON.stringify(compactSessionBody);
+        const wire = JSON.parse(serialized);
+        const wirePayload = wire.triggerConfig?.basePayload;
+        compactMeasurements = {
+          requestBodyBytes: Buffer.byteLength(serialized, "utf8"),
+          payloadBytes:
+            wirePayload === undefined
+              ? undefined
+              : getAgentTriggerPayloadSizeBytes(wirePayload),
+          messageCount: Array.isArray(wirePayload?.messages)
+            ? wirePayload.messages.length
+            : undefined,
+        };
+        if (
+          compactMeasurements.requestBodyBytes >
+            AGENT_SESSION_START_MAX_BODY_BYTES ||
+          wire.triggerConfig?.externalDeploymentId !== compactDeploymentId ||
+          "lockToVersion" in wire.triggerConfig ||
+          compactMeasurements.messageCount !== 0
+        )
+          return triggerPayloadTooLargeResponse(
+            "payload_limit_exceeded",
+            compactMeasurements,
+          );
+      }
+      const sessionStartBody = compactSessionBody ?? approvalSessionBody;
       if (
         isAgentTriggerRequestSizeTooLarge({
           payloadBytes: triggerPayloadBytes,
-          requestBodyBytes: triggerRequestBodyBytes,
+          requestBodyBytes:
+            compactMeasurements?.requestBodyBytes ?? triggerRequestBodyBytes,
         })
       ) {
         return triggerPayloadTooLargeResponse("payload_limit_exceeded");
@@ -1217,8 +1534,8 @@ export const createAgentTriggerPost = ({
       let runId: string;
       try {
         stage = triggerApiMethod;
-        if (approvalSessionBody) {
-          const session = await sessions.start(approvalSessionBody);
+        if (sessionStartBody) {
+          const session = await sessions.start(sessionStartBody);
           runId = session.runId;
         } else {
           const handle = await tasks.trigger<typeof agentLongTask>(
@@ -1230,7 +1547,10 @@ export const createAgentTriggerPost = ({
         }
       } catch (error) {
         if (isTriggerRequestBodyTooLargeError(error)) {
-          return triggerPayloadTooLargeResponse("trigger_api_413");
+          return triggerPayloadTooLargeResponse(
+            "trigger_api_413",
+            compactMeasurements,
+          );
         }
         throw error;
       }
@@ -1250,16 +1570,31 @@ export const createAgentTriggerPost = ({
           approvalSessionId,
           goal: reservedGoal,
           previousOwner,
+          onFinalizationStep: (step) => {
+            runFinalizationStep = step;
+          },
+        }).finally(() => {
+          // Only an in-flight finalizer await is named; goal release and error
+          // handling after it are not finalization steps.
+          runFinalizationStep = undefined;
         });
       // The associated worker owns this generation, even if response creation fails.
       reservedGoal = undefined;
+      captureAgentRunAdmitted({
+        runId,
+        userId,
+        subscription,
+        isAutoContinue: isAutoContinue === true,
+      });
 
       console.info(`[${endpoint}] started trigger run`, {
         chatId,
         runId,
         routeDurationMs: Date.now() - routeStartedAt,
         triggerDurationMs: triggerCompletedAt - triggerRequestedAt,
-        triggerPayloadMessageCount: messagesForPayload.length,
+        triggerPayloadMessageCount: compactSessionBody
+          ? 0
+          : messagesForPayload.length,
         persistedMessageCount: messagesForPersistence.length,
         localDesktopAttachmentsPrepared,
         agentPermissionMode,

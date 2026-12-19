@@ -5,6 +5,11 @@ import {
 } from "convex/browser";
 import { ChatSDKError } from "@/lib/errors";
 
+const mockVerifyAuthRetry = jest.fn();
+jest.mock("@/lib/billing/checkout-auth-retry", () => ({
+  verifyCheckoutAuthRetry: mockVerifyAuthRetry,
+}));
+
 const mockGetUserIDAndPro = jest.fn();
 const mockGetUser = jest.fn();
 const mockListOrganizationMemberships = jest.fn();
@@ -28,7 +33,6 @@ const mockPostHogEvent = jest.fn();
 const mockPostHogWarn = jest.fn();
 const mockPostHogFlush = jest.fn();
 const mockResponseCookieDelete = jest.fn();
-const mockResolveEntryVariant = jest.fn();
 
 jest.mock("next/server", () => {
   return {
@@ -47,9 +51,6 @@ jest.mock("next/server", () => {
 
 jest.mock("@/lib/auth/get-user-id", () => ({
   getUserIDAndPro: mockGetUserIDAndPro,
-}));
-jest.mock("@/lib/experiments/pro-plus-entry.server", () => ({
-  resolveProPlusEntryVariant: mockResolveEntryVariant,
 }));
 
 jest.mock("@/app/api/workos", () => ({
@@ -133,7 +134,6 @@ describe("POST /api/subscribe", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockResolveEntryVariant.mockResolvedValue(undefined as never);
     process.env.NEXT_PUBLIC_BASE_URL = "https://hackerai.example";
     process.env.CONVEX_SERVICE_ROLE_KEY = "service_key";
     delete process.env.REFERRAL_PROGRAM_ENABLED;
@@ -217,63 +217,139 @@ describe("POST /api/subscribe", () => {
     );
   });
 
-  it.each([{ plan: "pro-monthly-plan" }, { plan: "pro-yearly-plan" }, {}])(
-    "refuses a Pro checkout in treatment for %j",
-    async (plan) => {
-      mockResolveEntryVariant.mockResolvedValue("test" as never);
-      const { POST } = await import("../route");
-      const response = await POST(makeRequest(plan));
-      expect(response.status).toBe(409);
-      await expect(response.json()).resolves.toMatchObject({
-        code: "pricing_offer_changed",
-      });
-      expect(mockListPrices).not.toHaveBeenCalled();
-      expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
-    },
-  );
+  describe("an explicit bank verification retry", () => {
+    const authRecoveryAttempt = "A".repeat(43);
+    const retry = { plan: "pro-monthly-plan", authRecoveryAttempt };
+    beforeEach(() => {
+      mockListOrganizationMemberships.mockResolvedValue({
+        data: [{ organizationId: "org_1", role: { slug: "admin" } }],
+      } as never);
+      mockGetOrganization.mockResolvedValue({
+        id: "org_1",
+        stripeCustomerId: "cus_1",
+      } as never);
+      mockRetrieveCustomer.mockResolvedValue({
+        id: "cus_1",
+        metadata: { workOSOrganizationId: "org_1" },
+      } as never);
+    });
 
-  it.each([
-    ["pro-plus-monthly-plan", "monthly"],
-    ["pro-plus-yearly-plan", "yearly"],
-  ])(
-    "uses the Pro+ Price and renewal terms for %s and persists experiment attribution",
-    async (plan, renewal) => {
-      mockResolveEntryVariant.mockResolvedValue("test" as never);
-      mockListOrganizationMemberships.mockResolvedValueOnce({
-        data: [{ organizationId: "org_active", role: { slug: "admin" } }],
-      } as never);
-      mockGetOrganization.mockResolvedValueOnce({
-        id: "org_active",
-        stripeCustomerId: "cus_active",
-      } as never);
-      mockRetrieveCustomer.mockResolvedValueOnce({
-        id: "cus_active",
-        metadata: { workOSOrganizationId: "org_active" },
-      } as never);
+    it.each([authRecoveryAttempt, "i." + authRecoveryAttempt])(
+      "returns only the verified open checkout and never creates a replacement for %s",
+      async (attempt) => {
+        const { POST } = await import("../route");
+        const url = "https://checkout.stripe.com/c/pay/cs_open";
+        mockVerifyAuthRetry.mockResolvedValueOnce({
+          status: "open",
+          session: { id: "cs_open", url },
+        } as never);
+        const response = await POST(
+          makeRequest({ ...retry, authRecoveryAttempt: attempt }),
+        );
+        expect(await response.json()).toMatchObject({ url });
+        expect(mockVerifyAuthRetry).toHaveBeenCalledWith({
+          attempt,
+          userId: "user_123",
+          organizationId: "org_1",
+          customerId: "cus_1",
+          plan: retry.plan,
+          priceId: "price_pro_29",
+        });
+        expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+        expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
+        expect(mockPostHogEvent).toHaveBeenCalledWith(
+          "checkout_started",
+          expect.objectContaining({ stripe_checkout_session_reused: true }),
+        );
+      },
+    );
+
+    it("shares one replacement key across tabs when the verified session has expired", async () => {
       const { POST } = await import("../route");
-      const response = await POST(makeRequest({ plan }));
-      expect(response.status).toBe(200);
-      const attribution = {
-        pricingExperimentKey: "hac248_pro_plus_entry_plan",
-        pricingExperimentVariant: "test",
-      };
-      expect(mockListPrices).toHaveBeenCalledWith({
-        lookup_keys: [plan],
+      for (let i = 0; i < 2; i++) {
+        mockVerifyAuthRetry.mockResolvedValueOnce({
+          status: "expired",
+          sessionId: "cs_expired",
+          successUrl: "https://hackerai.example/?refresh=entitlements",
+          cancelUrl: "https://hackerai.example/#pricing",
+        } as never);
+        const response = await POST(
+          makeRequest({
+            ...retry,
+            returnPath: "/c/chat_" + i,
+            source: "tab_" + i,
+            checkoutAttemptId: "ca_per_request_" + i,
+          }),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          checkoutAttemptId: "ca_per_request_" + i,
+        });
+      }
+      expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(2);
+      const first = mockCreateCheckoutSession.mock.calls[0][1];
+      expect(first).toMatchObject({
+        idempotencyKey: expect.stringContaining("cs_expired"),
       });
-      expect(mockCreateCheckoutSession).toHaveBeenCalledWith(
-        expect.objectContaining({
-          line_items: [{ price: "price_other", quantity: 1 }],
-          metadata: expect.objectContaining(attribution),
-          subscription_data: { metadata: expect.objectContaining(attribution) },
-          custom_text: {
-            submit: {
-              message: `Renews ${renewal} until cancelled. Cancel anytime in Settings.`,
-            },
-          },
-        }),
+      expect(mockCreateCheckoutSession.mock.calls[1]).toEqual(
+        mockCreateCheckoutSession.mock.calls[0],
       );
-    },
-  );
+      expect(mockCreateCheckoutSession.mock.calls[0][0]).toMatchObject({
+        consent_collection: { promotions: "auto" },
+        line_items: [{ price: "price_pro_29", quantity: 1 }],
+      });
+    });
+
+    it.each([
+      ["an unavailable resume check", false, 500],
+      ["a confirmed resume conflict", true, 409],
+    ])(
+      "withholds the shared replacement on %s",
+      async (_, conflict, status) => {
+        const { POST } = await import("../route");
+        mockVerifyAuthRetry.mockResolvedValueOnce({
+          status: "expired",
+          sessionId: "cs_expired",
+        } as never);
+        let reads = 0;
+        mockConvexQuery.mockImplementation(async (_query, args) => {
+          if (!args?.stripeCustomerId) return null;
+          if (++reads === 1) return "no_pause";
+          if (conflict) return "in_progress";
+          throw new Error("Convex unavailable");
+        });
+
+        const response = await POST(makeRequest(retry));
+        expect(response.status).toBe(status);
+        expect(await response.json()).not.toHaveProperty("url");
+        expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(1);
+        if (conflict) {
+          expect(mockExpireCheckoutSession).toHaveBeenCalledWith("cs_123");
+        } else {
+          expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it("refuses stale or forged recoveries without silently starting a regular checkout", async () => {
+      const { POST } = await import("../route");
+      mockVerifyAuthRetry.mockResolvedValueOnce(null as never);
+      for (const body of [
+        retry,
+        { ...retry, quantity: 2 },
+        { ...retry, plan: "bogus" },
+        { ...retry, authRecoveryAttempt: null },
+      ]) {
+        const response = await POST(makeRequest(body));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: "checkout_auth_recovery_stale",
+        });
+      }
+      expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+      expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
+    });
+  });
 
   it("blocks checkout creation while the account has an active dispute hold", async () => {
     mockConvexQuery.mockResolvedValueOnce({
@@ -446,7 +522,7 @@ describe("POST /api/subscribe", () => {
               id: "cs_existing",
               url: "https://stripe.example/existing-checkout",
               success_url: "https://hackerai.example/?refresh=entitlements",
-              cancel_url: "https://hackerai.example/",
+              cancel_url: "https://hackerai.example/#pricing",
               metadata: {
                 workOSOrganizationId: "org_team",
                 requestedPlan: "ultra-monthly-plan",
@@ -631,7 +707,7 @@ describe("POST /api/subscribe", () => {
             id: "cs_old_25",
             url: "https://stripe.example/old-checkout",
             success_url: "https://hackerai.example/?refresh=entitlements",
-            cancel_url: "https://hackerai.example/",
+            cancel_url: "https://hackerai.example/#pricing",
             metadata: {
               workOSOrganizationId: "org_team",
               requestedPlan: plan,
@@ -654,6 +730,16 @@ describe("POST /api/subscribe", () => {
   );
 
   it.each([
+    {
+      plan: "pro-plus-monthly-plan",
+      savedCadence: "monthly",
+      expectedPath: "checkout",
+    },
+    {
+      plan: "pro-plus-yearly-plan",
+      savedCadence: "yearly",
+      expectedPath: "checkout",
+    },
     {
       plan: "ultra-yearly-plan",
       savedCadence: "monthly",
@@ -689,7 +775,7 @@ describe("POST /api/subscribe", () => {
             id: "cs_existing",
             url: "https://stripe.example/existing-checkout",
             success_url: "https://hackerai.example/?refresh=entitlements",
-            cancel_url: "https://hackerai.example/",
+            cancel_url: "https://hackerai.example/#pricing",
             metadata: {
               workOSOrganizationId: "org_team",
               requestedPlan: plan,
@@ -745,7 +831,7 @@ describe("POST /api/subscribe", () => {
           id: "cs_stale_branch",
           url: "https://stripe.example/stale-checkout",
           success_url: "https://hackerai.example/?refresh=entitlements",
-          cancel_url: "https://hackerai.example/",
+          cancel_url: "https://hackerai.example/#pricing",
           metadata: {
             workOSOrganizationId: "org_team",
             requestedPlan: "pro-monthly-plan",
@@ -772,7 +858,7 @@ describe("POST /api/subscribe", () => {
           success_url:
             "https://hackerai-regional-deployment-hackerai.vercel.app/?refresh=entitlements",
           cancel_url:
-            "https://hackerai-regional-deployment-hackerai.vercel.app/",
+            "https://hackerai-regional-deployment-hackerai.vercel.app/#pricing",
         }),
       );
     } finally {
@@ -1251,6 +1337,39 @@ describe("POST /api/subscribe", () => {
     );
   });
 
+  it("still opens checkout when Stripe refuses the promotions checkbox", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);
+    mockCreateCustomer.mockResolvedValue({
+      id: "cus_new",
+      metadata: {},
+    } as never);
+    mockCreateCheckoutSession.mockRejectedValueOnce(
+      Object.assign(
+        new Error(
+          "To set `consent_collection.promotions`, agree to the Terms of Service.",
+        ),
+        {
+          type: "StripeInvalidRequestError",
+        },
+      ) as never,
+    );
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest({ plan: "pro-monthly-plan" }));
+    expect(response.status).toBe(200);
+    expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(2);
+    expect(mockCreateCheckoutSession.mock.calls[0][0]).toMatchObject({
+      consent_collection: { promotions: "auto" },
+    });
+    expect(mockCreateCheckoutSession.mock.calls[1][0]).not.toHaveProperty(
+      "consent_collection",
+    );
+    // Nobody could opt out of this session, so its expiry sends no reminder.
+    expect(mockCreateCheckoutSession.mock.calls[1][0]).toMatchObject({
+      metadata: { promotionsConsentUnavailable: "true" },
+    });
+  });
+
   it("fails closed if Pro monthly lookup still resolves to $25", async () => {
     mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
     mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);
@@ -1464,6 +1583,76 @@ describe("POST /api/subscribe", () => {
     expect(binding).toBeGreaterThanOrEqual(0);
     expect(mockConvexMutation.mock.invocationCallOrder[binding]).toBeLessThan(
       mockCreateCheckoutSession.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("preserves a valid chat returnPath on success and cancel URLs and rejects unsafe paths", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);
+    mockCreateCustomer.mockResolvedValue({
+      id: "cus_new",
+      metadata: {},
+    } as never);
+    const { POST } = await import("../route");
+
+    const chatResponse = await POST(
+      makeRequest({ plan: "pro-monthly-plan", returnPath: "/c/pentest_123" }),
+    );
+    expect(chatResponse.status).toBe(200);
+    expect(mockCreateCheckoutSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        success_url:
+          "https://hackerai.example/c/pentest_123?refresh=entitlements",
+        cancel_url: "https://hackerai.example/c/pentest_123#pricing",
+      }),
+    );
+
+    for (const unsafePath of [
+      "https://evil.example/c/abc",
+      "//evil.example/c/abc",
+      "/\\evil.example",
+      "/pricing",
+      "/c/bad/nested",
+    ]) {
+      const response = await POST(
+        makeRequest({ plan: "pro-monthly-plan", returnPath: unsafePath }),
+      );
+      expect(response.status).toBe(200);
+      expect(mockCreateCheckoutSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          success_url: "https://hackerai.example/?refresh=entitlements",
+          cancel_url: "https://hackerai.example/#pricing",
+        }),
+      );
+    }
+  });
+
+  it("enables tax ID collection and team cancel hash for Team checkouts", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);
+    mockCreateCustomer.mockResolvedValue({
+      id: "cus_new",
+      metadata: {},
+    } as never);
+    const { POST } = await import("../route");
+
+    const response = await POST(
+      makeRequest({
+        plan: "team-yearly-plan",
+        quantity: 2,
+        returnPath: "/c/team_chat",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockCreateCheckoutSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tax_id_collection: { enabled: true },
+        customer_update: { name: "auto", address: "auto" },
+        success_url:
+          "https://hackerai.example/?refresh=entitlements&team-welcome=true",
+        cancel_url:
+          "https://hackerai.example/c/team_chat#team-pricing-seat-selection",
+      }),
     );
   });
 });

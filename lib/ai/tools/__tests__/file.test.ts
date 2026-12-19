@@ -12,7 +12,7 @@ jest.mock("@/lib/logger", () => ({
   logger: { error: jest.fn() },
 }));
 
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFile, createFileEdit, createFileWrite } from "../file";
@@ -44,6 +44,7 @@ const mockPhEvent = phLogger.event as jest.MockedFunction<
 
 const VALID_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+const VALID_PNG_BYTES = Buffer.from(VALID_PNG_BASE64, "base64");
 
 function makeContext(
   sandbox: unknown,
@@ -105,9 +106,45 @@ async function runToModelOutput(
   return toModelOutput({ output });
 }
 
+function makeMockByteStream(bytes: Uint8Array) {
+  let emitted = false;
+  return {
+    getReader() {
+      return {
+        async read() {
+          if (emitted) return { done: true as const, value: undefined };
+          emitted = true;
+          return { done: false as const, value: bytes };
+        },
+        async cancel() {
+          emitted = true;
+        },
+        releaseLock() {},
+      };
+    },
+  };
+}
+
+// Like E2B's files.read: raw bytes for format "bytes", byte stream for "stream",
+// otherwise the Response.text() UTF-8 decode, which drops a leading byte-order mark.
+// (jsdom has no Response; TextDecoder's default decode is the same.)
+function cloudFileRead(bytes: Uint8Array) {
+  return jest.fn(async (_path: string, opts?: { format?: string }) =>
+    opts?.format === "stream"
+      ? makeMockByteStream(bytes)
+      : opts?.format === "bytes"
+        ? bytes
+        : new TextDecoder().decode(bytes),
+  );
+}
+
 function makeSandbox(
   commandRun: jest.Mock<Promise<FakeCommandResult>, [string, any?]>,
-  opts?: { windows?: boolean },
+  opts?: {
+    windows?: boolean;
+    localLinux?: boolean;
+    fileRead?: jest.Mock<Promise<unknown>, [string, any?]>;
+  },
 ) {
   return {
     ...(opts?.windows
@@ -116,12 +153,20 @@ function makeSandbox(
           getConnectionId: () => "windows-session",
           isWindows: () => true,
         }
-      : {}),
+      : opts?.localLinux
+        ? {
+            sandboxKind: "centrifugo" as const,
+            getConnectionId: () => "linux-session",
+            isWindows: () => false,
+          }
+        : {}),
     commands: { run: commandRun },
     files: {
-      read: jest.fn(async () => {
-        throw new Error("files.read should not be called");
-      }),
+      read:
+        opts?.fileRead ??
+        jest.fn(async () => {
+          throw new Error("files.read should not be called");
+        }),
       write: jest.fn(async () => undefined),
       remove: jest.fn(async () => undefined),
       list: jest.fn(),
@@ -962,6 +1007,42 @@ describe("file tool large text safety", () => {
     expect(sandbox.files.read).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ["a local host", { localLinux: true }, [undefined, "file_tool_helper"]],
+    ["a cloud sandbox", undefined, []],
+  ] as const)(
+    "keeps file helper attribution internal when dispatching to %s",
+    async (_case, sandboxOptions, internal) => {
+      const commandRun = jest.fn(async () => ({
+        stdout: JSON.stringify({
+          path: "/tmp/example.ts",
+          sizeBytes: 9,
+          totalLines: 1,
+          content: "line one\n",
+          startLine: 1,
+          truncated: false,
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+      const sandbox = makeSandbox(commandRun, sandboxOptions);
+      const tool = createFile(makeContext(sandbox));
+
+      await runTool(tool, {
+        action: "read",
+        path: "/tmp/example.ts",
+        brief: "Read example.ts",
+      });
+
+      expect(commandRun).toHaveBeenCalled();
+      for (const [, options, ...rest] of commandRun.mock.calls as unknown[][]) {
+        // A separate internal argument, never a provider command option.
+        expect(JSON.stringify(options)).not.toContain("file_tool_helper");
+        expect(rest).toEqual(internal);
+      }
+    },
+  );
+
   test("uses native desktop readText for Windows desktop reads", async () => {
     const { sandbox, commandRun } = makeNativeDesktopSandbox();
     const tool = createFile(makeContext(sandbox));
@@ -995,7 +1076,7 @@ describe("file tool large text safety", () => {
     const sandbox = {
       commands: { run: commandRun },
       files: {
-        read: jest.fn(async () => "const a = 1;\r\nconst b = 2;\r\n"),
+        read: cloudFileRead(Buffer.from("const a = 1;\r\nconst b = 2;\r\n")),
         write,
         remove: jest.fn(async () => undefined),
         list: jest.fn(),
@@ -1037,7 +1118,7 @@ describe("file tool large text safety", () => {
     const sandbox = {
       commands: { run: commandRun },
       files: {
-        read: jest.fn(async () => "run X\n"),
+        read: cloudFileRead(Buffer.from("run X\n")),
         write,
         remove: jest.fn(async () => undefined),
         list: jest.fn(),
@@ -1129,6 +1210,70 @@ describe("file tool small-file append on a real file", () => {
   function makeFsBackedSandbox() {
     const commandRun = jest.fn(
       async (_command: string, opts: { envs: Record<string, string> }) => {
+        if (opts.envs.HACKERAI_FILE_APPEND_TARGET_PATH) {
+          const appendTarget = opts.envs.HACKERAI_FILE_APPEND_TARGET_PATH;
+          const allowCreate =
+            opts.envs.HACKERAI_FILE_APPEND_ALLOW_CREATE === "1";
+          const appendRaw = opts.envs.HACKERAI_FILE_APPEND_SOURCE_PATH
+            ? await readFile(opts.envs.HACKERAI_FILE_APPEND_SOURCE_PATH, "utf8")
+            : (opts.envs.HACKERAI_FILE_APPEND_TEXT ?? "");
+          if (allowCreate) {
+            try {
+              const handle = await open(appendTarget, "wx", 0o644);
+              try {
+                await handle.writeFile(appendRaw, "utf8");
+              } finally {
+                await handle.close();
+              }
+              return {
+                stdout: JSON.stringify({
+                  ok: true,
+                  lineEnding: "\n",
+                  hadContent: false,
+                  existingFull: "",
+                }),
+                stderr: "",
+                exitCode: 0,
+              };
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+                return {
+                  stdout: JSON.stringify({
+                    errorKind: "create_failed",
+                    message: String(error),
+                  }),
+                  stderr: "",
+                  exitCode: 0,
+                };
+              }
+            }
+          }
+          const rawBytes = await readFile(appendTarget);
+          const lineEnding = rawBytes.includes("\r\n") ? "\r\n" : "\n";
+          const normalized = appendRaw.replace(/\r\n/g, "\n");
+          const appendText =
+            rawBytes.length > 0 && lineEnding === "\r\n"
+              ? normalized.replace(/\n/g, "\r\n")
+              : rawBytes.length > 0
+                ? normalized
+                : appendRaw;
+          const handle = await open(appendTarget, "a");
+          try {
+            await handle.writeFile(appendText, "utf8");
+          } finally {
+            await handle.close();
+          }
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              lineEnding,
+              hadContent: rawBytes.length > 0,
+              existingFull: rawBytes.toString("utf8"),
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
         const target = opts.envs.HACKERAI_FILE_STATE_PATH;
         try {
           const info = await stat(target);
@@ -1146,7 +1291,9 @@ describe("file tool small-file append on a real file", () => {
         }
       },
     );
-    const read = jest.fn((path: string) => readFile(path, "utf8"));
+    const read = jest.fn((path: string, opts?: { format?: string }) =>
+      opts?.format === "bytes" ? readFile(path) : readFile(path, "utf8"),
+    );
     const write = jest.fn((path: string, content: string) =>
       writeFile(path, content, "utf8"),
     );
@@ -1202,6 +1349,39 @@ describe("file tool small-file append on a real file", () => {
     expect(await readFile(target, "utf8")).toBe("first line\n");
   });
 
+  test("preserves content written concurrently after a missing state probe", async () => {
+    const target = join(tempDir, "raced.txt");
+    const { sandbox } = makeFsBackedSandbox();
+    const originalRun = sandbox.commands.run;
+    sandbox.commands.run = jest.fn(async (cmd, opts) => {
+      const res = await originalRun(cmd, opts);
+      // Simulate another writer creating the file right after the missing probe.
+      if (opts.envs.HACKERAI_FILE_STATE_PATH) {
+        await writeFile(target, "concurrent line\n", "utf8");
+      }
+      return res;
+    });
+    const tool = createFile(makeContext(sandbox));
+
+    const result = (await runTool(tool, {
+      action: "append",
+      path: target,
+      brief: "Append without clobbering concurrent writer",
+      text: "appended line\n",
+    })) as {
+      content: string;
+      originalContent: string;
+      modifiedContent: string;
+    };
+
+    expect(result.content).toBe(`File appended: ${target}`);
+    expect(result.originalContent).toBe("concurrent line\n");
+    expect(result.modifiedContent).toBe("concurrent line\nappended line\n");
+    expect(await readFile(target, "utf8")).toBe(
+      "concurrent line\nappended line\n",
+    );
+  });
+
   test("appends after existing CRLF text without changing it", async () => {
     const target = join(tempDir, "crlf.txt");
     await writeFile(target, "alpha\r\nbeta\r\n", "utf8");
@@ -1223,6 +1403,58 @@ describe("file tool small-file append on a real file", () => {
   });
 });
 
+describe("file tool on a cloud file with a UTF-8 byte-order mark", () => {
+  function makeCloudSandbox(bytes: Uint8Array) {
+    const write = jest.fn(async () => undefined);
+    const sandbox = {
+      commands: {
+        run: jest.fn(async () => ({
+          stdout: JSON.stringify({
+            kind: "file",
+            path: "/home/user/settings.ps1",
+            sizeBytes: bytes.length,
+          }),
+          stderr: "",
+          exitCode: 0,
+        })),
+      },
+      files: {
+        read: cloudFileRead(bytes),
+        write,
+        remove: jest.fn(async () => undefined),
+        list: jest.fn(),
+      },
+    };
+    return { sandbox, write };
+  }
+
+  test.each([
+    {
+      action: "edit",
+      input: { edits: [{ find: "a=1", replace: "a=2" }] },
+      written: "\uFEFFa=2\n",
+    },
+    { action: "append", input: { text: "b=2\n" }, written: "\uFEFFa=1\nb=2\n" },
+  ])(
+    "keeps the byte-order mark on $action",
+    async ({ action, input, written }) => {
+      const bytes = new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from("a=1\n")]);
+      const { sandbox, write } = makeCloudSandbox(bytes);
+
+      await runTool(createFile(makeContext(sandbox)), {
+        action,
+        path: "/home/user/settings.ps1",
+        brief: `${action} a BOM file`,
+        ...input,
+      });
+
+      expect(write).toHaveBeenCalledWith("/home/user/settings.ps1", written, {
+        user: "user",
+      });
+    },
+  );
+});
+
 describe("file tool image view", () => {
   beforeEach(() => {
     mockUploadSandboxFileToConvex.mockReset();
@@ -1230,7 +1462,7 @@ describe("file tool image view", () => {
     mockPhEvent.mockReset();
   });
 
-  test("allows Kimi to view sandbox images as multimodal tool output", async () => {
+  test("allows Grok to view sandbox images as multimodal tool output", async () => {
     mockUploadSandboxFileToConvex.mockResolvedValue({
       url: "https://s3.example/screenshot.png?signature=fresh",
       fileId: "file-1" as never,
@@ -1243,22 +1475,23 @@ describe("file tool image view", () => {
     const commandRun = jest
       .fn<Promise<FakeCommandResult>, [string, any?]>()
       .mockImplementationOnce(async (_command, opts) => {
-        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
         return {
           stdout: JSON.stringify({
             path: "/tmp/screenshot.png",
+            resolvedPath: "/tmp/screenshot.png",
             mediaType: "image/png",
             sizeBytes: 68,
             kind: "image",
-            data: VALID_PNG_BASE64,
           }),
           stderr: "",
           exitCode: 0,
         };
       });
-    const sandbox = makeSandbox(commandRun);
+    const fileRead = cloudFileRead(VALID_PNG_BYTES);
+    const sandbox = makeSandbox(commandRun, { fileRead });
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     const result = await runTool(tool, {
@@ -1287,6 +1520,11 @@ describe("file tool image view", () => {
     });
 
     expect(commandRun).toHaveBeenCalledTimes(1);
+    expect(fileRead).toHaveBeenCalledWith("/tmp/screenshot.png", {
+      format: "stream",
+      user: "root",
+      signal: expect.any(AbortSignal),
+    });
     // The preview stores the validated bytes, not a later read of the path.
     expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1336,20 +1574,22 @@ describe("file tool image view", () => {
     const commandRun = jest
       .fn<Promise<FakeCommandResult>, [string, any?]>()
       .mockImplementationOnce(async (_command, opts) => {
-        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+        expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
         return {
           stdout: JSON.stringify({
             path: "/tmp/screenshot.png",
+            resolvedPath: "/tmp/screenshot.png",
             mediaType: "image/png",
             sizeBytes: 68,
             kind: "image",
-            data: VALID_PNG_BASE64,
           }),
           stderr: "",
           exitCode: 0,
         };
       });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, { modelName: "model-deepseek-v4-pro" }),
     );
@@ -1392,7 +1632,7 @@ describe("file tool image view", () => {
   });
 
   test.each([
-    ["direct multimodal", "model-kimi-k3"],
+    ["direct multimodal", "model-grok-4.6"],
     ["Agent handoff", "model-deepseek-v4-pro"],
   ])(
     "rejects a malformed %s view before uploading a preview",
@@ -1400,16 +1640,21 @@ describe("file tool image view", () => {
       const commandRun = jest.fn(async () => ({
         stdout: JSON.stringify({
           path: "/tmp/broken.png",
+          resolvedPath: "/tmp/broken.png",
           mediaType: "image/png",
           sizeBytes: 8,
           kind: "image",
-          data: "iVBORw0KGgo=",
         }),
         stderr: "",
         exitCode: 0,
       }));
       const tool = createFile(
-        makeContext(makeSandbox(commandRun), { modelName }),
+        makeContext(
+          makeSandbox(commandRun, {
+            fileRead: cloudFileRead(Buffer.from("iVBORw0KGgo=", "base64")),
+          }),
+          { modelName },
+        ),
       );
 
       await expect(
@@ -1432,7 +1677,7 @@ describe("file tool image view", () => {
     const commandRun = jest.fn<Promise<FakeCommandResult>, [string, any?]>();
     const sandbox = makeSandbox(commandRun);
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     await expect(
@@ -1479,21 +1724,24 @@ describe("file tool image view", () => {
       new Error("temporary URL refresh failure"),
     );
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
       };
     });
     const tool = createFile(
-      makeContext(makeSandbox(commandRun), { modelName: "model-kimi-k3" }),
+      makeContext(
+        makeSandbox(commandRun, { fileRead: cloudFileRead(VALID_PNG_BYTES) }),
+        { modelName: "model-grok-4.6" },
+      ),
     );
 
     await expect(
@@ -1544,10 +1792,10 @@ describe("file tool image view", () => {
       jest.fn(async () => ({
         stdout: JSON.stringify({
           path: "/tmp/shot.png",
+          resolvedPath: "/tmp/shot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
@@ -1569,9 +1817,12 @@ describe("file tool image view", () => {
         sizeBytes: 68,
         tokens: 0,
       });
-      const context = makeContext(makeSandbox(commandRun), {
-        modelName: "model-kimi-k3",
-      });
+      const context = makeContext(
+        makeSandbox(commandRun, { fileRead: cloudFileRead(VALID_PNG_BYTES) }),
+        {
+          modelName: "model-grok-4.6",
+        },
+      );
       const tool = createFile(context, "file", resolver);
       const result = await runTool(tool, {
         action: "view",
@@ -1642,14 +1893,14 @@ describe("file tool image view", () => {
       mediaType: "image/png",
     });
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
@@ -1658,7 +1909,9 @@ describe("file tool image view", () => {
     const describeImage = jest.fn(async () => ({
       description: "A browser displays a 403 Forbidden response.",
     }));
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, {
         modelName: "model-deepseek-v4-pro-0813",
@@ -1697,14 +1950,14 @@ describe("file tool image view", () => {
       mediaType: "image/png",
     });
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
@@ -1715,7 +1968,9 @@ describe("file tool image view", () => {
       auxiliaryVisionEnabled = false;
       throw new Error("provider failed");
     });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, {
         modelName: "model-deepseek-v4-pro-0813",
@@ -1763,16 +2018,18 @@ describe("file tool image view", () => {
     const commandRun = jest.fn(async () => ({
       stdout: JSON.stringify({
         path: "/tmp/screenshot.png",
+        resolvedPath: "/tmp/screenshot.png",
         mediaType: "image/png",
         sizeBytes: 68,
         kind: "image",
-        data: VALID_PNG_BASE64,
       }),
       stderr: "",
       exitCode: 0,
     }));
     const abortError = new DOMException("Stopped", "AbortError");
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
       makeContext(sandbox, {
         modelName: "model-deepseek-v4-pro-0813",
@@ -1954,22 +2211,24 @@ describe("file tool image view", () => {
     });
 
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/screenshot.png",
+          resolvedPath: "/tmp/screenshot.png",
           mediaType: "image/png",
           sizeBytes: 68,
           kind: "image",
-          data: VALID_PNG_BASE64,
         }),
         stderr: "",
         exitCode: 0,
       };
     });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(VALID_PNG_BYTES),
+    });
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     await expect(
@@ -2000,22 +2259,24 @@ describe("file tool image view", () => {
 
   test("returns a text error instead of invalid image-data for corrupt sandbox images", async () => {
     const commandRun = jest.fn(async (_command, opts) => {
-      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("0");
       return {
         stdout: JSON.stringify({
           path: "/tmp/broken.png",
+          resolvedPath: "/tmp/broken.png",
           mediaType: "image/png",
           sizeBytes: 8,
           kind: "image",
-          data: "iVBORw0KGgo=",
         }),
         stderr: "",
         exitCode: 0,
       };
     });
-    const sandbox = makeSandbox(commandRun);
+    const sandbox = makeSandbox(commandRun, {
+      fileRead: cloudFileRead(Buffer.from("iVBORw0KGgo=", "base64")),
+    });
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     await expect(
@@ -2053,5 +2314,169 @@ describe("file tool image view", () => {
         path_prefix_class: "tmp",
       }),
     );
+  });
+
+  test("keeps base64 stdout inspection on local Linux sandboxes without calling files.read", async () => {
+    mockUploadSandboxFileToConvex.mockResolvedValue({
+      url: "https://s3.example/local-shot.png?signature=fresh",
+      fileId: "file-local-1" as never,
+      name: "local-shot.png",
+      mediaType: "image/png",
+      sizeBytes: 68,
+      tokens: 0,
+    });
+
+    const commandRun = jest.fn(async (_command, opts) => {
+      expect(opts.envs.HACKERAI_FILE_VIEW_INCLUDE_DATA).toBe("1");
+      return {
+        stdout: JSON.stringify({
+          path: "/tmp/local-shot.png",
+          resolvedPath: "/tmp/local-shot.png",
+          mediaType: "image/png",
+          sizeBytes: 68,
+          kind: "image",
+          data: VALID_PNG_BASE64,
+        }),
+        stderr: "",
+        exitCode: 0,
+      };
+    });
+    const sandbox = makeSandbox(commandRun, { localLinux: true });
+    const tool = createFile(
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
+    );
+
+    const result = await runTool(tool, {
+      action: "view",
+      path: "/tmp/local-shot.png",
+      brief: "Inspect local Linux screenshot",
+    });
+    expect(result).toMatchObject({
+      action: "view",
+      mediaType: "image/png",
+      sizeBytes: 68,
+      kind: "image",
+      previewUploadSucceeded: true,
+    });
+    expect(sandbox.files.read).not.toHaveBeenCalled();
+    expect(mockUploadSandboxFileToConvex).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fullPath: "/tmp/local-shot.png",
+        content: VALID_PNG_BYTES,
+        mediaType: "image/png",
+      }),
+    );
+  });
+
+  test("file read omits duplicate originalContent while keeping toModelOutput and pure prompt serialization byte-identical", async () => {
+    const fileBody = Array.from(
+      { length: 40 },
+      (_, i) => `  const line_${i + 1} = "pipe|value_${i + 1}";`,
+    ).join("\n");
+    const commandRun = jest.fn(async () => ({
+      stdout: JSON.stringify({
+        path: "/tmp/example.ts",
+        sizeBytes: Buffer.byteLength(fileBody, "utf8"),
+        totalLines: 40,
+        content: fileBody,
+        startLine: 1,
+        truncated: false,
+      }),
+      stderr: "",
+      exitCode: 0,
+    }));
+    const sandbox = makeSandbox(commandRun);
+    const tool = createFile(makeContext(sandbox));
+    const { createPromptSerializationTools } =
+      require("../prompt-serialization") as typeof import("../prompt-serialization");
+
+    const result = (await runTool(tool, {
+      action: "read",
+      path: "/tmp/example.ts",
+      brief: "Read example.ts",
+    })) as Record<string, unknown>;
+
+    expect(result).not.toHaveProperty("originalContent");
+    expect(typeof result.content).toBe("string");
+    expect(result.content).toContain(
+      "Text file: example.ts\nLatest content with line numbers:\n",
+    );
+    expect(result.content).toContain('     1|  const line_1 = "pipe|value_1";');
+
+    const legacyResult = { ...result, originalContent: fileBody };
+    const newBytes = Buffer.byteLength(JSON.stringify(result), "utf8");
+    const legacyBytes = Buffer.byteLength(JSON.stringify(legacyResult), "utf8");
+    expect(newBytes).toBeLessThan(legacyBytes * 0.6);
+
+    const liveModelOut = await runToModelOutput(tool, result);
+    const legacyModelOut = await runToModelOutput(tool, legacyResult);
+    expect(liveModelOut).toEqual(legacyModelOut);
+
+    const pureTools = createPromptSerializationTools({ file: tool } as any);
+    const pureNewOut = await (pureTools.file as any).toModelOutput({
+      output: result,
+    });
+    const pureLegacyOut = await (pureTools.file as any).toModelOutput({
+      output: legacyResult,
+    });
+    expect(pureNewOut).toEqual(liveModelOut);
+    expect(pureNewOut).toEqual(pureLegacyOut);
+  });
+
+  test("preserves complete originalContent for borderline reads where only line-number framing triggers truncation", async () => {
+    const {
+      FILE_READ_TRUNCATION_MESSAGE,
+      TOOL_DEFAULT_MAX_TOKENS,
+      safeCountTokens,
+    } = require("@/lib/token-utils") as typeof import("@/lib/token-utils");
+
+    // Many short lines: raw text fits inside TOOL_DEFAULT_MAX_TOKENS (4096),
+    // but adding "     N|" line prefixes pushes the numbered output over 4096.
+    const borderlineLines = Array.from({ length: 1_200 }, (_, i) => `v${i}`);
+    const borderlineBody = borderlineLines.join("\n");
+    expect(safeCountTokens(borderlineBody)).toBeLessThanOrEqual(
+      TOOL_DEFAULT_MAX_TOKENS,
+    );
+
+    const makeReadResult = async (body: string) => {
+      const commandRun = jest.fn(async () => ({
+        stdout: JSON.stringify({
+          path: "/tmp/borderline.txt",
+          sizeBytes: Buffer.byteLength(body, "utf8"),
+          totalLines: body.split("\n").length,
+          content: body,
+          startLine: 1,
+          truncated: false,
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+      const tool = createFile(makeContext(makeSandbox(commandRun)));
+      return (await runTool(tool, {
+        action: "read",
+        path: "/tmp/borderline.txt",
+        brief: "Read borderline file",
+      })) as Record<string, unknown>;
+    };
+
+    const borderlineResult = await makeReadResult(borderlineBody);
+    expect(String(borderlineResult.content)).toContain(
+      FILE_READ_TRUNCATION_MESSAGE,
+    );
+    expect(borderlineResult.originalContent).toBe(borderlineBody);
+
+    // When raw text itself exceeds TOOL_DEFAULT_MAX_TOKENS, omit originalContent.
+    const oversizedBody = Array.from(
+      { length: 2_500 },
+      (_, i) => `entry_${i}_payload_token_word`,
+    ).join("\n");
+    expect(safeCountTokens(oversizedBody)).toBeGreaterThan(
+      TOOL_DEFAULT_MAX_TOKENS,
+    );
+    const oversizedResult = await makeReadResult(oversizedBody);
+    expect(String(oversizedResult.content)).toContain(
+      FILE_READ_TRUNCATION_MESSAGE,
+    );
+    expect(oversizedResult).not.toHaveProperty("originalContent");
   });
 });

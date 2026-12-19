@@ -1,4 +1,11 @@
-import { reserveServiceQueryRecovery } from "./service-query-recovery";
+import {
+  reportQueryDnsError,
+  reportUnrecoveredQuery520,
+  reserveEdgeResponseRecovery,
+  reserveServiceQueryRecovery,
+  type ServiceQueryRecoveryReason,
+  type ServiceQueryRecoveryAttempt,
+} from "./service-query-recovery";
 import { abortableDelay } from "../utils/abortable-delay";
 import { ConvexHttpClient } from "convex/browser";
 import { getFunctionName } from "convex/server";
@@ -20,19 +27,89 @@ const safeFunctionName = (name: unknown, secrets: string[]) =>
     ? name
     : undefined;
 
-// One Trigger-only read whose proof Convex judged >60s old after a single
-// send. Times the client's share of that age on a monotonic clock.
-const PROOF_TIMING_FUNCTION = "subagents:listForParentBackend";
+const SUBAGENT_LIST_QUERY = "subagents:listForParentBackend";
 const PROOF_TIMING_CAP_MS = 300_000;
 const BACKEND_REQUEST_ID = /^\[Request ID: ([a-f0-9]{16})\]/;
 const elapsedMs = (from: number, to: number) =>
   Math.min(PROOF_TIMING_CAP_MS, Math.max(0, Math.round(to - from)));
+
+type SampledRead = "status" | "state" | "notes";
+
+function sampledReadKind(name: string | undefined): SampledRead | undefined {
+  switch (name) {
+    case "chats:getChatStatusForBackend":
+      return "status";
+    case "browserHandoffs:getForBackend":
+      return "state";
+    case "browserHandoffs:getExitNotesForBackend":
+      return "notes";
+  }
+}
+
+// Compare the slow tail against a 1/256 client sample without logging IDs.
+// Prior service use is observable on some sockets only. Missing is not false.
+function reportReadSuccess(
+  kind: SampledRead,
+  headersMs: number,
+  clientId: string | undefined,
+  observation: ReturnType<typeof observeServiceTransport>,
+) {
+  const slow = headersMs >= 2_500;
+  if (!slow && !clientId?.startsWith("00")) return;
+  try {
+    const {
+      socket_prior_service_use_observed: prior,
+      socket_connection_age_ms: age,
+      socket_previous_dispatch_age_ms: idle,
+    } = observation.snapshot();
+    const duration = (value: unknown) =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+        ? value
+        : undefined;
+    console.info(
+      JSON.stringify({
+        ...(kind === "status"
+          ? { event: "convex_status_read_success_sampled" }
+          : {
+              event: "convex_browser_handoff_read_success_sampled",
+              read_kind: kind,
+            }),
+        sample_reason: slow ? "slow" : "baseline",
+        headers_ms: headersMs,
+        socket_prior_service_use_observed:
+          typeof prior === "boolean" ? prior : undefined,
+        socket_connection_age_ms: duration(age),
+        socket_previous_dispatch_age_ms: duration(idle),
+      }),
+    );
+  } catch {
+    // A missing observation or failed log must not change the SDK response.
+  }
+}
 
 /** Bounded status supplied to an opted-in, caller-scoped signed query. */
 export type ServiceQueryResponseObserver = (response: {
   status: number;
   hasRetryAfter: boolean;
 }) => void;
+
+// Record only the presence of guidance or mitigation. Omit both fields
+// when headers are unreadable so missing evidence never looks like "false".
+function query503Fields(response: Response) {
+  try {
+    const headers = response.headers;
+    const retryAfter = headers.has("retry-after");
+    const mitigated = headers.has("cf-mitigated");
+    if (typeof retryAfter !== "boolean" || typeof mitigated !== "boolean")
+      return {};
+    return {
+      query_503_retry_after_v1: retryAfter,
+      query_503_cf_mitigated_v1: mitigated,
+    };
+  } catch {
+    return {};
+  }
+}
 
 /** Wrap SDK RPCs with scoped service proofs, error redaction and bounded diagnostics. */
 export function createServiceFetch(
@@ -73,6 +150,12 @@ export function createServiceFetch(
     const args = jsonToConvex(body.args[0]) as Record<string, unknown>;
     const secret =
       typeof args.serviceKey === "string" ? args.serviceKey : undefined;
+    const functionName = safeFunctionName(body.path, secret ? [secret] : []);
+    // Browser safety reads also report rejections the SDK only surfaces as a
+    // generic Error, including errors without the native receipt used below.
+    const readKind =
+      type === "query" ? sampledReadKind(functionName) : undefined;
+    const browserHandoffRead = readKind === "state" || readKind === "notes";
     // Monotonic marks only; the proof keeps its wall-clock Date.now timestamp.
     let proofTiming:
       | { capturedAt: number; dispatchedAt?: number; headersAt?: number }
@@ -84,31 +167,49 @@ export function createServiceFetch(
         type: type as ServiceScope["type"],
       };
       let signed;
-      if (type === "query" && body.path === PROOF_TIMING_FUNCTION) {
+      // Distinguish time spent before dispatch from the wait for headers
+      // when Convex rejects a proof. Keep retries out of this measurement.
+      if (
+        (type === "query" && functionName === SUBAGENT_LIST_QUERY) ||
+        (init.method === "POST" &&
+          url.pathname === "/api/query" &&
+          (browserHandoffRead ||
+            functionName === "subagents:getForBackend" ||
+            functionName === "projects:getProjectForBackend"))
+      ) {
         const issuedAt = Date.now();
         proofTiming = { capturedAt: performance.now() };
         signed = await signServiceArgs(scope, args, issuedAt);
       } else signed = await signServiceArgs(scope, args);
       body.args = [convexToJson(signed as Value)];
     }
-    const functionName = safeFunctionName(body.path, secret ? [secret] : []);
     const clientId =
       clientInstanceId &&
       /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(clientInstanceId) &&
       (!secret || !clientInstanceId.includes(secret))
         ? clientInstanceId
         : undefined;
-    // Browser safety reads also report rejections the SDK only surfaces as a
-    // generic Error, including errors without the native receipt used below.
-    const browserHandoffRead =
-      type === "query" &&
-      (functionName === "browserHandoffs:getForBackend" ||
-        functionName === "browserHandoffs:getExitNotesForBackend");
     const startedAt = Date.now();
-    const observation = observeServiceTransport(url);
+    // A sent body is a local milestone, not evidence of delivery to Convex.
+    let statusBodySentAt: number | undefined;
+    const observation = observeServiceTransport(
+      url,
+      readKind === "status" &&
+        clientSignal &&
+        secret &&
+        init.method === "POST" &&
+        url.pathname === "/api/query"
+        ? {
+            onBodySent: () => {
+              statusBodySentAt ??= performance.now();
+            },
+          }
+        : undefined,
+    );
     let stage: "request" | "response_body" = "request";
     let statusCode: number | undefined;
     let cfRay: string | undefined;
+    let query503: ReturnType<typeof query503Fields> | undefined;
     let reported = false;
     /** Emit one bounded failure receipt per RPC without replacing its result. */
     const reportFailure = (
@@ -138,6 +239,56 @@ export function createServiceFetch(
                 applicationError.errorMessage.slice(0, 256),
               )?.[1]
             : undefined;
+        const snapshot = observation.snapshot();
+        // The SDK proxy wraps non-Error rejections and may redact an Error.
+        // Compare before that boundary. A concurrent stop alone is not a match.
+        let lookupAbort:
+          | "active"
+          | "different"
+          | "matched_error"
+          | "matched_non_error"
+          | undefined;
+        if (
+          reason === "transport_error" &&
+          stage === "request" &&
+          init.method === "POST" &&
+          url.pathname === "/api/query" &&
+          secret &&
+          clientSignal &&
+          (functionName === "localSandbox:listConnectionsForBackend" ||
+            functionName ===
+              "localSandbox:resolveEnvironmentPreferenceForBackend")
+        ) {
+          try {
+            if (!clientSignal.aborted) lookupAbort = "active";
+            else if (error !== clientSignal.reason) lookupAbort = "different";
+            else
+              lookupAbort =
+                error instanceof Error ? "matched_error" : "matched_non_error";
+          } catch {
+            // An unreadable reason must not suppress the failure receipt.
+          }
+        }
+        let statusWaitMs: number | undefined;
+        if (
+          reason === "transport_error" &&
+          stage === "request" &&
+          statusBodySentAt !== undefined &&
+          snapshot.transport_request_count === 1 &&
+          snapshot.transport_observation === "request_body_sent"
+        ) {
+          try {
+            const now = performance.now();
+            if (
+              Number.isFinite(now) &&
+              Number.isFinite(statusBodySentAt) &&
+              now >= statusBodySentAt
+            )
+              statusWaitMs = elapsedMs(statusBodySentAt, now);
+          } catch {
+            // Keep the existing failure receipt even if timing is unavailable.
+          }
+        }
         console.warn(
           JSON.stringify({
             event: "convex_service_rpc_failed",
@@ -149,7 +300,10 @@ export function createServiceFetch(
             ...(functionName ? { function_name: functionName } : {}),
             stage,
             reason,
-            ...observation.snapshot(),
+            ...snapshot,
+            local_lookup_transport_abort_v1: lookupAbort,
+            status_body_sent_wait_ms_v1: statusWaitMs,
+            ...query503,
             ...(cfRay ? { cf_ray: cfRay } : {}),
             ...(["connect", "read", "write", "shutdown"].includes(syscall ?? "")
               ? { transport_syscall: syscall }
@@ -227,6 +381,17 @@ export function createServiceFetch(
         return transport(input, sendInit);
       });
       if (proofTiming) proofTiming.headersAt = performance.now();
+      // Measure the same post-signing interval as failure receipts, excluding
+      // body consumption. A second send cannot represent a first-try control.
+      const readHeadersMs =
+        !retrySignal &&
+        clientSignal &&
+        secret &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        readKind !== undefined
+          ? elapsedMs(startedAt, Date.now())
+          : undefined;
       statusCode = response.status;
       if (onServiceQueryResponse && type === "query" && secret) {
         try {
@@ -251,12 +416,21 @@ export function createServiceFetch(
       } catch {
         /* Optional diagnostics must not interrupt body consumption. */
       }
+      if (
+        !reported &&
+        statusCode === 503 &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        secret
+      ) {
+        query503 = query503Fields(response);
+      }
       if (statusCode >= 500 && statusCode <= 599) reportFailure("http_5xx");
       else if (browserHandoffRead && statusCode >= 400 && statusCode <= 499)
         reportFailure("http_4xx");
       stage = "response_body";
       const text = await response.text();
-      return { response, text };
+      return { response, text, readHeadersMs };
     };
     const reportRecovery = (
       outcome:
@@ -265,6 +439,7 @@ export function createServiceFetch(
         | "exhausted"
         | "canceled_or_deadline",
       remaining: number,
+      reason?: ServiceQueryRecoveryReason,
     ) => {
       try {
         console.info(
@@ -272,6 +447,7 @@ export function createServiceFetch(
             event: "convex_service_query_recovery",
             function_name: functionName,
             outcome,
+            ...(reason ? { reason } : {}),
             remaining_scope_retries: remaining,
             max_scope_retries: 2,
             retry_deadline_ms: 1500,
@@ -281,10 +457,54 @@ export function createServiceFetch(
         // Logging cannot change the original read or its recovery decision.
       }
     };
+    /** The RPC's one extra physical attempt, from a reserved scope retry. */
+    const retry = async (
+      recovery: ServiceQueryRecoveryAttempt,
+      reason?: ServiceQueryRecoveryReason,
+    ) => {
+      const retrySignal = AbortSignal.any([
+        recovery.signal,
+        ...(clientSignal ? [clientSignal] : []),
+        ...(init?.signal ? [init.signal] : []),
+      ]);
+      reportRecovery("scheduled", recovery.remaining, reason);
+      // A retry signs a new proof; first-attempt timings no longer apply.
+      proofTiming = undefined;
+      try {
+        await abortableDelay(100, retrySignal);
+        retrySignal.throwIfAborted();
+        // Sign the original arguments, never a previously signed credential.
+        // A long first attempt may have used the original proof's lifetime.
+        if ("serviceKey" in args) {
+          body.args = [
+            convexToJson(
+              (await signServiceArgs(
+                { deployment, name: body.path, type: "query" },
+                args,
+              )) as Value,
+            ),
+          ];
+        }
+        const retried = await send(retrySignal);
+        if (reason) retrySignal.throwIfAborted();
+        // Full body received, not proof of application access or user recovery.
+        reportRecovery("response_received", recovery.remaining, reason);
+        return retried;
+      } catch (retryError) {
+        reportRecovery(
+          retrySignal.aborted ? "canceled_or_deadline" : "exhausted",
+          recovery.remaining,
+          reason,
+        );
+        throw retryError;
+      }
+    };
     let received: Awaited<ReturnType<typeof send>>;
     try {
+      let firstResponse = false;
       try {
         received = await send();
+        firstResponse = true;
       } catch (error) {
         reportFailure("transport_error", error);
         if (clientSignal?.aborted || init?.signal?.aborted) throw error;
@@ -293,41 +513,33 @@ export function createServiceFetch(
           functionName,
           error,
           statusCode,
+          "serviceKey" in args,
+          init.method,
         );
         if (!recovery) throw error;
-        const retrySignal = AbortSignal.any([
-          recovery.signal,
-          ...(clientSignal ? [clientSignal] : []),
-          ...(init?.signal ? [init.signal] : []),
-        ]);
-        reportRecovery("scheduled", recovery.remaining);
-        // A retry signs a new proof; first-attempt timings no longer apply.
-        proofTiming = undefined;
-        try {
-          await abortableDelay(100, retrySignal);
-          retrySignal.throwIfAborted();
-          // Sign the original arguments, never a previously signed credential.
-          // A long first attempt may have used the original proof's lifetime.
-          if ("serviceKey" in args) {
-            body.args = [
-              convexToJson(
-                (await signServiceArgs(
-                  { deployment, name: body.path, type: "query" },
-                  args,
-                )) as Value,
-              ),
-            ];
-          }
-          received = await send(retrySignal);
-          // Full body received, not proof of application access or user recovery.
-          reportRecovery("response_received", recovery.remaining);
-        } catch (retryError) {
-          reportRecovery(
-            retrySignal.aborted ? "canceled_or_deadline" : "exhausted",
-            recovery.remaining,
-          );
-          throw retryError;
-        }
+        received = await retry(recovery, recovery.reason);
+      }
+      if (
+        firstResponse &&
+        init?.method === "POST" &&
+        !clientSignal?.aborted &&
+        !init.signal?.aborted
+      ) {
+        // Only the first response; without a retry it reaches the SDK as is.
+        const recovery = reserveEdgeResponseRecovery(
+          url,
+          deployment,
+          functionName,
+          "serviceKey" in args,
+          received.response,
+          received.text,
+        );
+        if (recovery) received = await retry(recovery.attempt, recovery.reason);
+        else if (statusCode === 520 && secret)
+          reportUnrecoveredQuery520(url, functionName, received);
+        // Browser reads already emit a named 4xx receipt at headers.
+        else if (statusCode === 409 && secret && !browserHandoffRead)
+          reportQueryDnsError(url, functionName, received);
       }
     } finally {
       clearTimeout(pendingWarning);
@@ -347,6 +559,22 @@ export function createServiceFetch(
         {
           status: response.status,
         },
+      );
+    }
+    if (
+      readKind !== undefined &&
+      received.readHeadersMs !== undefined &&
+      response.status === 200 &&
+      result?.status === "success" &&
+      Object.hasOwn(result, "value") &&
+      !clientSignal?.aborted &&
+      !init.signal?.aborted
+    ) {
+      reportReadSuccess(
+        readKind,
+        received.readHeadersMs,
+        clientId,
+        observation,
       );
     }
     if (result?.status === "error" || result?.logLines?.length) {
@@ -398,7 +626,7 @@ export function createServiceFetch(
               event: "convex_service_query_proof_timing",
               body: "convex_service_query_proof_timing",
               attributes: {
-                function_name: PROOF_TIMING_FUNCTION,
+                function_name: functionName,
                 backend_request_id: requestId,
                 timestamp_to_dispatch_ms: elapsedMs(
                   timing.capturedAt,

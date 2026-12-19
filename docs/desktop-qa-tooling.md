@@ -28,6 +28,9 @@ Preview acceptance, follow the [isolated-build runbook](desktop-local-acceptance
 The required **Desktop PR builds** check reports on every PR targeting `main`. Unrelated PRs skip
 platform builds while still completing the gate; a failed applicable package
 blocks the gate. **Run workflow** can build any branch manually as well.
+A change limited to `packages/desktop/README.md` skips PR packaging and, on
+`main`, the packaging and candidate build requests. Any other Desktop file in
+the same change still builds.
 
 ## Check the frontend origin before building
 
@@ -66,6 +69,27 @@ BLOCKED (any negative status) or UNVERIFIED, and `1` for invalid input, which is
 never echoed. Membership is only as current as the lists you supplied, and port
 availability is point-in-time. `localhost`, `127.0.0.1` and `[::1]` are distinct
 origins; build, serve and register the same one.
+
+Keep the plan with the worktree's QA evidence, plus a note beside it such as
+`.artifacts/desktop-qa/origin-evidence.md`. The plan accepts only the fields
+above, so the note records where each list came from:
+
+- the designated Development backend account, project and deployment;
+- for `developmentCallbackUrls`, the redirect URI list in the WorkOS Development
+  environment used by the QA frontend;
+- for `developmentUploadOrigins`, the CORS allowed origins of the Development
+  storage bucket used by the upload flow;
+- for each list, the source's non-secret name and a UTC readback time.
+
+Do not copy credentials, keys or other configuration values into the note.
+Reuse the lists without another readback only for the same checkout,
+Development target, exact loopback origin and unchanged evidence. Read a source
+again when its registration, the backend or the origin changes. Rerun the
+doctor before each build; it is local and port status does not persist.
+
+If you cannot verify a source, omit its list and record that source as a BLOCKED
+acceptance step. Resolve the missing evidence before relying on another preflight.
+A READY result still requires the native sign-in and upload checks.
 
 ## Prepare a launch record
 
@@ -131,6 +155,38 @@ branch-selected Trigger worker version. It cannot infer the authorized account
 boundary from hostnames or the word Preview and cannot bypass deployment protection. Production is excluded
 from the launcher; an explicitly authorized Production UI task uses the installed
 app directly.
+
+## Signed-in Preview jobs on a shared macOS guest
+
+The guest queue stages two CommonJS helpers from `scripts/desktop-qa`. The
+queue, its window checks and account selection stay on the QA machine. These
+helpers are for trusted, reviewed builds sharing a loopback WebView. They do
+not isolate arbitrary web content.
+
+Each worktree has a separate session sealing key. Reserve the `original` slot
+for the previously enrolled build so its existing cookies retain their names.
+For every other build, use a stable 32-character lowercase hex digest derived
+from the canonical worktree path, full revision and verified Preview deployment.
+Keep the original mapping fixed when promoting a new build. Never move keys
+or sessions between builds.
+
+In the loopback proxy, create one `partition(slot)` from `preview-partition.cjs`
+per selected build. Call its `request(headers)` before forwarding each request
+and `response(upstream.headers)` before writing each response, including
+redirects and sign-outs. Both mutate Node's lowercase header objects in place.
+Keep each Set-Cookie line separate.
+
+For signed-out recovery, call `readyWindow()` from `preview-guard.cjs`. The
+guest's `~/QA/QA-Neutral check` must report `ready` (exit 0). Only `behind`
+(exit 1) permits trying `QA-Focus`. If that offline window is `missing`
+(exit 1), the guard may prepare it once and must verify it again.
+
+Stop on a null result. Recheck the selected helper immediately before binding
+guest Computer Use directly to Google Chrome. Avoid waiting for the Dock.
+Confirm the designated Preview Pro profile before starting sign-in. If the
+callback outcome is uncertain, stop without replaying it. Verify the account
+and plan in the native app on a fresh launch and after reload, then return
+the guest to its neutral window.
 
 ## Preflight and result reuse
 

@@ -3,17 +3,24 @@
 import { useState } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalState } from "@/app/contexts/GlobalState";
-import { useChatBillingRecoveryStatus } from "@/app/hooks/useBillingRecoveryStatus";
+import {
+  HEALTHY_BILLING_FOCUS_THROTTLE_MS,
+  hasActiveBillingRecoveryIssue,
+  useChatBillingRecoveryStatus,
+} from "@/app/hooks/useBillingRecoveryStatus";
 import {
   parseEntitlements,
   resolveSubscriptionTier,
 } from "@/lib/auth/entitlements";
+import type { SubscriptionCancellationStatus } from "@/lib/billing/api-types";
 import { getEarlyRenewalNotice } from "@/lib/billing/early-renewal-notice";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
+import { PendingUltraUpgradeNotice } from "./PendingUltraUpgradeNotice";
 
-/** Checks billing at most once per five minutes, on entry or focus only. */
-const STATUS_MIN_INTERVAL_MS = 5 * 60_000;
+/** Checks healthy billing at most once per 30 minutes on entry/focus; active payment issues refresh promptly. */
+const STATUS_MIN_INTERVAL_MS = HEALTHY_BILLING_FOCUS_THROTTLE_MS;
 const HIDDEN_KEY_PREFIX = "hackerai:early-renewal-notice:hidden:";
+const ULTRA_HIDDEN_KEY_PREFIX = "hackerai:ultra-upgrade-notice:hidden:";
 
 function isHidden(key: string) {
   try {
@@ -55,13 +62,59 @@ export function EarlyRenewalPaymentNotice({
     chatModeAccessResolved &&
     (!team || (!!organizationId && (role === "admin" || role === "owner")));
   // The shared hook adds the signed-in user and organization scope.
-  const { data, mutate, scopeKey } = useChatBillingRecoveryStatus(eligible, {
-    minIntervalMs: STATUS_MIN_INTERVAL_MS,
-  });
+  const { data, checkFresh, scopeKey } = useChatBillingRecoveryStatus(
+    eligible,
+    {
+      minIntervalMs: STATUS_MIN_INTERVAL_MS,
+    },
+  );
   // Hidden in memory even when session storage is unavailable or throws.
   const [hiddenKeys, setHiddenKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+
+  const hide = (key: string) => {
+    // Hidden for this tab session only; the next app entry shows it again.
+    try {
+      window.sessionStorage.setItem(key, "1");
+    } catch {}
+    setHiddenKeys((keys) => new Set(keys).add(key));
+  };
+
+  // A pending personal Ultra upgrade, shown even under quota pressure since
+  // paying it is the way out. Any renewal problem takes precedence.
+  const status: SubscriptionCancellationStatus | undefined = data;
+  const ultra =
+    eligible &&
+    !team &&
+    (subscription === "pro" || subscription === "pro-plus") &&
+    !hasActiveBillingRecoveryIssue(status)
+      ? status?.pendingUltraUpgrade
+      : undefined;
+  if (ultra && scopeKey) {
+    const offerKey = `${scopeKey}:${ultra.invoiceId}`;
+    const ultraHiddenKey = `${ULTRA_HIDDEN_KEY_PREFIX}${offerKey}`;
+    if (
+      hiddenKeys.has(offerKey) ||
+      hiddenKeys.has(ultraHiddenKey) ||
+      isHidden(ultraHiddenKey)
+    )
+      return null;
+    return (
+      <PendingUltraUpgradeNotice
+        // A new account, organization or invoice starts with no in-flight action.
+        key={offerKey}
+        offer={ultra}
+        actionDisabled={actionDisabled}
+        onDismiss={() => hide(ultraHiddenKey)}
+        onStale={() => {
+          // Withdrawn for this page until a fresh lookup offers another invoice.
+          setHiddenKeys((keys) => new Set(keys).add(offerKey));
+          void checkFresh().catch(() => {});
+        }}
+      />
+    );
+  }
 
   const notice = eligible ? getEarlyRenewalNotice(data) : null;
   if (!notice || !data || !scopeKey || suppressed) return null;
@@ -81,14 +134,8 @@ export function EarlyRenewalPaymentNotice({
       planTier={notice.tier}
       actionDisabled={actionDisabled}
       scopeKey={scopeKey}
-      onCheck={() => mutate()}
-      onDismiss={() => {
-        // Hidden for this tab session only; the next app entry shows it again.
-        try {
-          window.sessionStorage.setItem(hiddenKey, "1");
-        } catch {}
-        setHiddenKeys((keys) => new Set(keys).add(hiddenKey));
-      }}
+      onCheck={() => checkFresh()}
+      onDismiss={() => hide(hiddenKey)}
     />
   );
 }

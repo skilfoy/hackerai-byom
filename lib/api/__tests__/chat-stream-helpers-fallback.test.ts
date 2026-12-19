@@ -17,6 +17,11 @@ import {
   resolveServedModelForCostAccounting,
   shouldRetryAbliterationError,
 } from "@/lib/api/chat-stream-helpers";
+import {
+  DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+  ERGO_1_PROVIDER_ROUTING,
+  getOpenRouterProviderRoutingForModel,
+} from "@/lib/ai/providers";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
@@ -42,7 +47,7 @@ it("bounds expanded Pro input for its real transparent fallback chain", () => {
   expect(getSummarizationThresholdTokens(budget)).toBe(476_000);
   expect(
     getRetryFallbackModel(DEEPSEEK_1017_MODEL_KEY, "agent", "hackerai-pro"),
-  ).toBe("model-glm-5.3-flash");
+  ).toBe("model-ergo-1.0-bedrock");
 });
 
 jest.mock("@/lib/db/actions", () => ({
@@ -73,7 +78,7 @@ describe("transport recovery provider exclusions", () => {
     expect(result.openrouter.models?.length).toBeGreaterThan(0);
   });
 
-  it("deduplicates ignored upstreams", () => {
+  it("deduplicates ignored upstreams and removes matching entries from provider order", () => {
     const result = buildProviderOptions(
       true,
       "user",
@@ -82,8 +87,44 @@ describe("transport recovery provider exclusions", () => {
       { ignoredProviderSlugs: ["together", "novita", "together"] },
     );
     expect(result.openrouter.provider).toEqual({
+      order: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING.order.filter(
+        (slug) => slug !== "together" && !slug.startsWith("together/"),
+      ),
+      allow_fallbacks: true,
       ignore: ["together", "novita"],
     });
+  });
+
+  it("removes tagged order entries when their base provider slug is ignored on Ergo", () => {
+    const result = buildProviderOptions(
+      true,
+      "user",
+      "model-ergo-1.0-bedrock",
+      "agent",
+      { ignoredProviderSlugs: ["inference-net", "amazon-bedrock"] },
+    );
+    expect(result.openrouter.provider).toEqual({
+      order: ["morph/fp4", "reka"],
+      allow_fallbacks: true,
+      ignore: ["inference-net", "amazon-bedrock"],
+    });
+  });
+
+  it("applies default provider ordering to DeepSeek V4.1 Flash and Ergo 1.0 slugs", () => {
+    expect(
+      getOpenRouterProviderRoutingForModel("deepseek/deepseek-v4.1-flash-1017"),
+    ).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
+    expect(
+      getOpenRouterProviderRoutingForModel(
+        "deepseek/deepseek-v4.1-flash-20261017",
+      ),
+    ).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
+    expect(getOpenRouterProviderRoutingForModel("amazon/ergo-1.0")).toEqual(
+      ERGO_1_PROVIDER_ROUTING,
+    );
+    expect(
+      getOpenRouterProviderRoutingForModel("amazon/ergo-1.0-20261201"),
+    ).toEqual(ERGO_1_PROVIDER_ROUTING);
   });
 
   it("does not change normal routing", () => {
@@ -98,7 +139,6 @@ describe("transport recovery provider exclusions", () => {
 // If the registry slug for a model changes, update both places intentionally.
 const GROK_4_5_SLUG = "x-ai/grok-4.5";
 const GROK_SLUG = "x-ai/grok-4.6";
-const KIMI_K3_SLUG = "moonshotai/kimi-k3";
 const GLM_SLUG = "z-ai/glm-5.3";
 const GLM_FLASH_SLUG = "z-ai/glm-5.3-flash";
 const DEEPSEEK_VISION_SLUG = "deepseek/deepseek-v4.1-flash-1017";
@@ -113,7 +153,6 @@ const HIGH_REASONING_ROUTES = [
   "model-grok-4.6",
   "model-deepseek-v4-pro-0813",
   "model-glm-5.3",
-  "model-kimi-k3",
   "fallback-agent-model",
   "fallback-ask-model",
 ] as const;
@@ -122,7 +161,7 @@ describe("Inference reasoning by selected tier", () => {
   it.each([
     ["hackerai-max", "max"],
     ["hackerai-pro", "max"],
-    ["hackerai-standard", "high"],
+    ["hackerai-fast", "low"],
     [undefined, "high"],
   ] as const)(
     "serializes %s selection as reasoning_effort=%s through the installed SDK",
@@ -217,7 +256,10 @@ describe("buildProviderOptions fallback chain", () => {
     }
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
     expect(body.reasoning).toEqual({ enabled: true, effort: "max" });
-    expect(body.provider).toEqual({ require_parameters: true });
+    expect(body.provider).toEqual({
+      ...DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+      require_parameters: true,
+    });
   });
 
   it.each([
@@ -232,7 +274,17 @@ describe("buildProviderOptions fallback chain", () => {
       ignoredProviderSlugs: ["together"],
     });
     expect(opts.openrouter.reasoning).toEqual({ enabled: true, effort: "max" });
+    const expectedBase =
+      modelName === "model-deepseek-v4-pro-0813"
+        ? {}
+        : {
+            order: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING.order.filter(
+              (slug) => slug !== "together" && !slug.startsWith("together/"),
+            ),
+            allow_fallbacks: true,
+          };
     expect(opts.openrouter.provider).toEqual({
+      ...expectedBase,
       require_parameters: true,
       ignore: ["together"],
     });
@@ -295,7 +347,7 @@ describe("buildProviderOptions fallback chain", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel,
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(true);
     expect(
@@ -331,7 +383,7 @@ describe("buildProviderOptions fallback chain", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel: "ask-model-free-glm",
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(true);
     expect(
@@ -393,7 +445,7 @@ describe("buildProviderOptions fallback chain", () => {
     },
   );
 
-  it("resolves GLM 5.3 to Kimi K3", () => {
+  it("resolves GLM 5.3 to DeepSeek V4.1 Flash 1017", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -401,37 +453,61 @@ describe("buildProviderOptions fallback chain", () => {
       "agent",
     );
     expect(opts.openrouter).toMatchObject({
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
 
+  it("routes free Ask DeepSeek vision with high reasoning and GLM Flash first fallback", () => {
+    const opts = buildProviderOptions(
+      false,
+      "user-1",
+      "model-deepseek-v4-flash-vision",
+      "ask",
+      { subscription: "free" },
+    );
+    expect(opts.openrouter).toMatchObject({
+      reasoning: { enabled: true, effort: "high" },
+      models: [GLM_FLASH_SLUG, DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG],
+      user: "user-1",
+    });
+  });
+
+  // Dropping GLM must not change the primary model's reasoning: the shared
+  // DeepSeek vision key would otherwise fall back to xhigh in Ask.
   it.each([
-    ["model-deepseek-v4-flash-vision", "high"],
-    ["model-deepseek-v4-flash-vision-pro", "high"],
+    ["model-deepseek-v4-flash-vision", { subscription: "pro" }],
+    ["model-deepseek-v4-flash-vision-pro", {}],
   ] as const)(
-    "routes Ask %s directly with %s reasoning and GLM Flash first fallback",
-    (modelName, effort) => {
-      const opts = buildProviderOptions(false, "user-1", modelName, "ask");
+    "routes paid Ask %s with high reasoning and no GLM fallback",
+    (modelName, options) => {
+      const opts = buildProviderOptions(
+        false,
+        "user-1",
+        modelName,
+        "ask",
+        options,
+      );
       expect(opts.openrouter).toMatchObject({
-        reasoning: { enabled: true, effort },
-        models: [GLM_FLASH_SLUG, DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG],
+        reasoning: { enabled: true, effort: "high" },
+        models: [DEEPSEEK_V4_PRO_0813_SLUG],
         user: "user-1",
       });
     },
   );
 
-  it("resolves Kimi K3 fallback through the active Grok route", () => {
-    const opts = buildProviderOptions(
-      false,
-      "user-1",
-      "model-kimi-k3",
-      "agent",
-    );
-    expect(opts.openrouter).toMatchObject({
-      models: [GROK_SLUG],
-      user: "user-1",
-    });
+  it("keeps paid transparent fallbacks off GLM for every paid route", () => {
+    expect(
+      getFallbackSlugs(DEEPSEEK_1017_MODEL_KEY, "agent", {
+        subscription: "pro",
+      }),
+    ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG]);
+    expect(
+      getFallbackSlugs("model-glm-5.3-flash", "ask", { subscription: "pro" }),
+    ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, DEEPSEEK_1017_SLUG]);
+    expect(
+      getFallbackSlugs("model-glm-5.3-flash", "ask", { subscription: "free" }),
+    ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG, DEEPSEEK_1017_SLUG]);
   });
 
   it("excludes the model that actually returned content-filter from retry fallbacks", () => {
@@ -444,20 +520,24 @@ describe("buildProviderOptions fallback chain", () => {
     );
 
     expect(opts.openrouter).toMatchObject({
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
 
-  it("excludes the 1017 snapshot after its canonical ID returned content-filter", () => {
+  it.each([
+    "deepseek/deepseek-v4.1-flash-20261017",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "deepseek/deepseek-v4.1-flash-20261214",
+  ])("excludes the Flash route after %s returned content-filter", (served) => {
     expect(
       getFallbackSlugs("ask-model-free-glm", "ask", {
-        excludedModelSlugs: ["deepseek/deepseek-v4.1-flash-20261017"],
+        excludedModelSlugs: [served],
       }),
     ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG]);
   });
 
-  it("falls back from the Grok 4.6 agent route through GLM 5.3 then Kimi K3", () => {
+  it("falls back from the Grok 4.6 agent route through DeepSeek 1017 then GLM 5.3", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -465,12 +545,12 @@ describe("buildProviderOptions fallback chain", () => {
       "agent",
     );
     expect(opts.openrouter).toMatchObject({
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
       user: "user-1",
     });
   });
 
-  it("routes Pro vision through Grok 4.5 high with Kimi K3 fallback", () => {
+  it("routes Pro vision through Grok 4.5 high with DeepSeek 1017 fallback", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
@@ -479,12 +559,12 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
 
-  it("routes Standard vision through Grok 4.5 medium with Kimi K3 fallback", () => {
+  it("routes Standard vision through Grok 4.5 medium with DeepSeek 1017 fallback", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
@@ -493,7 +573,7 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "medium" },
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
@@ -504,21 +584,23 @@ describe("buildProviderOptions fallback chain", () => {
       reasoning: { enabled: true, effort: "low" },
       models: [GLM_FLASH_SLUG, DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG],
       user: "user-1",
+      provider: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
     });
-    expect(opts.openrouter).not.toHaveProperty("provider");
     expect(opts.openrouter.models).toHaveLength(3);
   });
 
-  it("runs free Agent on DeepSeek Flash and tries GLM Flash before established fallbacks", () => {
+  it("runs free Agent on DeepSeek 1017 at max reasoning with only GLM Flash as fallback", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
       "agent-model-free",
       "agent",
+      { subscription: "free" },
     );
     expect(opts.openrouter).toMatchObject({
-      reasoning: { enabled: true, effort: "high" },
-      models: [GLM_FLASH_SLUG, DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG],
+      reasoning: { enabled: true, effort: "max" },
+      provider: { require_parameters: true },
+      models: [GLM_FLASH_SLUG],
       user: "user-1",
     });
   });
@@ -617,7 +699,7 @@ describe("buildProviderOptions fallback chain", () => {
     ]);
   });
 
-  it("falls back from DeepSeek V4 Pro 0813 through GLM 5.3 then Kimi K3", () => {
+  it("falls back from DeepSeek V4 Pro 0813 through DeepSeek 1017 then GLM 5.3", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -626,7 +708,7 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
       user: "user-1",
     });
   });
@@ -635,7 +717,7 @@ describe("buildProviderOptions fallback chain", () => {
     const opts = buildProviderOptions(false, "user-1", "model-grok-4.6", "ask");
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
       user: "user-1",
     });
     expect(opts.openrouter).not.toHaveProperty("plugins");
@@ -706,7 +788,7 @@ describe("buildProviderOptions fallback chain", () => {
     });
   });
 
-  it("keeps GLM fallback reasoning high over a lower scoped override", () => {
+  it("keeps high reasoning over a lower scoped override on DeepSeek Pro", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -721,7 +803,7 @@ describe("buildProviderOptions fallback chain", () => {
       enabled: true,
       effort: "high",
     });
-    expect(opts.openrouter.models).toEqual([GLM_SLUG, KIMI_K3_SLUG]);
+    expect(opts.openrouter.models).toEqual([DEEPSEEK_1017_SLUG, GLM_SLUG]);
   });
 
   it("allows a scoped reasoning override when Grok is not in the route", () => {
@@ -742,11 +824,11 @@ describe("buildProviderOptions fallback chain", () => {
     expect(opts.openrouter).not.toHaveProperty("models");
   });
 
-  it("allows the Kimi Max experiment to raise a Grok-backed route to max", () => {
+  it("allows a high-or-greater scoped override to raise a non-Max Grok route to max", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
-      "model-kimi-k3",
+      "model-grok-4.6",
       "agent",
       {
         reasoningOverride: { enabled: true, effort: "max" },
@@ -757,7 +839,7 @@ describe("buildProviderOptions fallback chain", () => {
       enabled: true,
       effort: "max",
     });
-    expect(opts.openrouter.models).toEqual([GROK_SLUG]);
+    expect(opts.openrouter.models).toEqual([DEEPSEEK_1017_SLUG, GLM_SLUG]);
   });
 
   it.each([
@@ -771,7 +853,7 @@ describe("buildProviderOptions fallback chain", () => {
       const opts = buildProviderOptions(
         true,
         "user-1",
-        "model-kimi-k3",
+        "model-grok-4.6",
         "agent",
         { reasoningOverride },
       );
@@ -869,17 +951,6 @@ describe("buildProviderOptions fallback chain", () => {
   );
 
   it("includes reasoning settings independent of fallback chain", () => {
-    const reasoning = buildProviderOptions(
-      true,
-      "user-1",
-      "model-kimi-k3",
-      "agent",
-    );
-    expect(reasoning.openrouter).toMatchObject({
-      reasoning: { enabled: true, effort: "high" },
-      models: [GROK_SLUG],
-    });
-
     const grokReasoning = buildProviderOptions(
       false,
       "user-1",
@@ -888,19 +959,19 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(grokReasoning.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
     });
 
     const multimodal = buildProviderOptions(
       true,
       "user-1",
-      "model-kimi-k3",
+      "model-grok-4.6",
       "agent",
       { hasMultimodalToolResults: true },
     );
     expect(multimodal.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GROK_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
     });
   });
 });
@@ -923,11 +994,11 @@ describe("isAutoModelSelectionForRetry", () => {
     ).toBe(true);
   });
 
-  it("does not treat an explicit paid Standard selection as Auto", () => {
+  it("does not treat an explicit paid Fast selection as Auto", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel: "model-deepseek-v4-pro-0813",
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(false);
   });
@@ -945,7 +1016,7 @@ describe("isAutoModelSelectionForRetry", () => {
     expect(
       isAutoModelSelectionForRetry({
         selectedModel: "ask-model-free",
-        selectedModelOverride: "hackerai-standard",
+        selectedModelOverride: "hackerai-fast",
       }),
     ).toBe(true);
   });
@@ -1031,7 +1102,7 @@ describe("isExplicitDeepSeekProSelectionForRetry", () => {
     },
     {
       selectedModel: "model-deepseek-v4-pro-0813",
-      selectedModelOverride: "hackerai-standard" as const,
+      selectedModelOverride: "hackerai-fast" as const,
     },
     {
       selectedModel: "model-grok-4.5-pro",
@@ -1065,10 +1136,12 @@ describe("getRetryFallbackModel", () => {
     );
   });
 
-  it("retries free Agent DeepSeek Flash with GLM Flash", () => {
-    expect(getRetryFallbackModel("agent-model-free", "agent")).toBe(
-      "model-glm-5.3-flash",
-    );
+  it("retries free Agent DeepSeek Flash with the GLM Flash Agent route", () => {
+    expect(
+      getRetryFallbackModel("agent-model-free", "agent", undefined, {
+        subscription: "free",
+      }),
+    ).toBe("model-glm-5.3-flash-agent");
   });
 
   it("retries the GLM Agent route with DeepSeek V4.1 Flash", () => {
@@ -1077,25 +1150,68 @@ describe("getRetryFallbackModel", () => {
     );
   });
 
-  it("retries the Grok 4.5 Standard vision route with Kimi K3", () => {
+  it("retries the Grok 4.5 Standard vision route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.5", "ask")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
   });
 
-  it("retries the Grok 4.5 Pro vision route with Kimi K3", () => {
+  it("retries the Grok 4.5 Pro vision route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.5-pro", "agent")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
   });
 
+  it("retries free DeepSeek vision with GLM Flash", () => {
+    expect(
+      getRetryFallbackModel(
+        "model-deepseek-v4-flash-vision",
+        "agent",
+        undefined,
+        {
+          subscription: "free",
+        },
+      ),
+    ).toBe("model-glm-5.3-flash");
+  });
+
+  // Paid DeepSeek switches to Ergo for text, Grok 4.6 on Bedrock with media.
   it.each([
-    "model-deepseek-v4-flash-vision",
-    "model-deepseek-v4-flash-vision-pro",
-  ] as const)("retries %s with GLM Flash", (modelName) => {
-    expect(getRetryFallbackModel(modelName, "agent")).toBe(
-      "model-glm-5.3-flash",
-    );
+    [DEEPSEEK_1017_MODEL_KEY, undefined],
+    ["model-deepseek-v4-flash-vision-pro", undefined],
+    ["model-deepseek-v4-flash-vision", "pro"],
+    ["model-deepseek-v4-pro-0813", "ultra"],
+  ] as const)("switches paid %s to Bedrock", (modelName, subscription) => {
+    expect(
+      getRetryFallbackModel(modelName, "ask", "hackerai-pro", { subscription }),
+    ).toBe("model-ergo-1.0-bedrock");
+    expect(
+      getRetryFallbackModel(modelName, "agent", undefined, {
+        subscription,
+        hasImageInputs: true,
+      }),
+    ).toBe("model-grok-4.6-bedrock");
+  });
+
+  it("never returns GLM for a paid route", () => {
+    expect(
+      getRetryFallbackModel("model-grok-4.6", "ask", undefined, {
+        subscription: "pro",
+      }),
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    expect(
+      getRetryFallbackModel("model-glm-5.3-flash", "ask", undefined, {
+        subscription: "pro",
+      }),
+    ).toBe("model-deepseek-v4-pro-0813");
+  });
+
+  it("keeps the Max Agent DeepSeek recovery", () => {
+    expect(
+      getRetryFallbackModel(DEEPSEEK_1017_MODEL_KEY, "agent", "hackerai-max", {
+        subscription: "ultra",
+      }),
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
   });
 
   it("retries DeepSeek V4 Pro 0813 with GLM 5.3", () => {
@@ -1104,15 +1220,9 @@ describe("getRetryFallbackModel", () => {
     );
   });
 
-  it("retries Kimi K3 with the active Grok route", () => {
-    expect(getRetryFallbackModel("model-kimi-k3", "agent")).toBe(
-      "model-grok-4.6",
-    );
-  });
-
-  it("retries the Grok-backed paid Ask route with GLM 5.3", () => {
+  it("retries the Grok-backed Ask route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.6", "ask")).toBe(
-      "model-glm-5.3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
   });
 });
@@ -1174,30 +1284,49 @@ describe("getContentFilterRetryModel", () => {
     );
   });
 
-  it("uses GLM Flash when the configured free Agent primary was served", () => {
+  it("uses the GLM Flash Agent route when the free Agent primary was served", () => {
     expect(
       getContentFilterRetryModel(
         "agent-model-free",
         "agent",
-        DEEPSEEK_FLASH_CANONICAL_SLUG,
+        DEEPSEEK_VISION_SLUG,
+        undefined,
+        { subscription: "free" },
       ),
-    ).toBe("model-glm-5.3-flash");
+    ).toBe("model-glm-5.3-flash-agent");
   });
 
-  it("advances to GLM 5.3 when OpenRouter already served DeepSeek Pro 0813", () => {
+  it("moves past GLM Flash when OpenRouter already served the free Agent fallback", () => {
     expect(
       getContentFilterRetryModel(
         "agent-model-free",
         "agent",
-        DEEPSEEK_V4_PRO_0813_SLUG,
+        GLM_FLASH_SLUG,
+        undefined,
+        { subscription: "free" },
       ),
     ).toBe("model-glm-5.3");
   });
 
-  it("restarts at GLM Flash when OpenRouter already served GLM 5.3", () => {
+  it("skips GLM for a paid route", () => {
     expect(
-      getContentFilterRetryModel("agent-model-free", "agent", GLM_SLUG),
-    ).toBe("model-glm-5.3-flash");
+      getContentFilterRetryModel(
+        DEEPSEEK_1017_MODEL_KEY,
+        "agent",
+        DEEPSEEK_VISION_SLUG,
+        undefined,
+        { subscription: "pro" },
+      ),
+    ).toBe("model-deepseek-v4-pro-0813");
+    expect(
+      getContentFilterRetryModel(
+        "model-grok-4.6",
+        "agent",
+        "deepseek/deepseek-v4.1-flash-20261017",
+        undefined,
+        { subscription: "pro" },
+      ),
+    ).toBe("model-grok-4.6");
   });
 
   it("recognizes canonical served-model aliases", () => {
@@ -1205,7 +1334,7 @@ describe("getContentFilterRetryModel", () => {
       getContentFilterRetryModel(
         "model-grok-4.6",
         "agent",
-        "moonshotai/kimi-k3-20260715",
+        "deepseek/deepseek-v4.1-flash-20261017",
       ),
     ).toBe("model-glm-5.3");
   });
@@ -1278,16 +1407,6 @@ describe("resolveServedModelForCostAccounting", () => {
     ).toBe("model-grok-4.6");
   });
 
-  it("maps a Kimi K3 slug served from free Agent fallback back to the local cost key", () => {
-    expect(
-      resolveServedModelForCostAccounting({
-        modelName: "agent-model-free",
-        responseModel: KIMI_K3_SLUG,
-        mode: "agent",
-      }),
-    ).toBe("model-kimi-k3");
-  });
-
   it("maps a direct Grok provider slug back to the Grok 4.6 cost key", () => {
     expect(
       resolveServedModelForCostAccounting({
@@ -1296,26 +1415,6 @@ describe("resolveServedModelForCostAccounting", () => {
         mode: "ask",
       }),
     ).toBe("model-grok-4.6");
-  });
-
-  it("maps a Grok slug served from Kimi K3 fallback to the active cost key", () => {
-    expect(
-      resolveServedModelForCostAccounting({
-        modelName: "model-kimi-k3",
-        responseModel: GROK_SLUG,
-        mode: "agent",
-      }),
-    ).toBe("model-grok-4.6");
-  });
-
-  it("maps the dated Kimi K3 provider slug back to the Kimi K3 cost key", () => {
-    expect(
-      resolveServedModelForCostAccounting({
-        modelName: "model-does-not-exist",
-        responseModel: "moonshotai/kimi-k3-20260715",
-        mode: "agent",
-      }),
-    ).toBe("model-kimi-k3");
   });
 
   it("maps HackerAI Pro primary and fallback usage to their exact cost keys", () => {
@@ -1336,10 +1435,10 @@ describe("resolveServedModelForCostAccounting", () => {
     expect(
       resolveServedModelForCostAccounting({
         modelName: "model-grok-4.5-pro",
-        responseModel: KIMI_K3_SLUG,
+        responseModel: DEEPSEEK_1017_SLUG,
         mode: "agent",
       }),
-    ).toBe("model-kimi-k3");
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
   });
 
   it("maps Standard Agent Grok 4.5 primary and fallback usage to exact cost keys", () => {
@@ -1360,10 +1459,10 @@ describe("resolveServedModelForCostAccounting", () => {
     expect(
       resolveServedModelForCostAccounting({
         modelName: "model-grok-4.5",
-        responseModel: KIMI_K3_SLUG,
+        responseModel: DEEPSEEK_1017_SLUG,
         mode: "agent",
       }),
-    ).toBe("model-kimi-k3");
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
   });
 
   it("maps GLM 5.3 provider response slugs back to the active cost key", () => {
@@ -1411,18 +1510,18 @@ describe("Agent Max explicit provider recovery", () => {
       ).toBe(snapshot);
     },
   );
-  it("keeps Ask Max and non-Max Agent recovery unchanged", () => {
+  it("keeps Ask Max and non-Max Agent recovery aligned with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.6", "ask", "hackerai-max")).toBe(
-      "model-glm-5.3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-glm-5.3", "ask", "hackerai-max")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-grok-4.6", "agent")).toBe(
-      "model-glm-5.3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-glm-5.3", "agent")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel(snapshot, "agent", "hackerai-pro")).not.toBe(
       snapshot,
@@ -1443,7 +1542,7 @@ describe("Agent Max explicit provider recovery", () => {
       "agent",
       "hackerai-max",
     );
-    // A lower override from the original route (e.g. Kimi experiment) or an
+    // A lower override from the original route or an
     // excluded refusing model cannot weaken reasoning or add a fallback.
     const options = buildProviderOptions(true, "user-1", retryModel, "agent", {
       selectedModelOverride: "hackerai-max",
@@ -1506,18 +1605,22 @@ describe("explicit paid Flash tier reasoning", () => {
     "uses the explicit tier rather than shared alias %s",
     (model) => {
       for (const [selection, effort] of [
-        ["hackerai-standard", "high"],
+        ["hackerai-fast", "low"],
         ["hackerai-pro", "max"],
       ] as const) {
         const options = buildProviderOptions(true, "user", model, "agent", {
           selectedModelOverride: selection,
-          // A stale lower override must not silently erase the selected tier.
-          reasoningOverride: { enabled: true, effort: "low" },
+          // A stale override must not silently replace the selected tier.
+          reasoningOverride: { enabled: true, effort: "medium" },
           ignoredProviderSlugs: ["together"],
           hasPdfAttachments: true,
         }).openrouter;
         expect(options.reasoning).toEqual({ enabled: true, effort });
         expect(options.provider).toEqual({
+          order: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING.order.filter(
+            (slug) => slug !== "together" && !slug.startsWith("together/"),
+          ),
+          allow_fallbacks: true,
           require_parameters: true,
           ignore: ["together"],
         });
@@ -1533,6 +1636,22 @@ describe("explicit paid Flash tier reasoning", () => {
     },
   );
 
+  it("keeps Fast low when the snapshot runs outside the explicit Agent policy", () => {
+    // Ask and non-snapshot slugs skip the explicit-tier branch; they must not
+    // fall back to the route's default high reasoning.
+    for (const [mode, requestedModelSlug] of [
+      ["ask", undefined],
+      ["agent", "deepseek/deepseek-v4.1-flash-1017:nitro"],
+    ] as const) {
+      expect(
+        buildProviderOptions(true, "user", DEEPSEEK_1017_MODEL_KEY, mode, {
+          selectedModelOverride: "hackerai-fast",
+          requestedModelSlug,
+        }).openrouter.reasoning,
+      ).toEqual({ enabled: true, effort: "low" });
+    }
+  });
+
   it.each([undefined, "auto"] as const)(
     "preserves Auto %s on the shared Pro alias",
     (selection) => {
@@ -1546,7 +1665,7 @@ describe("explicit paid Flash tier reasoning", () => {
         },
       ).openrouter;
       expect(options.reasoning).toEqual({ enabled: true, effort: "high" });
-      expect(options.provider).toBeUndefined();
+      expect(options.provider).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
     },
   );
 
@@ -1561,7 +1680,7 @@ describe("explicit paid Flash tier reasoning", () => {
       },
     ).openrouter;
     expect(options.reasoning).toEqual({ enabled: true, effort: "high" });
-    expect(options.provider).toBeUndefined();
+    expect(options.provider).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
   });
 
   it("keeps Free Ask low and preserves recovery models' own policies", () => {
@@ -1587,7 +1706,7 @@ describe("explicit paid Flash tier reasoning", () => {
 it.each([
   ["hackerai-max", "max"],
   ["hackerai-pro", "max"],
-  ["hackerai-standard", "high"],
+  ["hackerai-fast", "low"],
   ["auto", "high"],
   [undefined, "high"],
 ] as const)(
@@ -1613,14 +1732,17 @@ it.each([
   },
 );
 
-it("prices the Inference Cyber served identity", () => {
-  expect(
-    resolveServedModelForCostAccounting({
-      modelName: "model-inference-cyber",
-      responseModel: "deepseek-v4.1-flash-1017-cyber",
-    }),
-  ).toBe("model-inference-cyber");
-});
+it.each(["deepseek-v4.1-flash-1214-cyber", "deepseek-v4.1-flash-1017-cyber"])(
+  "prices the Inference Cyber served identity %s",
+  (responseModel) => {
+    expect(
+      resolveServedModelForCostAccounting({
+        modelName: "model-inference-cyber",
+        responseModel,
+      }),
+    ).toBe("model-inference-cyber");
+  },
+);
 
 describe("Max Agent Grok recovery on Amazon Bedrock", () => {
   it("sends the registered Bedrock route to OpenRouter's US endpoint with a Bedrock-only pin", async () => {

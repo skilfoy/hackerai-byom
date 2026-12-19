@@ -4,10 +4,6 @@ import {
   type AgentModelContextFlag,
 } from "@/lib/experiments/agent-model-context";
 import {
-  PAID_DEEPSEEK_1017_KEY,
-  PAID_MODEL_OUTCOME_EVENT,
-} from "@/lib/experiments/paid-deepseek-1017";
-import {
   agentRunEventUuid,
   modelRecoveryAnalyticsProperties,
 } from "@/lib/analytics/agent-run-reporting";
@@ -21,9 +17,9 @@ import {
   type AgentResumeTrigger,
 } from "@/lib/chat/manual-agent-resume";
 import {
-  FREE_ASK_DEEPSEEK_1017_KEY,
+  FREE_ASK_DEEPSEEK_1214_KEY,
   FREE_ASK_MODEL_OUTCOME_EVENT,
-} from "@/lib/experiments/free-ask-deepseek-1017";
+} from "@/lib/experiments/free-ask-deepseek-1214";
 import { parseCloudAcquisitionStage } from "@/lib/ai/tools/utils/cloud-acquisition-budget";
 /**
  * Chat Handler Wide Event Logger
@@ -996,12 +992,14 @@ export function createChatLogger(config: ChatLoggerConfig) {
       const normalizedProviderContext = {
         ...(browserHandoffRead && {
           selected_model: undefined,
-          response_model: undefined,
           requested_model_slug: undefined,
           model_provider_slug: undefined,
         }),
         // Clear response-level attribution inherited from diagnostic context.
         // A previous successful step does not identify this failed call.
+        response_model: nonEmptyString(
+          openRouterMetadata.openrouter_selected_model,
+        ),
         provider_name: attributedProviderName,
         provider_name_source: attributedProviderName
           ? "openrouter_error_metadata"
@@ -1448,6 +1446,7 @@ export function captureToolCalls({
 export type AgentRunOutcome = "success" | "aborted" | "error";
 
 export type AgentAbortSource =
+  | "budget_wrapup"
   | "budget_exhausted"
   | "agent_spend_cap"
   | "elapsed_timeout"
@@ -1465,6 +1464,7 @@ export function resolveAgentAbortSource({
   stoppedDueToAgentRunSpendCap = false,
   stoppedDueToElapsedTimeout = false,
   userStopRequested = false,
+  budgetWrapUp = false,
   requestCancelled = false,
   stopSource,
 }: {
@@ -1473,6 +1473,7 @@ export function resolveAgentAbortSource({
   stoppedDueToAgentRunSpendCap?: boolean;
   stoppedDueToElapsedTimeout?: boolean;
   userStopRequested?: boolean;
+  budgetWrapUp?: boolean;
   requestCancelled?: boolean;
   stopSource?: import("@/lib/chat/agent-stop-signal").AgentStopSignalSource;
 }): AgentAbortSource | undefined {
@@ -1487,6 +1488,7 @@ export function resolveAgentAbortSource({
   if (stopSource === "approval_timeout") return "approval_timeout";
   if (userStopRequested) return "user_stop";
   if (requestCancelled) return "request_cancel";
+  if (budgetWrapUp) return "budget_wrapup";
   return "unknown";
 }
 
@@ -1549,6 +1551,8 @@ type AgentCompletionAnalyticsArgs = {
   hadSummarization?: boolean;
   isAutoContinue?: boolean;
   stepLimitTelemetry?: AgentStepLimitTelemetry;
+  budgetFinishAssignment?: boolean | null;
+  budgetFinishResult?: "model" | "fallback";
   experiment?: ExperimentAnalyticsContext;
   upstreamProvider?: string;
   providerErrorProvider?: string;
@@ -1557,15 +1561,27 @@ type AgentCompletionAnalyticsArgs = {
   providerRecoveryAttempts?: number;
   providerRecoveryModels?: readonly string[];
   providerRecoverySucceeded?: boolean;
+  /** OpenRouter provider slugs a recovery leg excluded. */
+  providerRecoveryIgnoredProviders?: readonly string[];
+  /** A recovery leg left an unidentified provider on a fresh session. */
+  providerRecoverySessionReset?: boolean;
+  /** Model of the recovery leg that served the final response. */
+  providerRecoveryServedModel?: string;
   /** First abort reason; only a constructed error contributes closed fields. */
   localConnectionLostError?: unknown;
   /** Added by run reporting; only its own history contributes closed fields. */
   modelRecoveryHistory?: unknown;
+  /** Final retry synthesized an empty-answer error after a finish continuation. */
+  finishContinuationTerminalEmpty?: boolean;
   /** Added by run reporting: outages the watched local host recovered from. */
   localRecoverySummary?: LocalRunRecoverySummary;
   /** Added by run reporting: the manual-resume stop this run resumed. */
   resumeFromFinishReason?: string;
   resumeTrigger?: AgentResumeTrigger;
+  /** Added by run reporting: the project the task belongs to, if any. */
+  projectId?: string;
+  /** Added by run reporting: general-delegation tools were available. */
+  generalDelegationAvailable?: boolean;
 };
 
 export function captureAgentRun({
@@ -1619,6 +1635,8 @@ export function captureAgentRun({
   hadSummarization,
   isAutoContinue,
   stepLimitTelemetry,
+  budgetFinishAssignment,
+  budgetFinishResult,
   experiment,
   upstreamProvider,
   providerErrorProvider,
@@ -1627,11 +1645,17 @@ export function captureAgentRun({
   providerRecoveryAttempts,
   providerRecoveryModels,
   providerRecoverySucceeded,
+  providerRecoveryIgnoredProviders,
+  providerRecoverySessionReset,
+  providerRecoveryServedModel,
   localConnectionLostError,
   modelRecoveryHistory,
+  finishContinuationTerminalEmpty,
   localRecoverySummary,
   resumeFromFinishReason,
   resumeTrigger,
+  projectId,
+  generalDelegationAvailable,
 }: Omit<
   AgentCompletionAnalyticsArgs,
   | "endpoint"
@@ -1798,6 +1822,8 @@ export function captureAgentRun({
       subscription,
       subscription_tier: subscription,
       chat_id: chatId,
+      ...(projectId && { project_id: projectId }),
+      ...(generalDelegationAvailable && { subagent_available: true }),
       outcome,
       ...(outcome === "aborted" &&
         abortSource && { abort_source: abortSource }),
@@ -1919,6 +1945,21 @@ export function captureAgentRun({
       ...(providerRecoverySucceeded !== undefined && {
         provider_recovery_succeeded: providerRecoverySucceeded,
       }),
+      ...(providerRecoveryIgnoredProviders?.length && {
+        provider_recovery_ignored_providers: [
+          ...providerRecoveryIgnoredProviders,
+        ],
+      }),
+      ...(providerRecoverySessionReset && {
+        provider_recovery_session_reset: true,
+      }),
+      ...(providerRecoveryServedModel && {
+        provider_recovery_served_model: providerRecoveryServedModel,
+      }),
+      ...(budgetFinishAssignment !== undefined && {
+        budget_finish_assignment: budgetFinishAssignment ?? "unknown",
+        budget_finish_result: budgetFinishResult,
+      }),
       ...(stepLimitTelemetry && {
         step_limit_telemetry_version: stepLimitTelemetry.version,
         configured_max_steps: stepLimitTelemetry.configuredMaxSteps,
@@ -1951,6 +1992,11 @@ export function captureAgentRun({
       ),
       ...resumeAnalyticsProperties(resumeFromFinishReason, resumeTrigger),
       ...modelRecoveryAnalyticsProperties(modelRecoveryHistory, outcome),
+      ...(outcome === "error" &&
+        typeof finishContinuationTerminalEmpty === "boolean" && {
+          finish_continuation_terminal_empty_v1:
+            finishContinuationTerminalEmpty,
+        }),
       ...getExperimentAnalyticsProperties(experiment),
     },
   });
@@ -1967,18 +2013,11 @@ export function captureAgentCompletionAnalytics(
     args.hasResponseContent &&
     !args.stepLimitTelemetry?.stepLimitReached &&
     args.finishReason === "stop";
-  const isFreeAskExperiment =
-    args.experiment?.key === FREE_ASK_DEEPSEEK_1017_KEY;
-  if (
-    args.experiment &&
-    (args.experiment.key === PAID_DEEPSEEK_1017_KEY || isFreeAskExperiment)
-  ) {
+  if (args.experiment?.key === FREE_ASK_DEEPSEEK_1214_KEY) {
     try {
       posthog?.capture({
         distinctId: userId,
-        event: isFreeAskExperiment
-          ? FREE_ASK_MODEL_OUTCOME_EVENT
-          : PAID_MODEL_OUTCOME_EVENT,
+        event: FREE_ASK_MODEL_OUTCOME_EVENT,
         properties: {
           ...getExperimentAnalyticsProperties(args.experiment),
           ...args.usageMeasurement,
@@ -2019,7 +2058,7 @@ export function captureAgentCompletionAnalytics(
             args.stepLimitTelemetry?.stepLimitReached ?? false,
           sandbox_type: sandboxInfo?.type,
           sandbox_provider: sandboxInfo?.provider,
-          $insert_id: `${args.experiment.requestId}:${isFreeAskExperiment ? "free-ask-1017" : "paid-model"}-outcome`,
+          $insert_id: `${args.experiment.requestId}:free-ask-1214-outcome`,
           $process_person_profile: false,
         },
       });
@@ -2027,20 +2066,20 @@ export function captureAgentCompletionAnalytics(
       // Outcome reporting must not interrupt persistence or billing.
     }
   }
-  // A successful free response is activation evidence; metered cost alone also
-  // occurs on failed requests. Keep this separate from task-completion claims.
-  if (
-    subscription === "free" &&
-    outcome === "success" &&
-    args.hasResponseContent &&
-    !args.isAutoContinue
-  ) {
+  // A successful response with content is activation evidence; metered cost
+  // alone also occurs on failed requests. Keep this separate from
+  // task-completion claims. One rule qualifies both events below.
+  const completedResponse =
+    outcome === "success" && args.hasResponseContent && !args.isAutoContinue;
+  if (completedResponse) {
+    // Canonical for every plan and model policy, so a user who upgrades keeps
+    // counting as an activator and their paid replies stay in guardrails.
     try {
       posthog?.capture({
         distinctId: userId,
-        event: "free_response_completed",
+        event: "chat_response_completed",
         properties: {
-          activation_definition_version: 1,
+          completion_definition_version: 1,
           mode,
           subscription_tier: subscription,
           $process_person_profile: false,
@@ -2048,6 +2087,23 @@ export function captureAgentCompletionAnalytics(
       });
     } catch {
       // Analytics must never interrupt response persistence.
+    }
+    // Legacy free-only event, kept for existing readouts.
+    if (subscription === "free") {
+      try {
+        posthog?.capture({
+          distinctId: userId,
+          event: "free_response_completed",
+          properties: {
+            activation_definition_version: 1,
+            mode,
+            subscription_tier: subscription,
+            $process_person_profile: false,
+          },
+        });
+      } catch {
+        // Analytics must never interrupt response persistence.
+      }
     }
   }
 
@@ -2173,6 +2229,8 @@ export function captureAgentCompletionAnalytics(
     hadSummarization: args.hadSummarization,
     isAutoContinue: args.isAutoContinue,
     stepLimitTelemetry: args.stepLimitTelemetry,
+    budgetFinishAssignment: args.budgetFinishAssignment,
+    budgetFinishResult: args.budgetFinishResult,
     experiment: args.experiment,
     upstreamProvider: args.upstreamProvider,
     providerErrorProvider: args.providerErrorProvider,
@@ -2181,11 +2239,17 @@ export function captureAgentCompletionAnalytics(
     providerRecoveryAttempts: args.providerRecoveryAttempts,
     providerRecoveryModels: args.providerRecoveryModels,
     providerRecoverySucceeded: args.providerRecoverySucceeded,
+    providerRecoveryIgnoredProviders: args.providerRecoveryIgnoredProviders,
+    providerRecoverySessionReset: args.providerRecoverySessionReset,
+    providerRecoveryServedModel: args.providerRecoveryServedModel,
     localConnectionLostError: args.localConnectionLostError,
     modelRecoveryHistory: args.modelRecoveryHistory,
+    finishContinuationTerminalEmpty: args.finishContinuationTerminalEmpty,
     localRecoverySummary: args.localRecoverySummary,
     resumeFromFinishReason: args.resumeFromFinishReason,
     resumeTrigger: args.resumeTrigger,
+    projectId: args.projectId,
+    generalDelegationAvailable: args.generalDelegationAvailable,
   });
 }
 
@@ -2215,10 +2279,10 @@ export function captureUsageCost({
   sandboxUsage,
   triggerRunUsage,
   analyticsRequestContext,
-  fallbackServed,
   experiment,
   triggerRunId,
   usageSettlementId,
+  canceledUsageRecovery,
   usageLog,
   subagent,
 }: {
@@ -2255,6 +2319,7 @@ export function captureUsageCost({
   triggerRunId?: string;
   /** Present for every tier, including Free and allowance rescue. */
   usageSettlementId?: string;
+  canceledUsageRecovery?: boolean;
   usageLog?: UsageLogPersistence | "not_applicable";
   /** Child execution costs are separate records; never add them to the parent. */
   subagent?: { id: string; parentTriggerRunId: string };
@@ -2283,6 +2348,7 @@ export function captureUsageCost({
     ...(eventUuid && { uuid: eventUuid }),
     properties: {
       cost_accounting_status: "recorded",
+      ...(canceledUsageRecovery && { usage_settlement_source: "on_cancel" }),
       ...cacheHistoryProperties(cacheHistoryTelemetry),
       ...usageMeasurement,
       ...usageLogProperties(usageLog),

@@ -46,8 +46,11 @@ export const getErrorMessage = (err: unknown): string => {
   }
 };
 
+// Drop a trailing high surrogate so the cut never leaves half an emoji.
 const truncate = (str: string, max: number): string => {
-  return str.length > max ? str.slice(0, max) + "…" : str;
+  return str.length > max
+    ? str.slice(0, max).replace(/[\uD800-\uDBFF]$/, "") + "…"
+    : str;
 };
 
 const OPENROUTER_DETAIL_MAX_LENGTH = 500;
@@ -324,10 +327,6 @@ export const classifyProviderOverflowError = (
   }
   return null;
 };
-
-export const isProviderContextOrMediaOverflowError = (
-  error: unknown,
-): boolean => classifyProviderOverflowError(error) !== null;
 
 /**
  * Extracts structured error details for logging to PostHog or other services.
@@ -803,6 +802,17 @@ export const getUserFriendlyProviderError = (error: unknown): string => {
 
   if (overflowKind === "context") {
     return "The model provider rejected this request because the conversation exceeded its context limit. The conversation may need another compaction pass, or you can retry after removing large tool output or attachments.";
+  }
+
+  // Keep this out of overflow classification so a fallback model can still
+  // accept the same PDFs before the final error reaches the user.
+  if (
+    getProviderStatusCode(diagnostics) === 400 &&
+    /\bPDF pages exceed the remaining conversation image limit\b/i.test(
+      getProviderMessageText(diagnostics),
+    )
+  ) {
+    return "The PDF pages exceed this chat’s remaining image limit. Start a new chat and attach only the pages you need.";
   }
 
   // Friendly summary based on status code

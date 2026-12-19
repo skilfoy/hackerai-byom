@@ -7,6 +7,8 @@ import "./globals.css";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
 import { GlobalStateProvider } from "./contexts/GlobalState";
+import { BillingAvailabilityProvider } from "./contexts/BillingAvailability";
+import { isBillingConfigured } from "@/lib/auth/entitlements";
 import { AgentAutoReviewAvailabilityProvider } from "./contexts/AgentAutoReviewAvailabilityContext";
 import { ConvexClientProvider } from "@/components/ConvexClientProvider";
 import { TodoBlockProvider } from "./contexts/TodoBlockContext";
@@ -15,6 +17,7 @@ import { AnalyticsConsentManager } from "./components/AnalyticsConsentManager";
 import { DataStreamProvider } from "./components/DataStreamProvider";
 import { ChunkLoadRecovery } from "./components/ChunkLoadRecovery";
 import { BillingRecoveryReturnNotice } from "./components/BillingRecoveryReturnNotice";
+import { DesktopUpdateRequired } from "./components/DesktopUpdateRequired";
 import { resolveClientInitialAuth } from "@/lib/auth/initial-auth";
 import { FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME } from "@/lib/analytics/acquisition";
 import { parseFirstTouchAttributionCookie } from "@/lib/analytics/acquisition-cookie";
@@ -31,8 +34,11 @@ import {
   countryCodeFromHeaders,
   getAnalyticsConsentDecision,
 } from "@/lib/privacy/analytics-consent";
-import { IntercomMessenger } from "./components/IntercomMessenger";
-import { createIntercomMessengerIdentity } from "@/lib/intercom/messenger";
+import { INFLUENCER_COOKIE } from "@/lib/influencers/policy";
+import { REFERRAL_COOKIE_NAME } from "@/lib/referrals/config";
+import { isRegionalSubscriptionFirstPossible } from "@/lib/experiments/regional-subscription-first";
+import { IntercomSessionCleanup } from "./components/IntercomSessionCleanup";
+import { VisualActivityController } from "./components/VisualActivityController";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -139,9 +145,10 @@ export default async function RootLayout({
     cookies(),
     headers(),
   ]);
-  const intercomIdentity = initialAuth.user
-    ? await createIntercomMessengerIdentity(initialAuth.user)
-    : null;
+  const hasPendingReferralAttribution = Boolean(
+    cookieStore.get(REFERRAL_COOKIE_NAME)?.value ||
+    cookieStore.get(INFLUENCER_COOKIE)?.value,
+  );
   const firstTouchAttribution = parseFirstTouchAttributionCookie(
     cookieStore.get(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME)?.value,
   );
@@ -154,30 +161,45 @@ export default async function RootLayout({
     failClosed: process.env.NODE_ENV === "production",
   });
 
+  const regionalSubscriptionFirstPossible = isRegionalSubscriptionFirstPossible(
+    {
+      isVercel: process.env.VERCEL === "1",
+      countryCode,
+      analyticsAllowed: analyticsConsent.analyticsAllowed,
+    },
+  );
+
   const content = (
-    <GlobalStateProvider>
-      <AnalyticsConsentManager
-        consentRequired={analyticsConsent.consentRequired}
-        firstTouchAttribution={firstTouchAttribution}
-        initialConsent={analyticsConsent.consent}
-        initialDecisionResolved={countryCode !== null}
+    <BillingAvailabilityProvider billingEnabled={isBillingConfigured()}>
+      <GlobalStateProvider
+        hasPendingReferralAttribution={hasPendingReferralAttribution}
+        regionalSubscriptionFirstPossible={regionalSubscriptionFirstPossible}
       >
-        <AgentAutoReviewAvailabilityProvider>
-          <ChunkLoadRecovery />
-          <DataStreamProvider>
-            <TodoBlockProvider>
-              <AgentApprovalProvider>
-                <TooltipProvider>
-                  {children}
-                  <Toaster />
-                  <BillingRecoveryReturnNotice />
-                </TooltipProvider>
-              </AgentApprovalProvider>
-            </TodoBlockProvider>
-          </DataStreamProvider>
-        </AgentAutoReviewAvailabilityProvider>
-      </AnalyticsConsentManager>
-    </GlobalStateProvider>
+        <AnalyticsConsentManager
+          consentRequired={analyticsConsent.consentRequired}
+          firstTouchAttribution={firstTouchAttribution}
+          initialConsent={analyticsConsent.consent}
+          initialDecisionResolved={countryCode !== null}
+        >
+          <AgentAutoReviewAvailabilityProvider>
+            <VisualActivityController />
+            <ChunkLoadRecovery />
+            <DataStreamProvider>
+              <TodoBlockProvider>
+                <AgentApprovalProvider>
+                  <TooltipProvider>
+                    {children}
+                    <Toaster />
+                    <BillingRecoveryReturnNotice />
+                    <DesktopUpdateRequired />
+                  </TooltipProvider>
+                </AgentApprovalProvider>
+              </TodoBlockProvider>
+            </DataStreamProvider>
+          </AgentAutoReviewAvailabilityProvider>
+        </AnalyticsConsentManager>
+      </GlobalStateProvider>
+    </BillingAvailabilityProvider>
   );
 
   return (
@@ -198,7 +220,7 @@ export default async function RootLayout({
       <body className="antialiased h-full">
         <ConvexClientProvider initialAuth={initialAuth}>
           {content}
-          <IntercomMessenger identity={intercomIdentity} />
+          <IntercomSessionCleanup />
         </ConvexClientProvider>
       </body>
     </html>

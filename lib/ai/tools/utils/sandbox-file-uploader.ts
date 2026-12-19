@@ -1,9 +1,12 @@
 import "server-only";
 
+import { randomBytes } from "node:crypto";
+
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { Id } from "@/convex/_generated/dataModel";
 import type { AnySandbox } from "@/types";
+import type { DesktopUploadExitRoute } from "./centrifugo-sandbox";
 import {
   getSandboxLogFields,
   isCentrifugoSandbox,
@@ -19,10 +22,18 @@ import {
   type S3StorageRegion,
 } from "@/lib/constants/s3";
 import { logger } from "@/lib/logger";
-import { getLocalFileRequestFailure } from "./local-sandbox-errors";
-import { SandboxFileNotFoundError } from "./sandbox-file-errors";
+import {
+  getLocalFileRequestFailure,
+  isDesktopStopUnconfirmed,
+} from "./local-sandbox-errors";
+import {
+  SandboxFileNotFoundError,
+  SandboxStorageLimitError,
+} from "./sandbox-file-errors";
 import {
   buildPosixCurlUploadCommand,
+  isDesktopUploadHttp,
+  type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
 
@@ -33,6 +44,20 @@ const SANDBOX_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 const SANDBOX_UPLOAD_STATUS_MARKER = "__HACKERAI_UPLOAD_EXIT_CODE__:";
 const WINDOWS_FILE_SIZE_PATH_ENV_VAR = "HACKERAI_FILE_SIZE_PATH";
 const UNSUPPORTED_WINDOWS_FILE_SIZE_PATH_CHARS = /[\0"!\r\n^]/;
+// A file still growing after a rejected signature gets a short chance to finish
+// before it is copied. A continuous writer never settles; it is copied anyway.
+const UPLOAD_SNAPSHOT_SETTLE_INTERVAL_MS = 250;
+const UPLOAD_SNAPSHOT_SETTLE_MAX_CHECKS = 4;
+const UPLOAD_SNAPSHOT_MARKER = "__HACKERAI_UPLOAD_SNAPSHOT__:";
+const UPLOAD_SNAPSHOT_DIRECTORY_PREFIX = "hackerai-upload-snapshot.";
+const UPLOAD_SNAPSHOT_RESULT = new RegExp(
+  `(?:^|\\n)${UPLOAD_SNAPSHOT_MARKER} *(\\d+) (/[^\\n]*)(?:\\n|$)`,
+);
+// Bounds removal of a copy whose upload already finished or failed.
+const UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS = 30_000;
+// Only an absolute TMPDIR yields a path the server can verify; both the copy
+// and its removal resolve the root this way so removal never needs the output.
+const UPLOAD_SNAPSHOT_ROOT_SHELL = `case "\${TMPDIR:-}" in /*) snapshot_root=$TMPDIR ;; *) snapshot_root=/tmp ;; esac`;
 
 export type UploadedFileInfo = {
   url: string;
@@ -67,7 +92,20 @@ export type GeneratedFileSizeRefresh = {
   size_refresh_result: "grew" | "shrank" | "unchanged" | "stat_failed";
   /** Only after a changed size: whether the re-signed upload succeeded. */
   size_refresh_retry?: "succeeded" | "failed";
+  /** Only after a changed size: whether the size stopped changing during the
+   * short wait before the retry. */
+  size_refresh_settled?: boolean;
+  /** Only after a changed size: whether the retry signed and sent a private
+   * copy, so the signed length and the bytes sent cannot diverge. */
+  size_refresh_snapshot?: "created" | "unavailable" | "failed";
 };
+
+type ChangedSizeRefresh = Omit<
+  GeneratedFileSizeRefresh,
+  "sandbox_type" | "size_refresh_retry"
+> & { size_refresh_result: "grew" | "shrank" };
+
+type UploadSnapshot = { directoryName: string; path: string; size: number };
 
 /**
  * Mint a fresh, user-scoped download URL for a previously uploaded sandbox
@@ -240,7 +278,7 @@ async function getSandboxFileSize(
   let statResult: SandboxCommandResult;
   try {
     statResult = await sandbox.commands.run(
-      `if [ ! -e ${quotedPath} ] && [ ! -L ${quotedPath} ]; then stat_error=$(LC_ALL=C stat -L ${quotedPath} 2>&1); stat_code=$?; if [ "$stat_code" -ne 0 ]; then printf '%s\\n' "$stat_error" >&2; case "$stat_error" in *': No such file or directory') exit 66;; esac; exit "$stat_code"; fi; fi; stat -Lc%s ${quotedPath} 2>/dev/null || stat -Lf%z ${quotedPath}`,
+      `if [ ! -e ${quotedPath} ]; then stat_error=$(LC_ALL=C stat -L ${quotedPath} 2>&1); stat_code=$?; if [ "$stat_code" -ne 0 ]; then printf '%s\\n' "$stat_error" >&2; case "$stat_error" in *': No such file or directory') exit 66;; esac; exit "$stat_code"; fi; fi; if [ ! -f ${quotedPath} ]; then exit 67; fi; stat -Lc%s ${quotedPath} 2>/dev/null || stat -Lf%z ${quotedPath}`,
       { ...commandOptions, displayName: "" } as typeof commandOptions & {
         displayName?: string;
       },
@@ -280,9 +318,12 @@ async function getSandboxFileSize(
     stat_stderr: statResult.stderr?.slice(0, 500),
     stat_stdout: statResult.stdout?.slice(0, 500),
   });
-  // The metadata command reserves 66 for stat's explicit ENOENT diagnostic.
+  // The metadata command reserves 66 for stat's explicit ENOENT diagnostic and
+  // 67 for existing non-regular files (directories, FIFOs, sockets, devices).
   // A false shell existence check alone can also mean an inaccessible parent.
   if (statResult.exitCode === 66) throw new SandboxFileNotFoundError(fullPath);
+  if (statResult.exitCode === 67)
+    throw new Error(`Cannot upload ${fullPath}: not a regular file`);
   throw formatFileSizeFailure(fullPath, statResult);
 }
 
@@ -435,6 +476,32 @@ function parseUploadResult(result: SandboxCommandResult): SandboxCommandResult {
   };
 }
 
+const DESKTOP_UPLOAD_EXIT_ROUTES = new Set<DesktopUploadExitRoute>([
+  "posix_curl",
+  "windows_bash_curl",
+  "windows_cmd_curl",
+  "wget",
+  "powershell",
+]);
+
+/** Only the exact typed storage-verification rejection for a HEAD 403. */
+function isAccessDeniedVerificationFailure(error: unknown): boolean {
+  try {
+    if (!(error instanceof ConvexError)) return false;
+    const data: unknown = error.data;
+    if (typeof data !== "object" || data === null) return false;
+    const fields = data as Record<string, unknown>;
+    return (
+      fields.code === "GENERATED_FILE_VERIFICATION_FAILED" &&
+      fields.generated_file_verification_diagnostic_version === 1 &&
+      fields.storage_failure_reason === "access_denied" &&
+      fields.storage_http_status === 403
+    );
+  } catch {
+    return false;
+  }
+}
+
 function formatUploadFailure(
   fullPath: string,
   result: SandboxCommandResult,
@@ -448,6 +515,12 @@ function formatUploadFailure(
   );
 }
 
+type DesktopUploadExit = {
+  route: DesktopUploadExitRoute;
+  http?: DesktopUploadHttp;
+  responseBytesObserved?: boolean;
+};
+
 async function uploadGeneratedFileFromSandboxToUrl(args: {
   sandbox: AnySandbox;
   fullPath: string;
@@ -457,7 +530,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   onFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
-}): Promise<void> {
+}): Promise<DesktopUploadExit | undefined> {
   const { sandbox, fullPath, uploadUrl, mediaType, signedContentLength } = args;
   const fileName = getFileNameFromPath(sandbox, fullPath);
   const sandboxType = getSandboxLogFields(sandbox).sandbox_type;
@@ -509,13 +582,36 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     typeof sandbox.files.uploadToUrl === "function"
   ) {
     try {
-      await sandbox.files.uploadToUrl(
+      // Per call: only this resolved upload's own delivered exit 0 counts.
+      const uploadArgs = [
         fullPath,
         uploadUrl,
         mediaType,
         signedContentLength,
+      ] as const;
+      if (sandboxType !== "desktop") {
+        await sandbox.files.uploadToUrl(...uploadArgs);
+        return undefined;
+      }
+      let exit: DesktopUploadExit | undefined;
+      await sandbox.files.uploadToUrl(
+        ...uploadArgs,
+        (route, http, responseBytesObserved) => {
+          if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
+            exit = {
+              route,
+              ...(route === "posix_curl" &&
+                isDesktopUploadHttp(http) && { http }),
+              ...(route === "posix_curl" &&
+                http === "200" &&
+                typeof responseBytesObserved === "boolean" && {
+                  responseBytesObserved,
+                }),
+            };
+          }
+        },
       );
-      return;
+      return exit;
     } catch (error) {
       reportFailure("native", error);
       logger.warn("sandbox_generated_file_native_upload_failed", {
@@ -528,6 +624,10 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
         ...getUploadFailureDiagnostics(uploadUrl, error),
         error: errorToLog(error),
       });
+      // A second command cannot recover this transfer while Desktop blocks
+      // launches. Keep the receipt scoped to the failed attempt.
+      if (sandboxType === "desktop" && isDesktopStopUnconfirmed(error))
+        throw error;
       // The Windows adapter already selected its available HTTP client. The
       // fallback below requires a POSIX shell and cannot recover that failure.
       if (isCentrifugoSandbox(sandbox) && sandbox.isWindows()) throw error;
@@ -591,6 +691,8 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     });
     throw formatUploadFailure(fullPath, result);
   }
+  // The POSIX fallback has no route receipt.
+  return undefined;
 }
 
 /**
@@ -612,6 +714,159 @@ async function uploadContentToUrl(args: {
   if (!response.ok) {
     throw new Error(`Failed to upload file content: HTTP ${response.status}`);
   }
+}
+
+function isSignatureRejection(
+  failure: GeneratedFileTransferAttemptFailure,
+): boolean {
+  return (
+    failure.upload_reported_http_status === 403 &&
+    failure.upload_reported_storage_code === "SignatureDoesNotMatch"
+  );
+}
+
+/**
+ * Content-Length is signed before the sandbox reads the file. Re-sign only when
+ * the failed attempts establish that storage rejected the signature: either
+ * every attempt was a signature rejection, or storage observed a different
+ * length than was signed. That proof stands even when another attempt failed
+ * differently, such as a fallback that exited before any HTTP status.
+ */
+function shouldRefreshSignedSize(
+  failures: GeneratedFileTransferAttemptFailure[],
+): boolean {
+  if (failures.length === 0) return false;
+  return (
+    failures.every(isSignatureRejection) ||
+    failures.some(
+      (failure) =>
+        isSignatureRejection(failure) &&
+        failure.upload_canonical_length_check === "mismatch",
+    )
+  );
+}
+
+/** Poll briefly for a changing file to stop growing. Returns the last size seen. */
+async function waitForSettledFileSize(
+  sandbox: AnySandbox,
+  fullPath: string,
+  size: number,
+): Promise<{ size: number; settled: boolean }> {
+  let current = size;
+  for (let check = 0; check < UPLOAD_SNAPSHOT_SETTLE_MAX_CHECKS; check++) {
+    await new Promise((resolve) =>
+      setTimeout(resolve, UPLOAD_SNAPSHOT_SETTLE_INTERVAL_MS),
+    );
+    const next = await getSandboxFileSize(sandbox, fullPath).catch(() => null);
+    if (next === null) break;
+    if (next === current) return { size: current, settled: true };
+    current = next;
+  }
+  return { size: current, settled: false };
+}
+
+/** Windows connections may run cmd.exe; only POSIX shells take a snapshot. */
+function canCreateUploadSnapshot(sandbox: AnySandbox): boolean {
+  return !(isCentrifugoSandbox(sandbox) && sandbox.isWindows());
+}
+
+/**
+ * Copy a changing file into a new private temporary directory, keeping its
+ * name for the transfer's display, and report the copy's size. Signing and
+ * sending that copy keeps the signed length equal to the bytes sent even while
+ * the source keeps changing (HAC-147). Returns null if the copy is unavailable,
+ * after removing anything a lost or failed command may have left behind.
+ */
+async function createUploadSnapshot(
+  sandbox: AnySandbox,
+  fullPath: string,
+): Promise<UploadSnapshot | null> {
+  const baseName = getFileNameFromPath(sandbox, fullPath);
+  const snapshotName =
+    baseName === "" || baseName === "." || baseName === ".."
+      ? "file"
+      : baseName.replace(/[/\0]/g, "_");
+  // Named before dispatch, so a lost result can still be removed by name.
+  const directoryName = `${UPLOAD_SNAPSHOT_DIRECTORY_PREFIX}${randomBytes(16).toString("hex")}`;
+  // One byte past the limit is enough for the size check to reject a file
+  // that grew too large, without copying all of it.
+  const command = [
+    UPLOAD_SNAPSHOT_ROOT_SHELL,
+    `snapshot_dir="$snapshot_root"/${directoryName}`,
+    `mkdir -m 700 -- "$snapshot_dir" || exit 1`,
+    `snapshot_path="$snapshot_dir"/${shellQuote(snapshotName)}`,
+    `if ! head -c ${MAX_GENERATED_FILE_SIZE_BYTES + 1} < ${shellQuote(fullPath)} > "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
+    `printf '${UPLOAD_SNAPSHOT_MARKER}%s %s\\n' "$snapshot_size" "$snapshot_dir"`,
+  ].join("\n");
+  let result: SandboxCommandResult | null = null;
+  let failure: unknown;
+  try {
+    result = await sandbox.commands.run(command, {
+      ...buildSandboxCommandOptions(sandbox),
+      displayName: "",
+    } as ReturnType<typeof buildSandboxCommandOptions> & {
+      displayName?: string;
+    });
+  } catch (error) {
+    result = commandErrorToResult(error);
+    if (!result) failure = error;
+  }
+  const match =
+    result?.exitCode === 0 ? result.stdout.match(UPLOAD_SNAPSHOT_RESULT) : null;
+  const size = match ? Number(match[1]) : NaN;
+  const directory = match?.[2];
+  if (
+    !directory?.endsWith(`/${directoryName}`) ||
+    !Number.isSafeInteger(size)
+  ) {
+    logger.warn("sandbox_generated_file_snapshot_failed", {
+      event: "sandbox_generated_file_snapshot_failed",
+      service: "chat-handler",
+      ...getSandboxLogFields(sandbox),
+      file_name: baseName,
+      ...(result && {
+        exit_code: result.exitCode,
+        stderr: result.stderr?.slice(0, 500),
+      }),
+      ...(failure !== undefined && { error: errorToLog(failure) }),
+    });
+    await removeUploadSnapshot(sandbox, directoryName);
+    return null;
+  }
+  return { directoryName, path: `${directory}/${snapshotName}`, size };
+}
+
+/** Best effort: a leftover private copy must not change the delivery result. */
+async function removeUploadSnapshot(
+  sandbox: AnySandbox,
+  directoryName: string,
+): Promise<void> {
+  let exitCode: number | null = null;
+  let failure: unknown;
+  try {
+    // Only the directory this upload named; never anything else.
+    const result = await sandbox.commands.run(
+      `${UPLOAD_SNAPSHOT_ROOT_SHELL}\nrm -rf -- "$snapshot_root"/${directoryName}`,
+      {
+        ...buildSandboxCommandOptions(sandbox),
+        timeoutMs: UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS,
+        displayName: "",
+      } as ReturnType<typeof buildSandboxCommandOptions> & {
+        displayName?: string;
+      },
+    );
+    if (result.exitCode === 0) return;
+    exitCode = result.exitCode;
+  } catch (error) {
+    failure = error;
+  }
+  logger.warn("sandbox_generated_file_snapshot_cleanup_failed", {
+    event: "sandbox_generated_file_snapshot_cleanup_failed",
+    service: "chat-handler",
+    ...getSandboxLogFields(sandbox),
+    ...(exitCode !== null && { exit_code: exitCode }),
+    ...(failure !== undefined && { error: errorToLog(failure) }),
+  });
 }
 
 export async function uploadSandboxFileToConvex(args: {
@@ -702,146 +957,170 @@ export async function uploadSandboxFileToConvex(args: {
       // Optional diagnostics must not affect the upload or its original error.
     }
   };
+  const rejectOversizedRetry = (size: number, refresh: ChangedSizeRefresh) => {
+    if (size <= MAX_GENERATED_FILE_SIZE_BYTES) return;
+    logger.warn("sandbox_generated_file_too_large", {
+      event: "sandbox_generated_file_too_large",
+      service: "chat-handler",
+      user_id: userId,
+      file_name: name,
+      media_type: mediaType,
+      size_bytes: size,
+      limit_bytes: MAX_GENERATED_FILE_SIZE_BYTES,
+      ...getSandboxLogFields(sandbox),
+    });
+    reportSizeRefresh(refresh);
+    assertSandboxFileSizeAllowed(name, size);
+  };
   let refreshedSize = false;
-  let changedSizeRefresh: "grew" | "shrank" | undefined;
-  while (true) {
-    try {
-      recordPhase("upload_url");
-      const generatedUrl = args.storageRegion
-        ? await generateS3UploadUrl(
-            name,
-            mediaType,
-            userId,
-            fileSize,
-            args.storageRegion,
-          )
-        : await generateS3UploadUrl(name, mediaType, userId, fileSize);
-      uploadUrl = generatedUrl.uploadUrl;
-      s3Key = generatedUrl.s3Key;
-      storageLocation = generatedUrl.storageLocation;
-    } catch (error) {
-      if (changedSizeRefresh) {
-        reportSizeRefresh({
-          size_refresh_result: changedSizeRefresh,
-          size_refresh_retry: "failed",
-        });
-      }
-      logger.error(
-        "sandbox_generated_file_upload_url_failed",
-        error instanceof Error ? error : undefined,
-        {
-          event: "sandbox_generated_file_upload_url_failed",
-          service: "chat-handler",
-          user_id: userId,
-          file_name: name,
-          file_path: fullPath,
-          media_type: mediaType,
-          size_bytes: fileSize,
-          ...getSandboxLogFields(sandbox),
-          error: errorToLog(error),
-        },
-      );
-      throw error;
-    }
-
-    const transferFailures: GeneratedFileTransferAttemptFailure[] = [];
-    try {
-      recordPhase("transfer");
-      if (content) {
-        await uploadContentToUrl({ content, uploadUrl, mediaType });
-      } else {
-        await uploadGeneratedFileFromSandboxToUrl({
-          sandbox,
-          fullPath,
-          uploadUrl,
-          mediaType,
-          signedContentLength: fileSize,
-          onFailure: (failure) => {
-            transferFailures.push(failure);
-            return args.onTransferAttemptFailure?.(failure);
+  let changedSizeRefresh: ChangedSizeRefresh | undefined;
+  // The retry may send a private copy instead of the live path. The source
+  // path still names the file and is the only path stated for its size.
+  let transferPath = fullPath;
+  let snapshot: UploadSnapshot | null = null;
+  // Set only by the transfer attempt that succeeded.
+  let desktopUploadExit: DesktopUploadExit | undefined;
+  try {
+    while (true) {
+      try {
+        recordPhase("upload_url");
+        const generatedUrl = args.storageRegion
+          ? await generateS3UploadUrl(
+              name,
+              mediaType,
+              userId,
+              fileSize,
+              args.storageRegion,
+            )
+          : await generateS3UploadUrl(name, mediaType, userId, fileSize);
+        uploadUrl = generatedUrl.uploadUrl;
+        s3Key = generatedUrl.s3Key;
+        storageLocation = generatedUrl.storageLocation;
+      } catch (error) {
+        if (changedSizeRefresh) {
+          reportSizeRefresh({
+            ...changedSizeRefresh,
+            size_refresh_retry: "failed",
+          });
+        }
+        logger.error(
+          "sandbox_generated_file_upload_url_failed",
+          error instanceof Error ? error : undefined,
+          {
+            event: "sandbox_generated_file_upload_url_failed",
+            service: "chat-handler",
+            user_id: userId,
+            file_name: name,
+            file_path: fullPath,
+            media_type: mediaType,
+            size_bytes: fileSize,
+            ...getSandboxLogFields(sandbox),
+            error: errorToLog(error),
           },
-        });
-      }
-      if (changedSizeRefresh) {
-        reportSizeRefresh({
-          size_refresh_result: changedSizeRefresh,
-          size_refresh_retry: "succeeded",
-        });
-      }
-      break;
-    } catch (error) {
-      if (changedSizeRefresh) {
-        reportSizeRefresh({
-          size_refresh_result: changedSizeRefresh,
-          size_refresh_retry: "failed",
-        });
-        changedSizeRefresh = undefined;
-      }
-      // Content-Length is signed before the sandbox reads the file. A growing
-      // report can invalidate that signature. Re-sign only a confirmed rejection
-      // with a changed size; a TLS/reset failure has an unknown upload outcome.
-      if (
-        !refreshedSize &&
-        transferFailures.length > 0 &&
-        transferFailures.every(
-          (failure) =>
-            failure.upload_reported_http_status === 403 &&
-            failure.upload_reported_storage_code === "SignatureDoesNotMatch",
-        )
-      ) {
-        const latestSize = await getSandboxFileSize(sandbox, fullPath).catch(
-          () => null,
         );
-        if (latestSize === null) {
-          reportSizeRefresh({ size_refresh_result: "stat_failed" });
-        } else if (latestSize === fileSize) {
-          reportSizeRefresh({ size_refresh_result: "unchanged" });
-        }
-        if (latestSize !== null && latestSize !== fileSize) {
-          recordPhase("file_metadata");
-          if (latestSize > MAX_GENERATED_FILE_SIZE_BYTES) {
-            logger.warn("sandbox_generated_file_too_large", {
-              event: "sandbox_generated_file_too_large",
-              service: "chat-handler",
-              user_id: userId,
-              file_name: name,
-              media_type: mediaType,
-              size_bytes: latestSize,
-              limit_bytes: MAX_GENERATED_FILE_SIZE_BYTES,
-              ...getSandboxLogFields(sandbox),
-            });
-          }
-          const direction = latestSize > fileSize ? "grew" : "shrank";
-          try {
-            assertSandboxFileSizeAllowed(name, latestSize);
-          } catch (sizeError) {
-            reportSizeRefresh({ size_refresh_result: direction });
-            throw sizeError;
-          }
-          changedSizeRefresh = direction;
-          fileSize = latestSize;
-          refreshedSize = true;
-          continue;
-        }
+        throw error;
       }
-      logger.error(
-        "sandbox_generated_file_upload_to_url_failed",
-        error instanceof Error ? error : undefined,
-        {
-          event: "sandbox_generated_file_upload_to_url_failed",
-          service: "chat-handler",
-          user_id: userId,
-          file_name: name,
-          file_path: fullPath,
-          media_type: mediaType,
-          size_bytes: fileSize,
-          s3_key: s3Key,
-          ...getSandboxLogFields(sandbox),
-          error: errorToLog(error),
-        },
-      );
-      throw error;
+
+      const transferFailures: GeneratedFileTransferAttemptFailure[] = [];
+      try {
+        recordPhase("transfer");
+        if (content) {
+          await uploadContentToUrl({ content, uploadUrl, mediaType });
+        } else {
+          desktopUploadExit = await uploadGeneratedFileFromSandboxToUrl({
+            sandbox,
+            fullPath: transferPath,
+            uploadUrl,
+            mediaType,
+            signedContentLength: fileSize,
+            onFailure: (failure) => {
+              transferFailures.push(failure);
+              return args.onTransferAttemptFailure?.(failure);
+            },
+          });
+        }
+        if (changedSizeRefresh) {
+          reportSizeRefresh({
+            ...changedSizeRefresh,
+            size_refresh_retry: "succeeded",
+          });
+        }
+        break;
+      } catch (error) {
+        if (changedSizeRefresh) {
+          reportSizeRefresh({
+            ...changedSizeRefresh,
+            size_refresh_retry: "failed",
+          });
+          changedSizeRefresh = undefined;
+        }
+        // A file still being written can invalidate the signed Content-Length.
+        // Re-sign once, from a private copy where possible, so a source that
+        // keeps growing cannot invalidate the retry too.
+        if (!refreshedSize && shouldRefreshSignedSize(transferFailures)) {
+          const latestSize = await getSandboxFileSize(sandbox, fullPath).catch(
+            () => null,
+          );
+          if (latestSize === null) {
+            reportSizeRefresh({ size_refresh_result: "stat_failed" });
+          } else if (latestSize === fileSize) {
+            reportSizeRefresh({ size_refresh_result: "unchanged" });
+          }
+          if (latestSize !== null && latestSize !== fileSize) {
+            recordPhase("file_metadata");
+            const direction = latestSize > fileSize ? "grew" : "shrank";
+            rejectOversizedRetry(latestSize, {
+              size_refresh_result: direction,
+            });
+            const settled = await waitForSettledFileSize(
+              sandbox,
+              fullPath,
+              latestSize,
+            );
+            let retrySize = settled.size;
+            let snapshotOutcome: ChangedSizeRefresh["size_refresh_snapshot"] =
+              "unavailable";
+            if (canCreateUploadSnapshot(sandbox)) {
+              snapshot = await createUploadSnapshot(sandbox, fullPath);
+              snapshotOutcome = snapshot ? "created" : "failed";
+              if (snapshot) {
+                transferPath = snapshot.path;
+                retrySize = snapshot.size;
+              }
+            }
+            const refresh: ChangedSizeRefresh = {
+              size_refresh_result: direction,
+              size_refresh_settled: settled.settled,
+              size_refresh_snapshot: snapshotOutcome,
+            };
+            rejectOversizedRetry(retrySize, refresh);
+            changedSizeRefresh = refresh;
+            fileSize = retrySize;
+            refreshedSize = true;
+            continue;
+          }
+        }
+        logger.error(
+          "sandbox_generated_file_upload_to_url_failed",
+          error instanceof Error ? error : undefined,
+          {
+            event: "sandbox_generated_file_upload_to_url_failed",
+            service: "chat-handler",
+            user_id: userId,
+            file_name: name,
+            file_path: fullPath,
+            media_type: mediaType,
+            size_bytes: fileSize,
+            s3_key: s3Key,
+            ...getSandboxLogFields(sandbox),
+            error: errorToLog(error),
+          },
+        );
+        throw error;
+      }
     }
+  } finally {
+    if (snapshot) await removeUploadSnapshot(sandbox, snapshot.directoryName);
   }
 
   try {
@@ -868,6 +1147,7 @@ export async function uploadSandboxFileToConvex(args: {
       sizeBytes: fileSize,
     } as UploadedFileInfo;
   } catch (error) {
+    const sandboxLogFields = getSandboxLogFields(sandbox);
     logger.error(
       "sandbox_generated_file_metadata_save_failed",
       error instanceof Error ? error : undefined,
@@ -878,11 +1158,29 @@ export async function uploadSandboxFileToConvex(args: {
         file_name: name,
         media_type: mediaType,
         size_bytes: fileSize,
-        ...getSandboxLogFields(sandbox),
+        ...sandboxLogFields,
         error: errorToLog(error),
+        ...(desktopUploadExit &&
+          sandboxLogFields.sandbox_type === "desktop" &&
+          isAccessDeniedVerificationFailure(error) && {
+            desktop_upload_exit_route_v1: desktopUploadExit.route,
+            ...(desktopUploadExit.http && {
+              desktop_upload_http_v1: desktopUploadExit.http,
+            }),
+            ...(desktopUploadExit.responseBytesObserved !== undefined && {
+              desktop_upload_response_bytes_observed_v1:
+                desktopUploadExit.responseBytesObserved,
+            }),
+          }),
       },
     );
-    // Re-throw with properly extracted error message
-    throw new Error(extractErrorMessage(error));
+    const message = extractErrorMessage(error);
+    if (
+      error instanceof ConvexError &&
+      error.data?.code === "STORAGE_LIMIT_EXCEEDED"
+    ) {
+      throw new SandboxStorageLimitError(message);
+    }
+    throw new Error(message);
   }
 }

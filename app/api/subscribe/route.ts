@@ -1,3 +1,4 @@
+import { v5 as uuidv5 } from "uuid";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { rejectUnsafeRequest } from "@/lib/security/same-origin-request";
 import { flushInfluencerAnalytics } from "@/lib/influencers/analytics";
@@ -49,15 +50,8 @@ import {
   RESUME_PURCHASE_CONFLICT,
 } from "@/lib/billing/pause-resume-purchase";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
-import {
-  PRO_PLUS_ENTRY_FLAG,
-  PRO_PLUS_MONTHLY_LOOKUP_KEY,
-  PRO_PLUS_YEARLY_LOOKUP_KEY,
-  isCurrentProPlusPrice,
-  proPlusEntryMetadata,
-  proPlusEntryProperties,
-} from "@/lib/experiments/pro-plus-entry";
-import { resolveProPlusEntryVariant } from "@/lib/experiments/pro-plus-entry.server";
+import { verifyCheckoutAuthRetry } from "@/lib/billing/checkout-auth-retry";
+import { PROMOTIONS_CONSENT_UNAVAILABLE_KEY } from "@/lib/billing/checkout-recovery";
 
 function canManageOrganizationBilling(
   membership: Awaited<
@@ -78,6 +72,34 @@ function clearReferralCookies(response: NextResponse) {
   response.cookies.delete(REFERRAL_COOKIE_CREATED_AT_NAME);
 }
 
+function sanitizeReturnPath(raw: unknown, baseUrl: string): string {
+  if (typeof raw !== "string") return "/";
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return "/";
+  }
+  try {
+    const baseOrigin = new URL(baseUrl).origin;
+    const resolved = new URL(trimmed, baseOrigin);
+    if (resolved.origin !== baseOrigin) return "/";
+    if (
+      resolved.pathname === "/" ||
+      /^\/c\/[A-Za-z0-9_-]{1,128}$/.test(resolved.pathname)
+    ) {
+      return resolved.pathname;
+    }
+    return "/";
+  } catch {
+    return "/";
+  }
+}
+
 function isReusableCheckoutSession(
   session: Stripe.Checkout.Session,
   {
@@ -87,9 +109,8 @@ function isReusableCheckoutSession(
     quantity,
     successUrl,
     cancelUrl,
-    entryMetadata,
-    stripePriceId,
     renewalMessage,
+    requireTaxIdCollection,
   }: {
     organizationId: string;
     requestedPlan: string;
@@ -97,34 +118,27 @@ function isReusableCheckoutSession(
     quantity: number;
     successUrl: string;
     cancelUrl: string;
-    entryMetadata?: ReturnType<typeof proPlusEntryMetadata>;
-    stripePriceId: string;
     renewalMessage: string;
+    requireTaxIdCollection: boolean;
   },
 ): boolean {
   if (!session.url) return false;
-  // Open Pro sessions can still hold a historical Price after lookup transfer.
+  // A lookup key can move while an open Pro or Pro+ session keeps its old Price.
   if (
     requestedPlan === PRO_MONTHLY_PRICE_LOOKUP_KEY ||
-    requestedPlan === PRO_YEARLY_PRICE_LOOKUP_KEY
+    requestedPlan === PRO_YEARLY_PRICE_LOOKUP_KEY ||
+    requestedPlan === "pro-plus-monthly-plan" ||
+    requestedPlan === "pro-plus-yearly-plan"
   )
     return false;
   // Stripe doesn't let us update the submit text on an open session.
   if (session.custom_text?.submit?.message !== renewalMessage) return false;
+  if (requireTaxIdCollection && !session.tax_id_collection?.enabled)
+    return false;
   if (session.success_url !== successUrl || session.cancel_url !== cancelUrl)
     return false;
   if (session.metadata?.workOSOrganizationId !== organizationId) return false;
   if (session.metadata?.requestedPlan !== requestedPlan) return false;
-  if (
-    (entryMetadata ||
-      session.metadata?.pricingExperimentKey === PRO_PLUS_ENTRY_FLAG) &&
-    (session.metadata?.pricingExperimentVariant !==
-      entryMetadata?.pricingExperimentVariant ||
-      session.metadata?.pricingExperimentKey !==
-        entryMetadata?.pricingExperimentKey ||
-      session.metadata?.checkoutStripePriceId !== stripePriceId)
-  )
-    return false;
   const previousResolvedPriceLookupKey =
     session.metadata?.resolvedPriceLookupKey;
   if (
@@ -144,6 +158,15 @@ function getErrorString(error: unknown, key: string): string | undefined {
   if (!error || typeof error !== "object") return undefined;
   const value = (error as Record<string, unknown>)[key];
   return typeof value === "string" ? value : undefined;
+}
+
+function isPromotionsConsentUnavailable(error: unknown): boolean {
+  return (
+    getErrorString(error, "type") === "StripeInvalidRequestError" &&
+    (getErrorString(error, "param")?.startsWith("consent_collection") ||
+      getErrorString(error, "message")?.includes("consent_collection") ||
+      false)
+  );
 }
 
 function getEnvironment(): string {
@@ -252,9 +275,8 @@ async function findReusableCheckoutSession({
   quantity,
   successUrl,
   cancelUrl,
-  entryMetadata,
-  stripePriceId,
   renewalMessage,
+  requireTaxIdCollection,
 }: {
   customerId: string;
   organizationId: string;
@@ -263,9 +285,8 @@ async function findReusableCheckoutSession({
   quantity: number;
   successUrl: string;
   cancelUrl: string;
-  entryMetadata?: ReturnType<typeof proPlusEntryMetadata>;
-  stripePriceId: string;
   renewalMessage: string;
+  requireTaxIdCollection: boolean;
 }): Promise<Stripe.Checkout.Session | undefined> {
   let startingAfter: string | undefined;
 
@@ -284,9 +305,8 @@ async function findReusableCheckoutSession({
         quantity,
         successUrl,
         cancelUrl,
-        entryMetadata,
-        stripePriceId,
         renewalMessage,
+        requireTaxIdCollection,
       }),
     );
 
@@ -316,7 +336,18 @@ const handleSubscribe = async (req: NextRequest) => {
   try {
     const body = await req.json().catch(() => ({}));
     const requestedPlan: string | undefined = body?.plan;
+    const isAuthRetry = body?.authRecoveryAttempt !== undefined;
+    const staleRecovery = () =>
+      json(
+        {
+          error:
+            "This checkout changed. Check your billing status before trying again.",
+          code: "checkout_auth_recovery_stale",
+        },
+        { status: 409 },
+      );
     const requestedQuantity: number | undefined = body?.quantity;
+    const requestedReturnPath: unknown = body?.returnPath;
     const checkoutAttemptId =
       normalizeCheckoutAttemptId(body?.checkoutAttemptId) ??
       createCheckoutAttemptId();
@@ -361,26 +392,21 @@ const handleSubscribe = async (req: NextRequest) => {
             | "team-yearly-plan")
         : "pro-monthly-plan";
     const resolvedPriceLookupKey = subscriptionLevel;
-
-    const entryVariant = await resolveProPlusEntryVariant(
-      req,
-      { userId, subscription },
-      user,
-    );
     if (
-      entryVariant === "test" &&
-      (subscriptionLevel === PRO_MONTHLY_PRICE_LOOKUP_KEY ||
-        subscriptionLevel === PRO_YEARLY_PRICE_LOOKUP_KEY)
-    ) {
-      return json(
-        {
-          error: "Choose an available plan to continue.",
-          code: "pricing_offer_changed",
-        },
-        { status: 409 },
-      );
-    }
-    const entryMetadata = proPlusEntryMetadata(entryVariant);
+      isAuthRetry &&
+      (subscription !== "free" ||
+        requestedPlan !== subscriptionLevel ||
+        ![
+          "pro-monthly-plan",
+          "pro-plus-monthly-plan",
+          "ultra-monthly-plan",
+        ].includes(subscriptionLevel) ||
+        (requestedQuantity !== undefined && requestedQuantity !== 1) ||
+        typeof body.authRecoveryAttempt !== "string" ||
+        !/^(?:i\.)?[A-Za-z0-9_-]{43}$/.test(body.authRecoveryAttempt))
+    )
+      return staleRecovery();
+
     await attributeInfluencer(req, {
       userId,
       email: user.email,
@@ -445,11 +471,7 @@ const handleSubscribe = async (req: NextRequest) => {
     }
     // Quantity is only used for team plans, defaults to 1 for individual plans
     const quantity =
-      entryVariant && !subscriptionLevel.startsWith("team-")
-        ? 1
-        : requestedQuantity && requestedQuantity >= 1
-          ? requestedQuantity
-          : 1;
+      requestedQuantity && requestedQuantity >= 1 ? requestedQuantity : 1;
 
     // Check if user already has an organization
     const existingMemberships =
@@ -495,6 +517,7 @@ const handleSubscribe = async (req: NextRequest) => {
         membership.organizationId,
       );
     } else {
+      if (isAuthRetry) return staleRecovery();
       // Create new organization for the user
       organization = await workos.organizations.createOrganization({
         name: orgName,
@@ -546,19 +569,6 @@ const handleSubscribe = async (req: NextRequest) => {
     );
     if (!selectedPrice) {
       return json({ error: "Subscription plan not found" }, { status: 404 });
-    }
-    if (
-      entryVariant === "test" &&
-      (resolvedPriceLookupKey === PRO_PLUS_MONTHLY_LOOKUP_KEY ||
-        resolvedPriceLookupKey === PRO_PLUS_YEARLY_LOOKUP_KEY) &&
-      !isCurrentProPlusPrice(
-        selectedPrice,
-        resolvedPriceLookupKey === PRO_PLUS_MONTHLY_LOOKUP_KEY
-          ? "month"
-          : "year",
-      )
-    ) {
-      return json({ error: "Pro+ price is unavailable" }, { status: 503 });
     }
     if (
       resolvedPriceLookupKey === PRO_MONTHLY_PRICE_LOOKUP_KEY &&
@@ -619,6 +629,7 @@ const handleSubscribe = async (req: NextRequest) => {
 
       customer = existingCustomer;
     } else {
+      if (isAuthRetry) return staleRecovery();
       // Try to find existing customer by email and organization metadata
       const existingCustomers = await stripe.customers.list({
         email: user.email,
@@ -647,6 +658,11 @@ const handleSubscribe = async (req: NextRequest) => {
         );
       }
 
+      if (
+        isAuthRetry &&
+        customer.metadata.workOSOrganizationId !== organization.id
+      )
+        return staleRecovery();
       if (!customer.metadata.workOSOrganizationId) {
         customer = await stripe.customers.update(customer.id, {
           metadata: {
@@ -723,19 +739,23 @@ const handleSubscribe = async (req: NextRequest) => {
     }
 
     // Build success and cancel URLs with a refresh hint so the client can refresh
-    // entitlements exactly when returning from checkout/billing portal
-    const successUrl = new URL(baseUrl);
+    // entitlements exactly when returning from checkout/billing portal.
+    const isTeamPlan =
+      subscriptionLevel === "team-monthly-plan" ||
+      subscriptionLevel === "team-yearly-plan";
+    const returnPath = sanitizeReturnPath(requestedReturnPath, baseUrl);
+    // Team welcome dialog is mounted on /, while personal checkouts resume
+    // directly in the active chat when started from /c/[id].
+    const successUrl = new URL(isTeamPlan ? "/" : returnPath, baseUrl);
     successUrl.searchParams.set("refresh", "entitlements");
 
     // Add team welcome param for team plans
-    if (
-      subscriptionLevel === "team-monthly-plan" ||
-      subscriptionLevel === "team-yearly-plan"
-    ) {
+    if (isTeamPlan) {
       successUrl.searchParams.set("team-welcome", "true");
     }
 
-    const cancelUrl = new URL(baseUrl);
+    const cancelUrl = new URL(returnPath, baseUrl);
+    cancelUrl.hash = isTeamPlan ? "team-pricing-seat-selection" : "pricing";
 
     if (freeQuotaSubject && subscription === "free") {
       const attribution = await getConvexClient().query(
@@ -765,24 +785,70 @@ const handleSubscribe = async (req: NextRequest) => {
     const renewalCadence =
       selectedPrice.recurring?.interval === "year" ? "yearly" : "monthly";
     const renewalMessage = `Renews ${renewalCadence} until cancelled. Cancel anytime in Settings.`;
-    let session = await findReusableCheckoutSession({
-      customerId: customer.id,
-      organizationId: organization.id,
-      requestedPlan: subscriptionLevel,
-      resolvedPriceLookupKey,
-      quantity,
-      successUrl: successUrl.toString(),
-      cancelUrl: cancelUrl.toString(),
-      entryMetadata,
-      stripePriceId: selectedPrice.id,
-      renewalMessage,
-    });
+    // Recheck the authenticated payer and exact failed attempt on click.
+    // Never let a stale retry fall through to normal session creation or reuse.
+    const recovery = isAuthRetry
+      ? await verifyCheckoutAuthRetry({
+          userId,
+          organizationId: organization.id,
+          customerId: customer.id,
+          attempt: body.authRecoveryAttempt,
+          plan: subscriptionLevel,
+          priceId: selectedPrice.id,
+        })
+      : null;
+    if (isAuthRetry && !recovery) return staleRecovery();
+    let session = recovery
+      ? recovery.status === "open"
+        ? recovery.session
+        : undefined
+      : await findReusableCheckoutSession({
+          customerId: customer.id,
+          organizationId: organization.id,
+          requestedPlan: subscriptionLevel,
+          resolvedPriceLookupKey,
+          quantity,
+          successUrl: successUrl.toString(),
+          cancelUrl: cancelUrl.toString(),
+          renewalMessage,
+          requireTaxIdCollection: isTeamPlan,
+        });
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
-      session = await stripe.checkout.sessions.create({
+      // Keyed replacement creates must be byte-for-byte equivalent across
+      // tabs. Keep the per-click ID in request analytics only.
+      const metadata = {
+        userId,
+        workOSOrganizationId: organization.id,
+        requestedPlan: subscriptionLevel,
+        resolvedPriceLookupKey,
+        checkoutQuantity: String(quantity),
+        checkoutType: "new_subscription",
+        ...(recovery
+          ? {
+              checkoutAttemptId: `ca_${uuidv5("checkout-auth:" + recovery.sessionId, uuidv5.URL)}`,
+              checkoutSource: "checkout_auth_recovery",
+              checkoutSurface: "pricing_dialog",
+            }
+          : {
+              checkoutAttemptId,
+              ...(checkoutSource && { checkoutSource }),
+              ...(checkoutSurface && { checkoutSurface }),
+              ...(checkoutReason && { checkoutReason }),
+              ...(checkoutLimitType && { checkoutLimitType }),
+            }),
+      };
+      const sessionParams: Stripe.Checkout.SessionCreateParams = {
         customer: customer.id,
         billing_address_collection: "auto",
+        ...(isTeamPlan && {
+          tax_id_collection: { enabled: true },
+          customer_update: {
+            name: "auto",
+            address: "auto",
+          },
+        }),
         line_items: [
           {
             price: selectedPrice.id,
@@ -790,47 +856,55 @@ const handleSubscribe = async (req: NextRequest) => {
           },
         ],
         mode: "subscription",
-        success_url: successUrl.toString(),
-        cancel_url: cancelUrl.toString(),
-        metadata: {
-          userId,
-          workOSOrganizationId: organization.id,
-          requestedPlan: subscriptionLevel,
-          resolvedPriceLookupKey,
-          checkoutQuantity: String(quantity),
-          checkoutAttemptId,
-          ...(checkoutSource && { checkoutSource }),
-          ...(checkoutSurface && { checkoutSurface }),
-          ...(checkoutReason && { checkoutReason }),
-          ...(checkoutLimitType && { checkoutLimitType }),
-          checkoutType: "new_subscription",
-          ...entryMetadata,
-          ...(entryMetadata && { checkoutStripePriceId: selectedPrice.id }),
-        },
-        subscription_data: {
-          metadata: {
-            userId,
-            workOSOrganizationId: organization.id,
-            requestedPlan: subscriptionLevel,
-            resolvedPriceLookupKey,
-            checkoutQuantity: String(quantity),
-            checkoutAttemptId,
-            ...(checkoutSource && { checkoutSource }),
-            ...(checkoutSurface && { checkoutSurface }),
-            ...(checkoutReason && { checkoutReason }),
-            ...(checkoutLimitType && { checkoutLimitType }),
-            checkoutType: "new_subscription",
-            ...entryMetadata,
-          },
-        },
+        success_url: recovery?.successUrl ?? successUrl.toString(),
+        cancel_url: recovery?.cancelUrl ?? cancelUrl.toString(),
+        metadata,
+        subscription_data: { metadata },
         custom_text: {
           submit: {
             message: renewalMessage,
           },
         },
         integration_identifier: "hackerai_pricing_kqtmxvra",
-      });
-    } else {
+      };
+      // Concurrent tabs retrying the same expired session may only open one
+      // replacement. Stripe refuses competing parameters under the same key.
+      const create = (params: Stripe.Checkout.SessionCreateParams) =>
+        recovery
+          ? stripe.checkout.sessions.create(params, {
+              idempotencyKey: `checkout-auth:${recovery.sessionId}:${params.consent_collection ? "consent" : "fallback"}`,
+            })
+          : stripe.checkout.sessions.create(params);
+      try {
+        // Stripe shows a promotions checkbox only where opt-in is required.
+        // Declining it suppresses the abandoned-checkout reminder.
+        session = await create({
+          ...sessionParams,
+          consent_collection: { promotions: "auto" },
+        });
+      } catch (error) {
+        // Stripe refuses the checkbox until the account accepts its
+        // promotional email terms. Never let that block a purchase.
+        if (!isPromotionsConsentUnavailable(error)) throw error;
+        logger.warn("Checkout promotions consent unavailable", {
+          event: "billing.checkout_promotions_consent_unavailable",
+          request_id: requestId,
+          service: "hackerai-web",
+          environment: getEnvironment(),
+          route: "/api/subscribe",
+          checkout_attempt_id: checkoutAttemptId,
+        });
+        // Without the checkbox nobody could decline, so the expiry webhook
+        // must not treat this session as consent to a reminder.
+        session = await create({
+          ...sessionParams,
+          metadata: {
+            ...sessionParams.metadata,
+            [PROMOTIONS_CONSENT_UNAVAILABLE_KEY]: "true",
+          },
+        });
+      }
+    } else if (!recovery) {
       const previousCheckoutAttemptId = session.metadata?.checkoutAttemptId;
       session = await stripe.checkout.sessions.update(session.id, {
         metadata: {
@@ -876,10 +950,9 @@ const handleSubscribe = async (req: NextRequest) => {
       resumeConflict =
         !newCustomer && (await hasConflictingResume(stripe, customer.id));
     } catch (error) {
-      // Unverified: never expose the URL. A session created here was never
-      // returned, so retiring it cannot interrupt a payment; a reused one
-      // may already be in the customer's hands.
-      if (!reusedCheckoutSession) {
+      // Withhold the URL. Another tab may already have received a reused
+      // session or the same idempotently created recovery replacement.
+      if (!reusedCheckoutSession && !recovery) {
         try {
           await stripe.checkout.sessions.expire(session.id);
         } catch {
@@ -970,7 +1043,6 @@ const handleSubscribe = async (req: NextRequest) => {
       PAID_FUNNEL_EVENTS.checkoutStarted,
       paidFunnelProperties({
         userId,
-        ...(entryVariant && proPlusEntryProperties(entryVariant)),
         eventUuid: checkoutStartedEventUuid(checkoutAttemptId),
         org_id: organization.id,
         checkout_attempt_id: checkoutAttemptId,

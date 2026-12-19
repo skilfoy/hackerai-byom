@@ -1,6 +1,11 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import type { Id } from "../_generated/dataModel";
 
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts covers them.
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: jest.fn(async () => undefined),
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
   internalMutation: jest.fn((config: any) => config),
@@ -1023,7 +1028,8 @@ describe("checkAndInvalidateSummary via deleteLastAssistantMessage", () => {
     fallbackCutoffMessages?: (Record<string, any> | null)[];
     trailingMessages?: AsyncIterable<Record<string, any>>;
   }): void {
-    let callIndex = 0;
+    let sawTrailingScan = false;
+    let messageLookupCount = 0;
     const {
       assistantMessage,
       chatDoc,
@@ -1039,9 +1045,9 @@ describe("checkAndInvalidateSummary via deleteLastAssistantMessage", () => {
           }),
         };
       }
-      const currentCall = callIndex++;
 
-      if (currentCall === 0 && table === "messages") {
+      if (!sawTrailingScan && table === "messages") {
+        sawTrailingScan = true;
         // Regeneration reads only the trailing response chain via an iterator.
         const allMessages = assistantMessage ? [assistantMessage] : [];
         return {
@@ -1064,7 +1070,8 @@ describe("checkAndInvalidateSummary via deleteLastAssistantMessage", () => {
       }
 
       if (table === "messages") {
-        const fallbackIdx = currentCall - 3;
+        const lookup = messageLookupCount++;
+        const fallbackIdx = lookup - 1;
         if (fallbackIdx >= 0 && fallbackIdx < fallbackCutoffMessages.length) {
           return {
             withIndex: jest.fn().mockReturnValue({
@@ -1617,6 +1624,10 @@ describe("regenerateWithNewContent feedback cleanup", () => {
     };
     const chatDoc = makeChatDoc({ latest_summary_id: undefined });
 
+    let tailScanCount = 0;
+    let yieldedTailRows = 0;
+    const tailOrderDirections: string[] = [];
+    const tailBounds: Array<[string, string, unknown]> = [];
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "model_history") {
         return {
@@ -1627,17 +1638,35 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       }
       if (table === "messages") {
         return {
-          withIndex: jest.fn((indexName: string) => {
+          withIndex: jest.fn((indexName: string, builder?: (q: any) => any) => {
             if (indexName === "by_message_id") {
               return {
                 first: jest.fn<any>().mockResolvedValue(editedUserMessage),
               };
             }
             if (indexName === "by_chat_id") {
+              tailScanCount += 1;
+              const q: any = {
+                eq: (field: string, value: unknown) => {
+                  tailBounds.push(["eq", field, value]);
+                  return q;
+                },
+                gt: (field: string, value: unknown) => {
+                  tailBounds.push(["gt", field, value]);
+                  return q;
+                },
+              };
+              builder?.(q);
               return {
-                collect: jest
-                  .fn<any>()
-                  .mockResolvedValue([laterAssistantMessage]),
+                order: jest.fn().mockImplementation((direction: any) => {
+                  tailOrderDirections.push(String(direction));
+                  return {
+                    async *[Symbol.asyncIterator]() {
+                      yieldedTailRows += 1;
+                      yield laterAssistantMessage;
+                    },
+                  };
+                }),
               };
             }
             throw new Error(`Unexpected messages index ${indexName}`);
@@ -1667,6 +1696,13 @@ describe("regenerateWithNewContent feedback cleanup", () => {
     const deleteArgs = mockCtx.db.delete.mock.calls.map(
       (call: any[]) => call[0],
     );
+    expect(tailScanCount).toBe(1);
+    expect(tailOrderDirections).toEqual(["desc"]);
+    expect(tailBounds).toEqual([
+      ["eq", "chat_id", CHAT_ID],
+      ["gt", "_creationTime", editedUserMessage._creationTime],
+    ]);
+    expect(yieldedTailRows).toBe(1);
     expect(deleteArgs).toContain("feedback-2");
     expect(deleteArgs).toContain(laterAssistantMessage._id);
     expect(deleteArgs.indexOf("feedback-2")).toBeLessThan(
@@ -1676,6 +1712,21 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       CHAT_DOC_ID,
       expect.objectContaining({ todos: [], update_time: expect.any(Number) }),
     );
+
+    // The previous prompt is handed over to be kept before it is replaced.
+    const { preserveBeforeOverwrite } = await import("../lib/evidenceHolds");
+    expect(preserveBeforeOverwrite).toHaveBeenCalledWith(
+      mockCtx.db,
+      "messages",
+      editedUserMessage,
+      "messages:regenerateWithNewContent",
+    );
+    const patchOrder = mockCtx.db.patch.mock.calls.findIndex(
+      (call: any[]) => call[0] === editedUserMessage._id,
+    );
+    expect(
+      jest.mocked(preserveBeforeOverwrite).mock.invocationCallOrder[0],
+    ).toBeLessThan(mockCtx.db.patch.mock.invocationCallOrder[patchOrder]);
   });
 
   it.each([
@@ -1747,7 +1798,11 @@ describe("regenerateWithNewContent feedback cleanup", () => {
             table === "messages" && index === "by_message_id"
               ? userMessage
               : chat,
-          collect: async () => [oldResponse],
+          order: () => ({
+            async *[Symbol.asyncIterator]() {
+              yield oldResponse;
+            },
+          }),
         }),
       }));
       const { regenerateWithNewContent } = await import("../messages");
@@ -1824,6 +1879,20 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       is_hidden: undefined,
     };
 
+    const intermediateAssistantMessage = {
+      _id: "asst-doc-mid" as Id<"messages">,
+      id: "asst-msg-mid",
+      chat_id: CHAT_ID,
+      user_id: USER_ID,
+      role: "assistant",
+      parts: [{ type: "text", text: "large intermediate response" }],
+      _creationTime: 2000,
+    };
+
+    let yieldedTailRows = 0;
+    const tailOrderDirections: string[] = [];
+    const tailBounds: Array<[string, string, unknown]> = [];
+    const collectTail = jest.fn<any>().mockResolvedValue([laterUserMessage]);
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "model_history") {
         return {
@@ -1832,20 +1901,53 @@ describe("regenerateWithNewContent feedback cleanup", () => {
           }),
         };
       }
+      if (table === "chats") {
+        return {
+          withIndex: jest.fn().mockReturnValue({
+            first: jest.fn<any>().mockResolvedValue(makeChatDoc()),
+          }),
+        };
+      }
       if (table !== "messages") {
         throw new Error(`Unexpected table ${table}`);
       }
 
       return {
-        withIndex: jest.fn((indexName: string) => {
+        withIndex: jest.fn((indexName: string, builder?: (q: any) => any) => {
           if (indexName === "by_message_id") {
             return {
               first: jest.fn<any>().mockResolvedValue(editedUserMessage),
             };
           }
           if (indexName === "by_chat_id") {
+            const q: any = {
+              eq: (field: string, value: unknown) => {
+                tailBounds.push(["eq", field, value]);
+                return q;
+              },
+              gt: (field: string, value: unknown) => {
+                tailBounds.push(["gt", field, value]);
+                return q;
+              },
+            };
+            builder?.(q);
             return {
-              collect: jest.fn<any>().mockResolvedValue([laterUserMessage]),
+              order: jest.fn().mockImplementation((direction: any) => {
+                tailOrderDirections.push(String(direction));
+                const rows =
+                  direction === "desc"
+                    ? [laterUserMessage, intermediateAssistantMessage]
+                    : [intermediateAssistantMessage, laterUserMessage];
+                return {
+                  async *[Symbol.asyncIterator]() {
+                    for (const row of rows) {
+                      yieldedTailRows += 1;
+                      yield row;
+                    }
+                  },
+                };
+              }),
+              collect: collectTail,
             };
           }
           throw new Error(`Unexpected messages index ${indexName}`);
@@ -1865,6 +1967,14 @@ describe("regenerateWithNewContent feedback cleanup", () => {
         code: "MESSAGE_NOT_EDITABLE",
       }),
     });
+    expect(tailOrderDirections).toEqual(["desc"]);
+    expect(tailBounds).toEqual([
+      ["eq", "chat_id", CHAT_ID],
+      ["gt", "_creationTime", editedUserMessage._creationTime],
+    ]);
+    expect(yieldedTailRows).toBe(1);
+    expect(collectTail).not.toHaveBeenCalled();
+    expect(mockCtx.runQuery).not.toHaveBeenCalled();
     expect(mockCtx.db.patch).not.toHaveBeenCalled();
     expect(mockCtx.db.delete).not.toHaveBeenCalled();
   });
@@ -1883,11 +1993,19 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       is_hidden: true,
     };
 
+    const collectTail = jest.fn<any>().mockResolvedValue([]);
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "model_history") {
         return {
           withIndex: jest.fn().mockReturnValue({
             unique: jest.fn<any>().mockResolvedValue(null),
+          }),
+        };
+      }
+      if (table === "chats") {
+        return {
+          withIndex: jest.fn().mockReturnValue({
+            first: jest.fn<any>().mockResolvedValue(makeChatDoc()),
           }),
         };
       }
@@ -1904,7 +2022,7 @@ describe("regenerateWithNewContent feedback cleanup", () => {
           }
           if (indexName === "by_chat_id") {
             return {
-              collect: jest.fn<any>().mockResolvedValue([]),
+              collect: collectTail,
             };
           }
           throw new Error(`Unexpected messages index ${indexName}`);
@@ -1924,6 +2042,7 @@ describe("regenerateWithNewContent feedback cleanup", () => {
         code: "MESSAGE_NOT_EDITABLE",
       }),
     });
+    expect(collectTail).not.toHaveBeenCalled();
     expect(mockCtx.db.patch).not.toHaveBeenCalled();
     expect(mockCtx.db.delete).not.toHaveBeenCalled();
   });
@@ -1975,9 +2094,11 @@ describe("regenerateWithNewContent feedback cleanup", () => {
             }
             if (indexName === "by_chat_id") {
               return {
-                collect: jest
-                  .fn<any>()
-                  .mockResolvedValue([laterAssistantMessage]),
+                order: jest.fn().mockImplementation(() => ({
+                  async *[Symbol.asyncIterator]() {
+                    yield laterAssistantMessage;
+                  },
+                })),
               };
             }
             throw new Error(`Unexpected messages index ${indexName}`);

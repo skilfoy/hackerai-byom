@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
   LockKeyhole,
@@ -14,7 +15,15 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type ReactElement,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -59,6 +68,8 @@ import {
   FindingEvidenceBadge,
 } from "./FindingEvidenceBadge";
 import { FindingFollowupActions } from "./FindingFollowupActions";
+import { useFindingBountyReport } from "@/app/hooks/useFindingBountyReport";
+import { FindingRetestReminder } from "./FindingRetestReminder";
 import {
   FindingAgentRetests,
   RETEST_OUTCOMES,
@@ -401,6 +412,15 @@ const MetaItem = ({
   </span>
 );
 
+export type FindingNavigation = {
+  previousId?: string;
+  nextId?: string;
+  hasPrevious: boolean;
+  hasNext: boolean;
+  onPrevious: () => void;
+  onNext: () => void;
+};
+
 /** Content-free, best-effort exposure capture. */
 const captureExposure = (
   event: string,
@@ -419,36 +439,54 @@ export function FindingDetail({
   surface = "detail",
   className,
   onRequestClose,
+  navigation,
+  titleId,
 }: {
   findingId?: string;
   finding?: FindingDetailRecord | null;
   surface?: "computer_sidebar" | "findings_page" | "detail";
   className?: string;
   onRequestClose?: () => void;
+  /** Previous and Next over the list this detail was opened from. */
+  navigation?: FindingNavigation;
+  /** Id for the finding's heading, so a surrounding dialog can be named by it. */
+  titleId?: string;
 }) {
   // Keep the subscription request stable; useQueries returns failures as values.
   const skipQuery = suppliedFinding !== undefined || !findingId;
-  const queries = useMemo<RequestForQueries>(
-    (): RequestForQueries =>
-      skipQuery || !findingId
-        ? {}
-        : { finding: { query: api.findings.getFinding, args: { findingId } } },
-    [skipQuery, findingId],
-  );
-  const { finding: queriedFinding } = useQueries(queries) as {
-    finding?: FindingDetailRecord | null | Error;
-  };
+  const previousId = navigation?.previousId;
+  const nextId = navigation?.nextId;
+  const queries = useMemo<RequestForQueries>(() => {
+    const requests: RequestForQueries = {};
+    if (!skipQuery) {
+      for (const id of [findingId, previousId, nextId]) {
+        if (id)
+          requests[`finding:${id}`] = {
+            query: api.findings.getFinding,
+            args: { findingId: id },
+          };
+      }
+    }
+    return requests;
+  }, [skipQuery, findingId, previousId, nextId]);
+  const queriedFinding = useQueries(queries)[`finding:${findingId}`] as
+    FindingDetailRecord | null | Error | undefined;
   const closeFinding = useMutation(api.findings.closeFinding);
   const [isCloseDialogOpen, setIsCloseDialogOpen] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
   const [closureReason, setClosureReason] =
     useState<FindingClosureReason>("already_fixed");
   const [closureContext, setClosureContext] = useState("");
+  // This view stays mounted while Previous and Next swap the finding, so a
+  // saved closure is kept with the finding it belongs to.
   const [localClosure, setLocalClosure] = useState<
-    | Pick<
-        FindingDetailRecord,
-        "status" | "closure_reason" | "closure_context" | "closed_at"
-      >
+    | {
+        findingId: string;
+        closure: Pick<
+          FindingDetailRecord,
+          "status" | "closure_reason" | "closure_context" | "closed_at"
+        >;
+      }
     | undefined
   >();
   const persistedFinding =
@@ -457,14 +495,109 @@ export function FindingDetail({
     persistedFinding && !(persistedFinding instanceof Error)
       ? persistedFinding.finding_id
       : undefined;
+  // An unsaved closure draft is dropped when another finding is shown.
+  const [draftFindingId, setDraftFindingId] = useState(shownFindingId);
+  if (draftFindingId !== shownFindingId) {
+    setDraftFindingId(shownFindingId);
+    setIsCloseDialogOpen(false);
+    setClosureReason("already_fixed");
+    setClosureContext("");
+  }
   const retestState = useFindingRetestState(shownFindingId);
   const huntState = useFindingHuntState(shownFindingId);
+  const { data: bountyState } = useFindingBountyReport(shownFindingId);
   // The selected tab belongs to one finding; another finding opens on Overview.
   const [tabState, setTabState] = useState<{
     findingId?: string;
     tab: FindingTab;
   }>({ tab: "overview" });
   const tabList = useRef<HTMLDivElement>(null);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  const titleHeading = useRef<HTMLHeadingElement>(null);
+  const previousButton = useRef<HTMLButtonElement>(null);
+  const nextButton = useRef<HTMLButtonElement>(null);
+  const navigatedWith = useRef<"previous" | "next" | null>(null);
+  // Where focus was when the step began. Not every browser focuses a clicked
+  // button, so focus left there still belongs to the step, but only until
+  // the step first places focus. After that, only focus actually present
+  // counts, so the user can leave and come back to an element and keep it.
+  const focusAtStep = useRef<Element | null>(null);
+  const lastShownFindingId = useRef<string | undefined>(undefined);
+
+  const stateMessage = useRef<HTMLDivElement>(null);
+  const viewState =
+    persistedFinding instanceof Error
+      ? "failed"
+      : persistedFinding === undefined
+        ? "loading"
+        : persistedFinding === null
+          ? "deleted"
+          : "loaded";
+  // Changes whenever another finding is requested or its state changes.
+  const viewKey = `${findingId ?? ""}:${viewState}:${shownFindingId ?? ""}`;
+
+  // Previous and Next replace the finding in place, and the controls are
+  // rendered again whenever the view switches between a loaded finding and a
+  // loading, failed or deleted one. After each such change, focus goes back
+  // to the control that was used, so Enter or Space steps again. If it is
+  // disabled there, focus goes to the loaded heading (which announces the new
+  // title) or to the state message. A layout effect does this before the
+  // dialog moves focus elsewhere. A loaded finding also starts at the top.
+  useLayoutEffect(() => {
+    const step = navigatedWith.current;
+    // A step lands once its finding resolves, fails or is gone, even the same
+    // finding again, so it cannot move focus later.
+    if (viewState !== "loading") navigatedWith.current = null;
+    const lastShown = lastShownFindingId.current;
+    if (shownFindingId) lastShownFindingId.current = shownFindingId;
+    const changedFinding = Boolean(
+      shownFindingId && lastShown && lastShown !== shownFindingId,
+    );
+    if (changedFinding && scrollArea.current) {
+      scrollArea.current.scrollTop = 0;
+    }
+    const fallback = shownFindingId
+      ? titleHeading.current
+      : stateMessage.current;
+    const active = document.activeElement;
+    if (step) {
+      const control =
+        step === "previous" ? previousButton.current : nextButton.current;
+      // Focus is still the step's own: where it was when the step began (first
+      // placement only), on the used control or the fallback, or lost because
+      // the switch removed it (to the body, or to the dialog, where Radix puts
+      // it). Anything else the user chose while the finding loaded, such as
+      // Close, so the step ends without taking it.
+      const stillStepping =
+        !active ||
+        active === document.body ||
+        !active.isConnected ||
+        active === focusAtStep.current ||
+        active === control ||
+        active === fallback ||
+        (active.getAttribute("role") === "dialog" &&
+          Boolean(control && active.contains(control)));
+      focusAtStep.current = null;
+      if (!stillStepping) {
+        navigatedWith.current = null;
+      } else if (control && !control.disabled) {
+        control.focus({ preventScroll: true });
+      } else {
+        fallback?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    // J, K or another change of finding: only recover focus that was lost.
+    if (
+      changedFinding &&
+      (!active ||
+        active === document.body ||
+        !active.isConnected ||
+        (active as HTMLButtonElement).disabled)
+    ) {
+      fallback?.focus({ preventScroll: true });
+    }
+  }, [viewKey, viewState, shownFindingId]);
 
   // Exposure: once per finding encounter, only when the enabled controls are
   // actually shown in the header. Never from flag reads or hidden tabs.
@@ -516,11 +649,69 @@ export function FindingDetail({
     });
   }, [persistedFinding, findingId, suppliedFinding?.finding_id, surface]);
 
+  const navigationButtons = navigation ? (
+    <>
+      <Button
+        ref={previousButton}
+        type="button"
+        variant="ghost"
+        size="icon"
+        className="size-11 text-muted-foreground hover:text-foreground sm:size-8"
+        aria-label="Previous finding (K)"
+        title="Previous finding (K)"
+        aria-keyshortcuts="k"
+        disabled={!navigation.hasPrevious}
+        onClick={() => {
+          navigatedWith.current = "previous";
+          focusAtStep.current = document.activeElement;
+          navigation.onPrevious();
+        }}
+      >
+        <ChevronLeft className="size-4" aria-hidden="true" />
+      </Button>
+      <Button
+        ref={nextButton}
+        type="button"
+        variant="ghost"
+        size="icon"
+        className="size-11 text-muted-foreground hover:text-foreground sm:size-8"
+        aria-label="Next finding (J)"
+        title="Next finding (J)"
+        aria-keyshortcuts="j"
+        disabled={!navigation.hasNext}
+        onClick={() => {
+          navigatedWith.current = "next";
+          focusAtStep.current = document.activeElement;
+          navigation.onNext();
+        }}
+      >
+        <ChevronRight className="size-4" aria-hidden="true" />
+      </Button>
+    </>
+  ) : null;
+  // Previous and Next stay where they are while a finding loads, fails or is
+  // gone, so a broken row can be skipped.
+  const withNavigation = (content: ReactElement) =>
+    navigationButtons ? (
+      <div className="@container flex h-full flex-col">
+        <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pt-[max(1.25rem,env(safe-area-inset-top))] sm:px-6 sm:pt-7 @min-[760px]:px-0 @min-[760px]:pt-10">
+          <div className="-ml-3 flex items-center gap-1">
+            {navigationButtons}
+          </div>
+        </div>
+        <div className="min-h-0 flex-1">{content}</div>
+      </div>
+    ) : (
+      content
+    );
+
   if (persistedFinding instanceof Error) {
-    return (
+    return withNavigation(
       <div
+        ref={stateMessage}
+        tabIndex={-1}
         role="alert"
-        className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center"
+        className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center outline-none"
       >
         <p className="font-medium">Could not load finding</p>
         <p className="text-sm text-muted-foreground">
@@ -532,21 +723,29 @@ export function FindingDetail({
             Back to chat
           </Button>
         )}
-      </div>
+      </div>,
     );
   }
 
   if (persistedFinding === undefined) {
-    return (
-      <div className="flex h-full items-center justify-center p-8 text-sm text-muted-foreground">
+    return withNavigation(
+      <div
+        ref={stateMessage}
+        tabIndex={-1}
+        className="flex h-full items-center justify-center p-8 text-sm text-muted-foreground outline-none"
+      >
         Loading finding…
-      </div>
+      </div>,
     );
   }
 
   if (!persistedFinding) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+    return withNavigation(
+      <div
+        ref={stateMessage}
+        tabIndex={-1}
+        className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center outline-none"
+      >
         <ShieldAlert
           className="size-8 text-muted-foreground"
           aria-hidden="true"
@@ -557,13 +756,14 @@ export function FindingDetail({
             This structured finding is no longer available.
           </p>
         </div>
-      </div>
+      </div>,
     );
   }
 
-  const finding = localClosure
-    ? { ...persistedFinding, ...localClosure }
-    : persistedFinding;
+  const finding =
+    localClosure?.findingId === persistedFinding.finding_id
+      ? { ...persistedFinding, ...localClosure.closure }
+      : persistedFinding;
   // Recomputed so a closure saved from this view is labelled immediately.
   const disposition = getFindingDisposition(finding);
 
@@ -586,10 +786,13 @@ export function FindingDetail({
       });
       if (result.closed) {
         setLocalClosure({
-          status: "closed",
-          closure_reason: closureReason,
-          closure_context: closureContext.trim(),
-          closed_at: result.closed_at,
+          findingId: finding.finding_id,
+          closure: {
+            status: "closed",
+            closure_reason: closureReason,
+            closure_context: closureContext.trim(),
+            closed_at: result.closed_at,
+          },
         });
         setIsCloseDialogOpen(false);
         setClosureContext("");
@@ -637,6 +840,7 @@ export function FindingDetail({
 
   return (
     <div
+      ref={scrollArea}
       className={cn(
         "@container h-full overflow-x-hidden overflow-y-auto overscroll-contain",
         className,
@@ -644,17 +848,33 @@ export function FindingDetail({
     >
       <article className="mx-auto w-full max-w-3xl px-4 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-7 @min-[760px]:px-0 @min-[760px]:py-10">
         <header className="space-y-5">
-          {surface === "findings_page" && onRequestClose ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="-ml-3 hidden text-muted-foreground hover:text-foreground sm:inline-flex"
-              onClick={onRequestClose}
+          {(surface === "findings_page" && onRequestClose) || navigation ? (
+            <div
+              className={cn(
+                "items-center gap-1",
+                navigation ? "flex" : "hidden sm:flex",
+              )}
             >
-              <ArrowLeft className="size-4" aria-hidden="true" />
-              Back to Findings
-            </Button>
+              {surface === "findings_page" && onRequestClose ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="-ml-3 hidden text-muted-foreground hover:text-foreground sm:inline-flex"
+                  onClick={onRequestClose}
+                >
+                  <ArrowLeft className="size-4" aria-hidden="true" />
+                  Back to Findings
+                </Button>
+              ) : null}
+              {navigation ? (
+                // Back to Findings is hidden on narrow screens, so these
+                // become the first control and take its inset.
+                <div className="-ml-3 flex items-center gap-1 sm:ml-0">
+                  {navigationButtons}
+                </div>
+              ) : null}
+            </div>
           ) : null}
 
           <div className="min-w-0 space-y-2.5">
@@ -680,7 +900,13 @@ export function FindingDetail({
                 {findingEvidenceLabel(finding.evidence_status)}
               </MetaItem>
             </p>
-            <h2 className="text-balance text-2xl font-semibold leading-tight tracking-tight text-foreground @min-[760px]:text-[28px] @min-[760px]:leading-[34px]">
+            <h2
+              ref={titleHeading}
+              id={titleId}
+              // Focus target when Previous or Next leaves no control to stay on.
+              tabIndex={-1}
+              className="outline-none text-balance text-2xl font-semibold leading-tight tracking-tight text-foreground @min-[760px]:text-[28px] @min-[760px]:leading-[34px]"
+            >
               {finding.title}
             </h2>
             <p
@@ -700,10 +926,12 @@ export function FindingDetail({
           </div>
 
           <FindingFollowupActions
+            key={finding.finding_id}
             finding={finding}
             surface={surface}
             retestState={retestState}
             huntState={huntState}
+            bountyState={bountyState}
             showSource={surface === "findings_page"}
             onCloseFinding={
               surface === "findings_page" && finding.status === "active"
@@ -854,6 +1082,14 @@ export function FindingDetail({
               value="retests"
               className="pt-6 focus-visible:outline-none"
             >
+              {retestState.reminder_arm ? (
+                <FindingRetestReminder
+                  key={finding.finding_id}
+                  arm={retestState.reminder_arm}
+                  finding={finding}
+                  chatTitle={retestState.chat_title}
+                />
+              ) : null}
               <FindingAgentRetests state={retestState} />
             </Tabs.Content>
           ) : null}
@@ -1278,7 +1514,10 @@ export function FindingDetail({
                   />
                 )}
 
-                <Collapsible className="group overflow-hidden rounded-xl border border-border bg-muted/10">
+                <Collapsible
+                  key={finding.finding_id}
+                  className="group overflow-hidden rounded-xl border border-border bg-muted/10"
+                >
                   <CollapsibleTrigger className="flex w-full items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
                     <span className="min-w-0">
                       <span className="block text-sm font-semibold text-foreground">
@@ -1395,7 +1634,7 @@ export function FindingDetail({
                   onValueChange={(value) =>
                     setClosureReason(value as FindingClosureReason)
                   }
-                  className="grid gap-2 sm:grid-cols-3"
+                  className="grid gap-2 sm:grid-cols-2"
                 >
                   {FINDING_CLOSURE_REASONS.map((reason) => (
                     <label

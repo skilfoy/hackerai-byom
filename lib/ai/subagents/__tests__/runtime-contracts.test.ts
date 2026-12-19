@@ -1,6 +1,10 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import { describe, expect, it } from "@jest/globals";
+import {
+  SUBAGENT_GENERATION_WAIT_PHASES,
+  type SubagentGenerationWaitPhase,
+} from "../hard-cap-diagnostics";
 
 const root = process.cwd();
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -18,9 +22,18 @@ describe("security validation subagent runtime contracts", () => {
     expect(source).toContain("agentUiStream.pipe");
     expect(source).toContain("SUBAGENT_MAX_ACTIVE_SECONDS");
     expect(source).toContain("SUBAGENT_RESULT_DEADLINE_SECONDS");
+    expect(source).toContain("activeRuntimeBudget.getElapsedTimeMs()");
+    expect(source).toMatch(
+      /const activeElapsedMs =\s+activeRuntimeBudget\.getElapsedTimeMs\(\);[\s\S]*?getSubagentDeadlineReminder\(\{[\s\S]*?activeElapsedMs,[\s\S]*?deadlineSeconds: SUBAGENT_RESULT_DEADLINE_SECONDS/,
+    );
+    expect(source).toContain("buildSubagentProviderOptions(");
+    expect(
+      source.match(/providerOptions: getProviderOptions\(activeModelName\)/g),
+    ).toHaveLength(2);
+    expect(source.match(/system: buildSystemPrompt\(/g)).toHaveLength(2);
     expect(source).toContain('event: "subagent_deadline_reminder_sent"');
     expect(source).toMatch(
-      /deadlineReminderSent = true;\s+modelContext\.inject\(\{[\s\S]*?Runtime deadline approaching/,
+      /if \(deadlineReminder\) \{\s+deadlineReminderSent = true;\s+modelContext\.inject\(\{[\s\S]*?content: deadlineReminder/,
     );
     expect(source).toContain("SUBAGENT_MAX_STEPS");
     expect(source).toContain("row.cost_limit_dollars");
@@ -90,6 +103,29 @@ describe("security validation subagent runtime contracts", () => {
     expect(profiles).not.toMatch(
       /allowedToolNames:[\s\S]{0,500}"create_agent"/,
     );
+  });
+
+  it("charges free children to the parent run's frozen allowance window", () => {
+    const tools = read("lib/ai/tools/subagent-tools.ts");
+    const parent = read("trigger/agent-long.ts");
+    const child = read("trigger/subagent.ts");
+    // New and continued children both receive the parent's week.
+    expect(tools.match(/freeAllowance: config\.freeAllowance/g)).toHaveLength(
+      2,
+    );
+    expect(parent.match(/freeQuotaSubject,\s*freeAllowance,/g)).toHaveLength(2);
+    expect(child).toContain("parseFreeAllowancePolicy(payload.freeAllowance)");
+    // Every child gate and both cumulative settlements use that window.
+    expect(
+      child.match(
+        /freeQuotaSubject: row\.free_quota_subject,\s*freeAllowance,/g,
+      ),
+    ).toHaveLength(3);
+    expect(
+      child.match(
+        /recordFreeMonthlySubagentCost\([^)]*undefined,\s*freeAllowance,\s*\)/g,
+      ),
+    ).toHaveLength(2);
   });
 
   it("starts asynchronously, waits durably, and scopes the browser token to the owned child run", () => {
@@ -162,14 +198,31 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
-  it("inherits the parent's model and promotes one-way for image results", () => {
+  it("routes subagent models with complexity and tier forwarding and promotes one-way for image results", () => {
     const tools = read("lib/ai/tools/subagent-tools.ts");
     const child = read("trigger/subagent.ts");
-    expect(tools).toContain("selectedModel: resolveInitialSubagentModel");
+    const parent = read("trigger/agent-long.ts");
+    expect(tools).toContain("resolveInitialSubagentModel({");
+    expect(tools).toContain("resolveInitialSubagentModelOverride(");
     expect(tools).toContain("parentModel: config.parentModel");
-    expect(read("trigger/agent-long.ts")).toContain(
-      "parentModel: selectedModel,",
+    expect(tools).toContain("parentSelectedModel: config.parentSelectedModel");
+    expect(tools).toContain("complexity: parsed.complexity");
+    expect(tools).toContain(
+      "selectedModelOverride: resolvedSubagentModelOverride",
     );
+    expect(parent).toContain("parentModel: parentSubagentModel,");
+    expect(parent).toContain(
+      "parentSelectedModel: parentSubagentSelectedModel,",
+    );
+    expect(parent).toContain("activeAbliteratedExperiment.baselineModel");
+    expect(tools).toContain("billingPolicy: config.billingPolicy");
+    expect(parent).toMatch(
+      /billingPolicy:\s*subagentBillingPolicyFromParent\(extraUsageConfig\)/,
+    );
+    expect(child).toMatch(/applySubagentBillingPolicy\(\s*billingPolicy,/);
+    expect(child).toContain("row.selected_model_override");
+    expect(child).toContain("selectedModelOverride,");
+    expect(child).toContain("selectedModel: selectedModelOverride,");
     expect(child).toContain("toolResultsContainImageViewResult");
     expect(child).toContain("resolveSubagentModelForImageToolResults");
     expect(child).toContain("getGuardedLanguageModel(");
@@ -382,6 +435,70 @@ describe("security validation subagent runtime contracts", () => {
     expect(markerContext).not.toMatch(/user_id|userId/);
     expect(markerContext).toContain(
       "triggerUsage.getCurrent().compute.attempt.durationMs",
+    );
+  });
+
+  it("samples memory from runtime start until the runtime finally stops it", () => {
+    const source = read("trigger/subagent.ts");
+    // Created right before the runtime try, so its finally always disposes it.
+    expect(
+      /const memoryCheckpoints = createSubagentMemoryCheckpoints\(\{[\s\S]*?readState: \(\) => readHardCapState\(\),[\s\S]*?\}\);\s+try \{\s+runtimeStage = "authorization";/.test(
+        source,
+      ),
+    ).toBe(true);
+    expectMarkerOrder(
+      source,
+      "readHardCapState = () => {",
+      "const memoryCheckpoints = createSubagentMemoryCheckpoints({",
+    );
+    expect(source).toMatch(
+      /\} finally \{\s+hardCapMarker\.dispose\(\);\s+memoryCheckpoints\.dispose\(\);\s+\}/,
+    );
+  });
+
+  it("labels each outer generation await where it starts and clears stale labels", () => {
+    const source = read("trigger/subagent.ts");
+    // The cap snapshot reports this label, so it must be assigned right before
+    // the await it names (or, for the drain, where execute stops awaiting).
+    const labelBeforeAwait: Record<SubagentGenerationWaitPhase, RegExp> = {
+      result_recovery:
+        /generationWaitPhase = "result_recovery";\s*if \(!\(await beginStructuredResultRecovery\("missing_result"\)\)\)/,
+      preparing_stream:
+        /generationWaitPhase = "preparing_stream";\s*const generation = streamText\(\{[\s\S]{0,400}?system: buildSystemPrompt\(\s*await getSystemPrompt\(\),/,
+      structured_stream:
+        /generationWaitPhase = "structured_stream";\s*await generation\.consumeStream\(\);/,
+      structured_output:
+        /generationWaitPhase = "structured_output";\s*const recoveredResult = await generation\.output;/,
+      ui_stream:
+        /generationWaitPhase = "ui_stream";\s*try \{\s*await pipeSubagentUiMessageStream\(/,
+      response:
+        /generationWaitPhase = "response";\s*try \{\s*const response = await generation\.response;/,
+      response_recovery:
+        /generationWaitPhase = "response_recovery";\s*const partialMessages = await convertToModelMessages\(/,
+      stream_drain:
+        /generationWaitPhase = "stream_drain";\s*\} catch \(error\) \{\s*generationWaitPhase = "stream_drain";\s*runtimeFailure = error;/,
+    };
+    expect(Object.keys(labelBeforeAwait).sort()).toEqual(
+      [...SUBAGENT_GENERATION_WAIT_PHASES].sort(),
+    );
+    for (const pattern of Object.values(labelBeforeAwait)) {
+      expect(source).toMatch(pattern);
+    }
+    expect(source).toMatch(
+      /generationWaitPhase = "result_recovery";\s*await beginStructuredResultRecovery\("reserved_step_budget"\);/,
+    );
+    // Retry bookkeeping and delays after a response are not a named wait.
+    expect(source).toMatch(
+      /modelContext\.finishAttempt\(\{ partialMessages \}\);\s*\}\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /await waitForAgentUiStream\([^;]*\);\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /return \{ subagentId: row\.subagent_id, status: "completed" \};\s*\} catch \(error\) \{\s*generationWaitPhase = undefined;/,
+    );
+    expect(source).toMatch(
+      /readHardCapState = \(\) => \{[^}]*generationWaitPhase,\s*resultAccepted: resultValue !== undefined,/,
     );
   });
 

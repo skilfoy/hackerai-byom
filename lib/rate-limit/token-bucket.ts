@@ -1,4 +1,5 @@
 import {
+  INFERENCE_CYBER_FALLBACK_MODEL_ID,
   INFERENCE_CYBER_MODEL_ID,
   INFERENCE_CYBER_MODEL_KEY,
   INFERENCE_CYBER_PRICING,
@@ -7,6 +8,8 @@ import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { isByomBillingModel } from "@/lib/ai/byom";
 import { randomUUID } from "node:crypto";
@@ -16,12 +19,16 @@ import {
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "@/lib/experiments/max-ergo-keys";
+import { mergeIncludedDebits } from "./included-debit";
 import { limitPaidBucket } from "./paid-bucket";
 import { ChatSDKError } from "@/lib/errors";
 import type {
   SubscriptionTier,
   RateLimitInfo,
   ExtraUsageConfig,
+  IncludedUsageDebit,
+  ExtraUsageDebit,
+  ExtraUsageRefundAllocation,
 } from "@/types";
 import { createRedisClient, formatTimeRemaining } from "./redis";
 import {
@@ -38,6 +45,7 @@ import {
 } from "@/lib/limit-pressure";
 import { isUserRateLimitKey } from "./key-cleanup";
 import {
+  getMaxMonthlyCredits,
   MONTHLY_CREDITS,
   NORMAL_USAGE_MULTIPLIER,
   POINTS_PER_DOLLAR,
@@ -47,11 +55,13 @@ import {
 
 export { isUserRateLimitKey } from "./key-cleanup";
 export {
+  getMaxMonthlyCredits,
   NORMAL_USAGE_MULTIPLIER,
   POINTS_PER_DOLLAR,
   EXTRA_USAGE_REQUEST_MULTIPLIER,
   includedPointsToExtraUsagePoints,
   extraUsagePointsToIncludedPoints,
+  usesCanonicalTokenBilling,
 } from "./usage-pricing";
 
 // =============================================================================
@@ -84,8 +94,9 @@ const GROK_4_6_LONG_CONTEXT_PRICING: ModelPricing = {
   cacheWrite: 4.0,
 };
 const GROK_4_6_LONG_CONTEXT_PROMPT_TOKENS = 200_000;
-// Amazon Bedrock US rate, the higher of Ergo's Bedrock endpoints, as a
-// ceiling. Provider-reported actual costs remain authoritative.
+// Amazon Bedrock US rate, used as Ergo 1.0's canonical billing rate card and
+// fallback estimate. Observed COGS measurement still records actual upstream
+// provider invoices separately.
 const ERGO_1_PRICING: ModelPricing = {
   input: 1.1,
   output: 3.3,
@@ -149,21 +160,19 @@ const DEEPSEEK_V4_1_FLASH_PRICING: ModelPricing = {
   cacheRead: 0.006,
   cacheWrite: 0.3,
 };
-const KIMI_K3_PRICING: ModelPricing = {
-  input: 3.0,
-  output: 15.0,
-  cacheRead: 0.3,
-  cacheWrite: 3.0,
-};
 
 /** Model pricing: $/1M tokens per model, including provider cache rates. */
 const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   default: DEFAULT_PRICING,
-  // Snapshot peak ceiling; provider-reported actual costs remain authoritative.
+  // Canonical billing rate card for multi-provider DeepSeek V4.1 Flash routes;
+  // observed COGS measurement still records actual provider invoices separately.
   [DEEPSEEK_1017_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
+  [DEEPSEEK_1214_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
+  [DEEPSEEK_1214_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [INFERENCE_CYBER_MODEL_ID]: INFERENCE_CYBER_PRICING,
+  [INFERENCE_CYBER_FALLBACK_MODEL_ID]: INFERENCE_CYBER_PRICING,
   [INFERENCE_CYBER_MODEL_KEY]: INFERENCE_CYBER_PRICING,
   // Grok 4.6 shares the $2/$6 base rate, with a 2x tier from 200k prompt
   // tokens handled by getModelPricing when the input size is available.
@@ -191,8 +200,6 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   "model-glm-5.3-flash": GLM_5_3_FLASH_PRICING,
   "model-glm-5.3-flash-pro": GLM_5_3_FLASH_PRICING,
   "model-glm-5.3-flash-agent": GLM_5_3_FLASH_PRICING,
-  // OpenRouter rates: $3.00 in / $15.00 out / $0.30 cached input per 1M tokens.
-  "model-kimi-k3": KIMI_K3_PRICING,
   // Provider response ids can reach accounting before local-key normalization.
   // Historical Grok 4.5 responses retain their original flat pricing.
   "x-ai/grok-4.5": GROK_4_6_BASE_PRICING,
@@ -213,8 +220,6 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   "z-ai/glm-5.3": GLM_5_3_PRICING,
   "z-ai/glm-5.3-20260816": GLM_5_3_PRICING,
   "z-ai/glm-5.3-flash": GLM_5_3_FLASH_PRICING,
-  "moonshotai/kimi-k3": KIMI_K3_PRICING,
-  "moonshotai/kimi-k3-20260715": KIMI_K3_PRICING,
 };
 
 const GROK_4_6_MODEL_IDS = new Set([
@@ -295,8 +300,10 @@ export interface UsageDeductionResult {
   usageDeductionOutcomeUnknown?: boolean;
   /** Points deducted from the paid plan's included-usage bucket. */
   includedPointsDeducted: number;
+  includedUsageDebit?: IncludedUsageDebit;
   /** Stored points deducted from the prepaid Extra Usage balance. */
   extraUsagePointsDeducted: number;
+  extraUsageDebits?: readonly ExtraUsageDebit[];
   /** Uncovered cost expressed in included-usage pricing points. */
   uncoveredPoints: number;
   usageDeductionFailed: boolean;
@@ -360,6 +367,7 @@ type MonthlyLimiter = {
       reset: number;
       success?: boolean;
       deducted?: number;
+      includedUsageDebit?: IncludedUsageDebit;
     }>;
   };
   key: string;
@@ -373,7 +381,7 @@ const deductAdditionalUsagePoints = async ({
   extraUsageConfig,
   organizationId,
   usageSettlementId,
-  settlementOperationId,
+  settlementOperationId = randomUUID(),
 }: {
   monthly: MonthlyLimiter;
   userId: string;
@@ -420,6 +428,7 @@ const deductAdditionalUsagePoints = async ({
       );
   const fromBucket = Math.min(normalizedAdditionalCost, available);
   let includedDeducted = 0;
+  let includedUsageDebit: IncludedUsageDebit | undefined;
 
   if (fromBucket > 0) {
     const bucketResult = await monthly.limiter.limit(monthly.key, {
@@ -428,6 +437,7 @@ const deductAdditionalUsagePoints = async ({
     });
     // A concurrent request may have spent part of the peeked balance. Consume
     // what remains atomically before charging the uncovered cost to Extra Usage.
+    includedUsageDebit = bucketResult.includedUsageDebit;
     includedDeducted =
       bucketResult.deducted ??
       (bucketResult.success !== false ? fromBucket : 0);
@@ -454,13 +464,13 @@ const deductAdditionalUsagePoints = async ({
                 userId,
                 extraUsagePointsToDeduct,
                 usageSettlementId,
-                ...(settlementOperationId ? [settlementOperationId] : []),
+                settlementOperationId,
               )
             : await deductFromBalance(
                 userId,
                 extraUsagePointsToDeduct,
                 usageSettlementId,
-                ...(settlementOperationId ? [settlementOperationId] : []),
+                settlementOperationId,
               );
         } catch (error) {
           console.error("Failed to deduct extra usage delta:", error);
@@ -484,12 +494,23 @@ const deductAdditionalUsagePoints = async ({
     }
   }
 
-  return buildDeltaResult(
-    includedDeducted,
-    extraUsageDeducted,
-    failureReason,
-    outcomeUnknown,
-  );
+  return {
+    ...buildDeltaResult(
+      includedDeducted,
+      extraUsageDeducted,
+      failureReason,
+      outcomeUnknown,
+    ),
+    ...(includedUsageDebit && { includedUsageDebit }),
+    ...(extraUsageDeducted > 0 && {
+      extraUsageDebits: [
+        {
+          operationId: settlementOperationId,
+          remainingPoints: extraUsageDeducted,
+        },
+      ],
+    }),
+  };
 };
 
 const scanRedisKeys = async (
@@ -642,11 +663,14 @@ export const getMonthlyBucketKey = (userId: string, tier: SubscriptionTier) =>
   `usage:monthly:${userId}:${tier}`;
 
 const normalizeCycleAllocation = (
+  defaultAllocation: number,
   tierMax: number,
   requestedAllocation?: number,
 ): number => {
   const normalized = finiteNonNegativePoints(requestedAllocation);
-  return normalized === null ? tierMax : Math.min(tierMax, normalized);
+  return normalized === null
+    ? defaultAllocation
+    : Math.min(tierMax, normalized);
 };
 
 const getStoredCycleAllocation = async (
@@ -682,9 +706,10 @@ local key = KEYS[1]
 local requestedAllocation = tonumber(ARGV[1])
 local tierMax = tonumber(ARGV[2])
 local targetRefilledAt = tonumber(ARGV[3])
+local defaultAllocation = tonumber(ARGV[4]) or tierMax
 
-local currentTokens = tonumber(redis.call("HGET", key, "tokens")) or tierMax
-local previousAllocation = tonumber(redis.call("HGET", key, "cycleAllocation")) or tierMax
+local currentTokens = tonumber(redis.call("HGET", key, "tokens")) or defaultAllocation
+local previousAllocation = tonumber(redis.call("HGET", key, "cycleAllocation")) or defaultAllocation
 local targetAllocation = math.min(previousAllocation, requestedAllocation)
 local previousRemaining = math.max(0, math.min(previousAllocation, currentTokens))
 local previousOffset = tonumber(redis.call("HGET", key, "tierChangeConsumedOffset")) or 0
@@ -733,6 +758,7 @@ local nowMs = tonumber(ARGV[3])
 local expireSeconds = tonumber(ARGV[4])
 local subscriptionId = ARGV[5]
 local invoiceId = ARGV[6]
+local defaultAllocation = tonumber(ARGV[7]) or tierMax
 
 local existingTransitionType = redis.call("HGET", bucketKey, "billingTransitionType")
 local existingTransitionAtMs = tonumber(redis.call("HGET", bucketKey, "billingTransitionAtMs"))
@@ -755,7 +781,7 @@ end
 local bucketExists = redis.call("EXISTS", bucketKey) == 1
 local allocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
 if not allocation then
-  allocation = bucketExists and tierMax or 0
+  allocation = bucketExists and defaultAllocation or 0
 end
 allocation = math.max(0, math.min(tierMax, allocation))
 local remaining = math.max(0, math.min(allocation, currentTokens))
@@ -873,6 +899,7 @@ local replacedPeriodEndMs = tonumber(ARGV[4])
 local interval = tonumber(ARGV[5])
 local nextAllocation = tonumber(ARGV[6])
 local tierMax = tonumber(ARGV[7])
+local defaultAllocation = tonumber(ARGV[8]) or tierMax
 
 local function recordPaidTransition()
   redis.call(
@@ -921,6 +948,7 @@ end
 
 if periodEnd ~= replacedPeriodEndMs then
   local startedAt = tonumber(redis.call("HGET", bucketKey, "cycleStartedAt"))
+  local storedTierMax = tonumber(redis.call("HGET", bucketKey, "cycleTierMax"))
   local migrated = migrationReceiptKey
     and redis.call("EXISTS", migrationReceiptKey) == 1
     and not transitionType
@@ -928,7 +956,7 @@ if periodEnd ~= replacedPeriodEndMs then
     and not existingInvoiceId
     and not existingTransitionAtMs
     and redis.call("HEXISTS", bucketKey, "tierChangeConsumedOffset") == 1
-    and tonumber(redis.call("HGET", bucketKey, "cycleTierMax")) == tierMax
+    and (storedTierMax == tierMax or storedTierMax == defaultAllocation)
     and startedAt
     and startedAt <= transitionAtMs
     and startedAt < periodEnd
@@ -998,9 +1026,11 @@ const createRateLimiter = (
   subscription: SubscriptionTier,
 ) => {
   const { monthly: monthlyLimit } = getBudgetLimits(subscription);
+  const maxMonthlyLimit = getMaxMonthlyCredits(subscription);
 
   return {
     monthlyLimit,
+    maxMonthlyLimit,
     monthly: {
       limiter: {
         limit: (
@@ -1014,6 +1044,7 @@ const createRateLimiter = (
             options?.rate ?? 1,
             Date.now(),
             options?.allowPartial ?? false,
+            maxMonthlyLimit,
           ),
       },
       key: `${userId}:${subscription}`,
@@ -1064,7 +1095,7 @@ export const checkTokenBucketLimit = async (
       organizationId &&
       !(await redis.exists(getMonthlyBucketKey(userId, "team")));
 
-    const { monthly, monthlyLimit } = createRateLimiter(
+    const { monthly, monthlyLimit, maxMonthlyLimit } = createRateLimiter(
       redis,
       userId,
       subscription,
@@ -1142,7 +1173,11 @@ export const checkTokenBucketLimit = async (
 
     // Helper to build RateLimitInfo from a limiter result
     const buildResult = (
-      result: { remaining: number; reset: number },
+      result: {
+        remaining: number;
+        reset: number;
+        includedUsageDebit?: IncludedUsageDebit;
+      },
       pointsDeducted: number,
       extraUsagePointsDeducted?: number,
       extraUsageAdmissionOperationId?: string,
@@ -1156,10 +1191,22 @@ export const checkTokenBucketLimit = async (
         resetTime: new Date(result.reset),
       },
       pointsDeducted,
+      ...(result.includedUsageDebit && {
+        includedUsageDebit: result.includedUsageDebit,
+      }),
       ...(extraUsageAdmissionOperationId && { extraUsageAdmissionOperationId }),
       ...(extraUsagePointsDeducted !== undefined && {
         extraUsagePointsDeducted,
       }),
+      ...(extraUsageAdmissionOperationId &&
+        extraUsagePointsDeducted && {
+          extraUsageDebits: [
+            {
+              operationId: extraUsageAdmissionOperationId,
+              remainingPoints: extraUsagePointsDeducted,
+            },
+          ],
+        }),
     });
 
     // Initialize a new seat and transfer its debt in one transaction before
@@ -1176,7 +1223,7 @@ export const checkTokenBucketLimit = async (
     const enforcedCycleAllocation = await enforceStoredCycleAllocation(
       redis,
       monthlyStorageKey,
-      monthlyLimit,
+      maxMonthlyLimit,
     );
     if (enforcedCycleAllocation) {
       effectiveMonthlyLimit = enforcedCycleAllocation.allocation;
@@ -1241,15 +1288,18 @@ export const checkTokenBucketLimit = async (
 
           if (!monthlyResult.success) {
             try {
-              if (isTeamPool) {
-                await refundToTeamBalance(
-                  organizationId!,
-                  userId,
-                  extraUsageShortfall,
-                );
-              } else {
-                await refundToBalance(userId, extraUsageShortfall);
-              }
+              await refundExtraUsage(
+                userId,
+                subscription,
+                extraUsageShortfall,
+                organizationId,
+                [
+                  {
+                    operationId: admissionOperationId,
+                    remainingPoints: extraUsageShortfall,
+                  },
+                ],
+              );
             } catch (refundError) {
               console.error(
                 "[checkTokenBucketLimit] Failed to refund extra usage after bucket debit failed:",
@@ -1471,7 +1521,10 @@ export const deductUsage = async (
   organizationId?: string,
   initialDeduction?: Pick<
     RateLimitInfo,
-    "pointsDeducted" | "extraUsagePointsDeducted"
+    | "pointsDeducted"
+    | "includedUsageDebit"
+    | "extraUsagePointsDeducted"
+    | "extraUsageDebits"
   > & { usageDeductionOutcomeUnknown?: boolean },
   actualModelName?: string,
   usageSettlementId?: string,
@@ -1526,6 +1579,8 @@ export const deductUsage = async (
     const initialExtraUsagePoints = nonNegativePoints(
       initialDeduction?.extraUsagePointsDeducted,
     );
+    let includedUsageDebit = initialDeduction?.includedUsageDebit;
+    let extraUsageDebits = initialDeduction?.extraUsageDebits;
     const buildDeductionResult = (
       includedDeltaPoints: number = 0,
       extraUsageDeltaPoints: number = 0,
@@ -1544,6 +1599,8 @@ export const deductUsage = async (
           nonNegativePoints(extraUsageDeltaPoints) -
           nonNegativePoints(extraUsageRefundPoints),
       ),
+      ...(includedUsageDebit && { includedUsageDebit }),
+      ...(extraUsageDebits?.length && { extraUsageDebits }),
       uncoveredPoints: 0,
       usageDeductionFailed: false,
     });
@@ -1605,19 +1662,19 @@ export const deductUsage = async (
       );
 
       if (extraUsageRefundTarget > 0) {
-        const isTeamPool = subscription === "team" && !!organizationId;
-        const refundResult = isTeamPool
-          ? await refundToTeamBalance(
-              organizationId!,
-              userId,
-              extraUsageRefundTarget,
-            )
-          : await refundToBalance(userId, extraUsageRefundTarget);
+        const refundResult = await refundExtraUsage(
+          userId,
+          subscription,
+          extraUsageRefundTarget,
+          organizationId,
+          extraUsageDebits,
+        );
 
         if (!refundResult.success) {
           return lastKnownDeductionResult;
         }
 
+        extraUsageDebits = refundResult.remainingDebits;
         lastKnownDeductionResult = buildDeductionResult(
           0,
           0,
@@ -1641,12 +1698,21 @@ export const deductUsage = async (
           usageSettlementId
             ? `${usageSettlementId}:settlement-refund`
             : randomUUID(),
+          includedUsageDebit,
         );
-        if (!refunded) {
+        if (refunded === null) {
           return withFinalCoverage(
             lastKnownDeductionResult,
             "deduction_failed",
           );
+        }
+        if (includedUsageDebit) {
+          const remainingPoints =
+            includedUsageDebit.remainingPoints - includedRefundPoints;
+          includedUsageDebit =
+            remainingPoints > 0
+              ? { ...includedUsageDebit, remainingPoints }
+              : undefined;
         }
         lastKnownDeductionResult = buildDeductionResult(
           0,
@@ -1676,6 +1742,16 @@ export const deductUsage = async (
         ? `wallet-v1:${usageSettlementId}:final`
         : undefined,
     });
+    includedUsageDebit = mergeIncludedDebits(
+      includedUsageDebit,
+      deltaResult.includedUsageDebit,
+    );
+    if (deltaResult.extraUsageDebits) {
+      extraUsageDebits = [
+        ...(extraUsageDebits ?? []),
+        ...deltaResult.extraUsageDebits,
+      ];
+    }
     lastKnownDeductionResult = buildDeductionResult(
       deltaResult.includedPointsDeducted,
       deltaResult.extraUsagePointsDeducted,
@@ -1705,6 +1781,11 @@ local pointsToRefund = tonumber(ARGV[2])
 local defaultLimit = tonumber(ARGV[3])
 
 local currentTokens = tonumber(redis.call("HGET", bucketKey, "tokens") or "0")
+-- A closed allowance is settled without crediting the replacement bucket.
+-- A missing owner cannot authorize a refund or recreate a removed bucket.
+if not ARGV[4] or redis.call("HGET", bucketKey, "debitCycleId") ~= ARGV[4] then
+  return {2, currentTokens}
+end
 if redis.call("HEXISTS", bucketKey, refundField) == 1 then
   return {0, currentTokens}
 end
@@ -1721,25 +1802,28 @@ const refundBucketTokens = async (
   subscription: SubscriptionTier,
   pointsToRefund: number,
   refundId: string,
-): Promise<boolean> => {
-  if (pointsToRefund <= 0) return true;
+  debit?: IncludedUsageDebit,
+): Promise<number | null> => {
+  if (!debit) return 0;
+  const refundable = Math.min(pointsToRefund, debit.remainingPoints);
+  if (refundable <= 0) return 0;
 
   const redis = createRedisClient();
-  if (!redis) return false;
+  if (!redis) return null;
 
   const { monthly: monthlyLimit } = getBudgetLimits(subscription);
   const monthlyKey = getMonthlyBucketKey(userId, subscription);
 
   try {
-    await redis.eval(
+    const [outcome] = await redis.eval<(string | number)[], [number, number]>(
       REFUND_BUCKET_TOKENS_SCRIPT,
       [monthlyKey],
-      [`usage-refund:${refundId}`, pointsToRefund, monthlyLimit],
+      [`usage-refund:${refundId}`, refundable, monthlyLimit, debit.cycleId],
     );
-    return true;
+    return outcome === 2 ? 0 : refundable;
   } catch (error) {
     console.error("Failed to refund bucket tokens:", error);
-    return false;
+    return null;
   }
 };
 
@@ -1778,7 +1862,8 @@ export const freezeRateLimitBucketForDelinquency = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const tierMax = MONTHLY_CREDITS[subscription] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[subscription] ?? 0;
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(
       `Cannot freeze a delinquency bucket for tier "${subscription}"`,
@@ -1792,7 +1877,7 @@ export const freezeRateLimitBucketForDelinquency = async (
       : nowMs;
   const [outcomeCode, remainingPoints, previousAllocationPoints] =
     await redis.eval<
-      [number, number, number, number, string, string],
+      [number, number, number, number, string, string, number],
       [number, number, number]
     >(
       FREEZE_DELINQUENT_BUCKET_SCRIPT,
@@ -1804,6 +1889,7 @@ export const freezeRateLimitBucketForDelinquency = async (
         BILLING_CREDIT_STATE_TTL_SECONDS,
         transition.subscriptionId,
         transition.invoiceId,
+        defaultAllocation,
       ],
     );
 
@@ -1836,12 +1922,14 @@ export const resetRateLimitBucketAfterPayment = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const tierMax = MONTHLY_CREDITS[subscription] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[subscription] ?? 0;
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(`Cannot reset a paid bucket for tier "${subscription}"`);
   }
 
   const cycleAllocation = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     cycleAllocationPoints,
   );
@@ -1949,7 +2037,8 @@ export const restoreAnnualAllowanceSchedule = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const tierMax = MONTHLY_CREDITS[subscription] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[subscription] ?? 0;
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(
       `Cannot restore an annual allowance for tier "${subscription}"`,
@@ -1966,7 +2055,7 @@ export const restoreAnnualAllowanceSchedule = async (
   }
 
   const outcome = await redis.eval<
-    [string, string, number, number, number, number, number],
+    [string, string, number, number, number, number, number, number],
     string
   >(
     RESTORE_ANNUAL_ALLOWANCE_SCHEDULE_SCRIPT,
@@ -1987,8 +2076,13 @@ export const restoreAnnualAllowanceSchedule = async (
       Math.floor(occurredAtMs),
       replacedPeriodEndMs,
       THIRTY_DAYS_SECONDS * 1000,
-      normalizeCycleAllocation(tierMax, transition.cycleAllocationPoints),
+      normalizeCycleAllocation(
+        defaultAllocation,
+        tierMax,
+        transition.cycleAllocationPoints,
+      ),
       tierMax,
+      defaultAllocation,
     ],
   );
   if (!ANNUAL_ALLOWANCE_SCHEDULE_OUTCOMES.has(outcome)) {
@@ -2019,12 +2113,14 @@ export const capCurrentCycleAllocation = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const { monthly: tierMax } = getBudgetLimits(subscription);
+  const { monthly: defaultAllocation } = getBudgetLimits(subscription);
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(`Cannot set a cycle allocation for tier "${subscription}"`);
   }
 
   const requestedTargetAllocation = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     requestedAllocation,
   );
@@ -2055,8 +2151,8 @@ export const capCurrentCycleAllocation = async (
     }
     return {
       created: true,
-      previousAllocation: tierMax,
-      previousRemaining: tierMax,
+      previousAllocation: defaultAllocation,
+      previousRemaining: defaultAllocation,
       targetAllocation: requestedTargetAllocation,
       targetRemaining: requestedTargetAllocation,
       pointsRemoved: 0,
@@ -2079,12 +2175,12 @@ export const capCurrentCycleAllocation = async (
     targetRemaining,
     pointsRemoved,
   ] = await redis.eval<
-    [number, number, number],
+    [number, number, number, number],
     [number, number, number, number, number]
   >(
     CAP_CYCLE_ALLOCATION_SCRIPT,
     [monthlyKey],
-    [requestedTargetAllocation, tierMax, targetRefilledAt],
+    [requestedTargetAllocation, tierMax, targetRefilledAt, defaultAllocation],
   );
   if (!periodEndSeconds) {
     await redis.expire(
@@ -2243,6 +2339,9 @@ local ttlSeconds = tonumber(ARGV[4])
 local subscriptionId = ARGV[5]
 local targetTier = ARGV[6]
 local transitionId = ARGV[7]
+local oldDefaultAllocation = tonumber(ARGV[8]) or oldCycleMax
+local oldTierMax = tonumber(ARGV[9]) or oldCycleMax
+if oldTierMax < oldCycleMax then oldTierMax = oldCycleMax end
 
 if redis.call("EXISTS", completedKey) == 1 then
   redis.call("DEL", bucketKey)
@@ -2255,9 +2354,17 @@ if existing then
   return existing
 end
 
-local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or oldCycleMax
-local allocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation")) or oldCycleMax
-allocation = math.max(0, math.min(oldCycleMax, allocation))
+-- Legacy buckets without an explicit cycleAllocation were provisioned at the
+-- fail-closed tier default ($25 for Pro), never at a higher price variant ($29).
+-- An explicitly stored allocation (for example a $29 cycle held after a switch
+-- to annual before its first refill) stays bounded by the tier ceiling so
+-- already-consumed points are not under-counted.
+local missingAllocation = math.min(oldCycleMax, oldDefaultAllocation)
+local storedAllocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
+local allocation = storedAllocation
+  and math.max(0, math.min(oldTierMax, storedAllocation))
+  or math.max(0, missingAllocation)
+local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or allocation
 local remaining = math.max(0, math.min(allocation, tokens))
 local consumedOffset = tonumber(redis.call("HGET", bucketKey, "tierChangeConsumedOffset")) or 0
 local state = cjson.encode({
@@ -2342,6 +2449,7 @@ local expireSeconds = tonumber(ARGV[7])
 local completedTtlSeconds = tonumber(ARGV[8])
 local periodEndMs = tonumber(ARGV[9])
 local carriedConsumed = tonumber(ARGV[10])
+local defaultAllocation = tonumber(ARGV[11]) or tierMax
 
 if redis.call("GET", claimKey) ~= expectedClaim then
   return {0, 0}
@@ -2357,7 +2465,7 @@ local existingAllocation = redis.call("HGET", bucketKey, "cycleAllocation")
 local remaining = desiredRemaining
 local provisionalConsumed = 0
 if existingTokens and not existingAllocation then
-  provisionalConsumed = math.max(0, tierMax - existingTokens)
+  provisionalConsumed = math.max(0, defaultAllocation - existingTokens)
   remaining = math.max(0, desiredRemaining - provisionalConsumed)
 end
 local consumedOffset = math.max(0, carriedConsumed + provisionalConsumed - (allocation - remaining))
@@ -2400,11 +2508,13 @@ export const stashTierChangeBucketState = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const oldTierMax = MONTHLY_CREDITS[oldTier] ?? 0;
+  const oldDefaultAllocation = MONTHLY_CREDITS[oldTier] ?? 0;
+  const oldTierMax = getMaxMonthlyCredits(oldTier);
   if (oldTierMax <= 0) {
     throw new Error(`Cannot migrate a bucket from tier "${oldTier}"`);
   }
   const oldCycleMax = normalizeCycleAllocation(
+    oldDefaultAllocation,
     oldTierMax,
     options.oldCycleAllocationPoints,
   );
@@ -2417,7 +2527,7 @@ export const stashTierChangeBucketState = async (
       : Date.now() + THIRTY_DAYS_MS;
   const stashKey = tierChangeStashKey(userId, options.identity.transitionId);
   const raw = await redis.eval<
-    [number, number, string, number, string, string, string],
+    [number, number, string, number, string, string, string, number, number],
     string | null
   >(
     STASH_TIER_CHANGE_BUCKET_SCRIPT,
@@ -2434,6 +2544,8 @@ export const stashTierChangeBucketState = async (
       options.identity.subscriptionId,
       options.identity.targetTier,
       options.identity.transitionId,
+      oldDefaultAllocation,
+      oldTierMax,
     ],
   );
 
@@ -2493,12 +2605,14 @@ const writeMonthlyBucketState = async (
   remainingCredits: number,
   periodEndSeconds?: number,
 ): Promise<void> => {
-  const tierMax = MONTHLY_CREDITS[tier] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[tier] ?? 0;
+  const tierMax = getMaxMonthlyCredits(tier);
   if (tierMax <= 0) {
     throw new Error(`Cannot initialize a bucket for tier "${tier}"`);
   }
 
   const normalizedAllocation = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     cycleAllocation,
   );
@@ -2580,8 +2694,10 @@ export const applyProratedTierChangeBucket = async (
   // Never let a delayed proration webhook overwrite a newer renewal bucket.
   if (storedResetAtMs > 0 && storedResetAtMs <= nowMs) return null;
 
-  const tierMax = MONTHLY_CREDITS[newTier] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[newTier] ?? 0;
+  const tierMax = getMaxMonthlyCredits(newTier);
   const newCycleMax = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     options.cycleAllocationPoints,
   );
@@ -2618,6 +2734,7 @@ export const applyProratedTierChangeBucket = async (
       number,
       number,
       number,
+      number,
     ],
     [number, number]
   >(
@@ -2641,6 +2758,7 @@ export const applyProratedTierChangeBucket = async (
         ? periodEndSeconds * 1000
         : 0,
       credits.consumedCredits,
+      defaultAllocation,
     ],
   );
   if (applied !== 1) return null;
@@ -2674,10 +2792,15 @@ export const initProratedBucket = async (
   const redis = createRedisClient();
   if (!redis) return;
 
-  const newTierMax = MONTHLY_CREDITS[newTier] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[newTier] ?? 0;
+  const newTierMax = getMaxMonthlyCredits(newTier);
   if (newTierMax === 0) return;
 
-  const cycleMax = normalizeCycleAllocation(newTierMax, cycleAllocationPoints);
+  const cycleMax = normalizeCycleAllocation(
+    defaultAllocation,
+    newTierMax,
+    cycleAllocationPoints,
+  );
   const normalizedRatio = Number.isFinite(proratedRatio)
     ? Math.max(0, Math.min(1, proratedRatio))
     : 0;
@@ -2829,10 +2952,53 @@ export const applyTeamSeatDebt = async (
 // Refund
 // =============================================================================
 
-/**
- * Refund usage when a request fails after credits were deducted.
- * Refunds both token bucket credits and extra usage balance.
- */
+/** Return the newest deductions first, keeping the oldest held points for usage. */
+async function refundExtraUsage(
+  userId: string,
+  subscription: SubscriptionTier,
+  amountPoints: number,
+  organizationId: string | undefined,
+  debits: readonly ExtraUsageDebit[] | undefined,
+): Promise<{ success: boolean; remainingDebits?: readonly ExtraUsageDebit[] }> {
+  let allocations: ExtraUsageRefundAllocation[] | undefined;
+  const remainingDebits = debits && [...debits];
+  if (remainingDebits) {
+    allocations = [];
+    let unallocatedPoints = amountPoints;
+    while (unallocatedPoints > 0 && remainingDebits.length > 0) {
+      const debit = remainingDebits.pop()!;
+      const amount = Math.min(unallocatedPoints, debit.remainingPoints);
+      const remainingPoints = debit.remainingPoints - amount;
+      allocations.push({
+        operationId: debit.operationId,
+        amountPoints: amount,
+        remainingPoints,
+      });
+      if (remainingPoints > 0) {
+        remainingDebits.push({ ...debit, remainingPoints });
+      }
+      unallocatedPoints -= amount;
+    }
+    // The accounting state must cover the entire refund if debit tracking is on.
+    if (unallocatedPoints > 0) return { success: false };
+  }
+
+  const result =
+    subscription === "team" && organizationId
+      ? await refundToTeamBalance(
+          organizationId,
+          userId,
+          amountPoints,
+          ...(allocations ? [allocations] : []),
+        )
+      : await refundToBalance(
+          userId,
+          amountPoints,
+          ...(allocations ? [allocations] : []),
+        );
+  return { success: result.success, remainingDebits };
+}
+
 export type UsageRefundResult = {
   includedPointsRefunded: number;
   extraUsagePointsRefunded: number;
@@ -2840,6 +3006,10 @@ export type UsageRefundResult = {
   extraUsageRefundFailed: boolean;
 };
 
+/**
+ * Refund usage when a request fails after credits were deducted.
+ * Refunds both token bucket credits and extra usage balance.
+ */
 export const refundUsage = async (
   userId: string,
   subscription: SubscriptionTier,
@@ -2847,6 +3017,8 @@ export const refundUsage = async (
   extraUsagePointsDeducted: number,
   organizationId?: string,
   includedRefundId: string = randomUUID(),
+  extraUsageDebits?: readonly ExtraUsageDebit[],
+  includedUsageDebit?: IncludedUsageDebit,
 ): Promise<UsageRefundResult> => {
   const includedRefundPromise =
     pointsDeducted > 0
@@ -2855,18 +3027,18 @@ export const refundUsage = async (
           subscription,
           pointsDeducted,
           includedRefundId,
+          includedUsageDebit,
         )
-      : Promise.resolve(true);
+      : Promise.resolve(0);
   const extraUsageRefundPromise = (async () => {
     if (extraUsagePointsDeducted <= 0) return true;
-    const isTeamPool = subscription === "team" && !!organizationId;
-    const result = isTeamPool
-      ? await refundToTeamBalance(
-          organizationId!,
-          userId,
-          extraUsagePointsDeducted,
-        )
-      : await refundToBalance(userId, extraUsagePointsDeducted);
+    const result = await refundExtraUsage(
+      userId,
+      subscription,
+      extraUsagePointsDeducted,
+      organizationId,
+      extraUsageDebits,
+    );
     return result.success;
   })();
 
@@ -2876,9 +3048,9 @@ export const refundUsage = async (
   ]);
 
   return {
-    includedPointsRefunded: includedRefunded ? pointsDeducted : 0,
+    includedPointsRefunded: includedRefunded ?? 0,
     extraUsagePointsRefunded: extraUsageRefunded ? extraUsagePointsDeducted : 0,
-    includedRefundFailed: pointsDeducted > 0 && !includedRefunded,
+    includedRefundFailed: includedRefunded === null,
     extraUsageRefundFailed: extraUsagePointsDeducted > 0 && !extraUsageRefunded,
   };
 };

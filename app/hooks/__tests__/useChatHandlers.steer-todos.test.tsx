@@ -1,9 +1,28 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
+import { useState } from "react";
 import type { ChatMessage, QueuedMessage, QueueBehavior, Todo } from "@/types";
 import { fetchAgentLongStream } from "@/lib/chat/agent-long-transport";
 import { toast } from "sonner";
 import { AgentReplyConflictError } from "@/lib/chat/agent-user-wait";
+import {
+  GoalSubmissionUnconfirmedError,
+  RetestReminderRefusedError,
+} from "@/lib/chat/goal-submission";
 import { ConvexError } from "convex/values";
 
 jest.mock("@/lib/utils/client-token-validation", () => ({
@@ -19,13 +38,32 @@ jest.mock("@/lib/utils/client-token-validation", () => ({
 
 const mockCaptureAuthenticatedEvent = jest.fn();
 const mockCaptureCancellationEvent = jest.fn();
+const mockStableAnalyticsScope = Symbol("analytics-scope");
+let mockGetPermittedAnalyticsScope: () => symbol | null = () =>
+  mockStableAnalyticsScope;
 jest.mock("@/lib/analytics/client", () => ({
   getIdentifiedAnalyticsUserId: () => "test-user",
+  getPermittedAnalyticsScope: () => mockGetPermittedAnalyticsScope(),
   captureQueuedAuthenticatedEvent: (...args: unknown[]) =>
     mockCaptureCancellationEvent(...args),
   captureAuthenticatedEvent: (...args: unknown[]) =>
     mockCaptureAuthenticatedEvent(...args),
 }));
+
+// Delegates to the real committed provider state unless a test makes it throw.
+let mockProviderStateFailure: Error | undefined;
+jest.mock("@/lib/auth/convex-auth-diagnostics", () => {
+  const actual = jest.requireActual<
+    typeof import("@/lib/auth/convex-auth-diagnostics")
+  >("@/lib/auth/convex-auth-diagnostics");
+  return {
+    ...actual,
+    readConvexAuthProviderState: () => {
+      if (mockProviderStateFailure) throw mockProviderStateFailure;
+      return actual.readConvexAuthProviderState();
+    },
+  };
+});
 
 const mockCancelDesktopRunLocally = jest.fn(
   async (_chatId: string, _runId: string) => undefined,
@@ -66,6 +104,7 @@ const mockStop = jest.fn();
 const mockSetMessages = jest.fn();
 const mockSetTodos = jest.fn();
 const mockClearInput = jest.fn();
+const mockSetChatMode = jest.fn();
 const mockClearUploadedFiles = jest.fn();
 const mockResetAutoContinueCount = jest.fn();
 let mockInput = "";
@@ -129,6 +168,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     uploadedFiles: mockUploadedFiles,
     getUploadedFiles: () => mockUploadedFiles,
     chatMode: mockChatMode,
+    setChatMode: mockSetChatMode,
     clearInput: mockClearInput,
     clearUploadedFiles: mockClearUploadedFiles,
     todos: mockCurrentTodos,
@@ -145,7 +185,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     agentSteeringEnabled: mockAgentSteeringEnabled,
     sandboxPreference: mockSandboxPreference,
     agentPermissionMode: mockAgentPermissionMode,
-    selectedModel: "hackerai-standard",
+    selectedModel: "hackerai-fast",
     sidebarOpen: false,
     sidebarContent: null,
     openSidebar: jest.fn(),
@@ -978,7 +1018,7 @@ describe("useChatHandlers steer todo handoff", () => {
   };
 
   it("finishes summarizing before Send now cancels and sends exactly once", async () => {
-    const { result, rerender, isSendingNowRef } = renderSummarySteer();
+    const { result, rerender } = renderSummarySteer();
     await act(async () => result.current.handleSendNow("queued-1"));
     expect(result.current.hasPendingSummarySteer).toBe(true);
     expect(mockStop).not.toHaveBeenCalled();
@@ -1189,7 +1229,7 @@ describe("useChatHandlers steer todo handoff", () => {
         settings: {
           agentPermissionMode: "full_access",
           sandboxPreference: "e2b",
-          selectedModel: "hackerai-standard",
+          selectedModel: "hackerai-fast",
         },
       });
       // The submission carries the steer's ID so its read can be joined.
@@ -2539,7 +2579,9 @@ describe("useChatHandlers steer todo handoff", () => {
       );
       expect(mockSendMessage).toHaveBeenCalledWith(
         expect.objectContaining({ text: "Change direction" }),
-        expect.objectContaining({ body: expect.objectContaining({ todos }) }),
+        expect.objectContaining({
+          body: expect.not.objectContaining({ todos: expect.anything() }),
+        }),
       );
     },
   );
@@ -2572,9 +2614,10 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(mockSendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ metadata: { isAutoContinue: true } }),
       expect.objectContaining({
-        body: expect.objectContaining({ todos, isAutoContinue: true }),
+        body: expect.objectContaining({ isAutoContinue: true }),
       }),
     );
+    expect(mockSendMessage.mock.calls[0][1].body).not.toHaveProperty("todos");
   });
 
   it("queues a manual message while an automatic continuation is submitted", async () => {
@@ -2720,11 +2763,11 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(regenerate).toHaveBeenCalledWith(
       expect.objectContaining({
         body: expect.objectContaining({
-          todos: [],
           regenerate: true,
         }),
       }),
     );
+    expect(regenerate.mock.calls[0][0].body).not.toHaveProperty("todos");
   });
 
   it.each(["achieved", "paused", "settling", "cleared", "stale"])(
@@ -3429,6 +3472,459 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(mockClearInput).not.toHaveBeenCalled();
     },
   );
+  describe("a prepared retest reminder", () => {
+    const RETEST = "Retest this saved finding against the authorized target.";
+    const sendReminder = async (result: {
+      current: ReturnType<typeof useChatHandlers>;
+    }) => {
+      let sent: boolean | undefined;
+      await act(async () => {
+        sent = await result.current.handleSendRetestReminder(RETEST);
+      });
+      return sent;
+    };
+    // The task's admission-aware sender; the plain sender must stay unused.
+    const mockAdmittedSend = jest.fn(
+      async (..._args: unknown[]): Promise<void> => undefined,
+    );
+    const RETEST_WORDING = {
+      busy: "Another request is starting in this task. Try again in a moment.",
+      failed: "Nothing was sent. Try again.",
+    };
+    const renderReminder = (
+      goalState: string,
+      withAdmissionSender = true,
+      agentComputerSendDisabledReason?: string,
+      trackMode = false,
+    ) =>
+      renderHook(() => {
+        const [mode, setMode] = useState(mockChatMode);
+        if (trackMode) {
+          mockChatMode = mode;
+          mockSetChatMode.mockImplementation(setMode);
+        }
+        return useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          ...(withAdmissionSender && { sendAdmittedMessage: mockAdmittedSend }),
+          agentComputerSendDisabledReason,
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "ready",
+          goalState,
+          goalGeneration: 4,
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+        });
+      });
+    const sentEvents = () =>
+      mockCaptureCancellationEvent.mock.calls.filter(
+        ([call]: any) => call?.event === "finding_retest_reminder_sent",
+      );
+    /** The real card wired to the hook; resolves its Send button. */
+    const renderCard = (result: {
+      current: ReturnType<typeof useChatHandlers>;
+    }) => {
+      const { RetestReminderCard, RetestReminderSendContext } =
+        require("@/app/components/RetestReminderCard") as typeof import("@/app/components/RetestReminderCard");
+      // The card reads the experiment arm before it offers Send.
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          enabled: true,
+          chat_title: "Shop scan",
+          retests: [],
+          reminder_arm: "test",
+        }),
+      } as Response);
+      render(
+        <RetestReminderSendContext.Provider
+          value={(request) => result.current.handleSendRetestReminder(request)}
+        >
+          <RetestReminderCard
+            request={RETEST}
+            findingId="finding-1"
+            isLatest
+            ready
+          />
+        </RetestReminderSendContext.Provider>,
+      );
+      return screen.findByRole("button", { name: "Send retest request" });
+    };
+    beforeEach(() => {
+      mockAdmittedSend.mockReset();
+      mockAdmittedSend.mockResolvedValue(undefined);
+      mockMessageQueue = [];
+      // A goal read would succeed: the reminder must not make one.
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true, goal: savedBlockedGoal }),
+      } as Response);
+    });
+
+    it.each(["needs_input", "blocked"])(
+      "is sent as its own Agent turn and leaves a %s goal untouched",
+      async (goalState) => {
+        const { result } = renderReminder(goalState);
+
+        expect(await sendReminder(result)).toBe(true);
+
+        expect(mockAdmittedSend).toHaveBeenCalledTimes(1);
+        expect(mockAdmittedSend).toHaveBeenCalledWith(
+          expect.objectContaining({ text: RETEST }),
+          expect.objectContaining({
+            body: expect.not.objectContaining({ goal: expect.anything() }),
+          }),
+          "goal",
+          RETEST_WORDING,
+        );
+        expect(mockAdmittedSend).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            body: expect.objectContaining({
+              mode: "agent",
+              retestReminder: true,
+            }),
+          }),
+          "goal",
+          RETEST_WORDING,
+        );
+        // The goal was neither read to resume nor paused, stopped or cleared.
+        expect(global.fetch).not.toHaveBeenCalled();
+        // Only the admission-aware sender is used, with retest wording.
+        expect(mockSendMessage).not.toHaveBeenCalled();
+        expect(mockAdmittedSend.mock.calls[0][3]).toEqual(RETEST_WORDING);
+      },
+    );
+
+    it("is not read as a goal command", async () => {
+      const { result } = renderReminder("needs_input");
+      await act(async () => {
+        await result.current.handleSendRetestReminder("/goal resume");
+      });
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "/goal resume" }),
+        expect.objectContaining({
+          body: expect.not.objectContaining({ goal: expect.anything() }),
+        }),
+        "goal",
+        RETEST_WORDING,
+      );
+    });
+
+    it("leaves the reminder retryable while a queued send is being admitted", async () => {
+      mockChatMode = "ask";
+      mockMessageQueue = [
+        {
+          id: "queued-message",
+          text: "Queued fixture",
+          files: [],
+          timestamp: 1,
+          dispatching: true,
+        },
+      ];
+      const { result } = renderReminder("needs_input");
+
+      expect(await sendReminder(result)).toBe(false);
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockClearInput).not.toHaveBeenCalled();
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+    });
+
+    it("switches the task to Agent mode and sends in Agent mode from Ask", async () => {
+      mockChatMode = "ask";
+      const { result } = renderReminder("needs_input");
+
+      expect(await sendReminder(result)).toBe(true);
+
+      expect(mockSetChatMode).toHaveBeenCalledWith("agent");
+      expect(mockAdmittedSend).toHaveBeenCalledWith(
+        expect.objectContaining({ text: RETEST }),
+        expect.objectContaining({
+          body: expect.objectContaining({
+            mode: "agent",
+            retestReminder: true,
+          }),
+        }),
+        "goal",
+        RETEST_WORDING,
+      );
+    });
+
+    it.each(["refused", "uncertain", "mode changed"] as const)(
+      "restores Ask only when it still owns the switch and admission was refused (%s)",
+      async (outcome) => {
+        mockChatMode = "ask";
+        const { result } = renderReminder("needs_input", true, undefined, true);
+        let reject!: (error: Error) => void;
+        mockAdmittedSend.mockImplementationOnce(
+          () => new Promise<void>((_, fail) => (reject = fail)),
+        );
+        let attempt!: Promise<unknown>;
+        try {
+          act(() => {
+            attempt = result.current
+              .handleSendRetestReminder(RETEST)
+              .catch((error: unknown) => error);
+          });
+          await waitFor(() =>
+            expect(mockAdmittedSend).toHaveBeenCalledTimes(1),
+          );
+          expect(mockChatMode).toBe("agent");
+          if (outcome === "mode changed") {
+            act(() => mockSetChatMode("ask"));
+            act(() => mockSetChatMode("agent"));
+          }
+          const original = new Error("Reminder unavailable");
+          await act(async () => {
+            reject(
+              outcome === "uncertain"
+                ? new GoalSubmissionUnconfirmedError(undefined, "chat-1")
+                : new RetestReminderRefusedError(original),
+            );
+            await attempt;
+          });
+          expect(mockChatMode).toBe(outcome === "refused" ? "ask" : "agent");
+          if (outcome === "uncertain") {
+            expect(await attempt).toMatchObject({
+              message:
+                "The request may have been sent. Check this task before sending again.",
+            });
+          } else {
+            expect(await attempt).toBe(original);
+          }
+        } finally {
+          mockSetChatMode.mockReset();
+        }
+      },
+    );
+
+    it.each([
+      ["text", () => (mockInput = "My unsent draft")],
+      [
+        "an attachment",
+        () =>
+          (mockUploadedFiles = [
+            {
+              file: new File(["x"], "note.txt", { type: "text/plain" }),
+              fileId: "file-1",
+              uploaded: true,
+              url: "https://example.com/note.txt",
+            },
+          ]),
+      ],
+    ])(
+      "keeps an unsent draft with %s and sends nothing",
+      async (_kind, draft) => {
+        const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+        draft();
+        const { result } = renderReminder("needs_input");
+
+        expect(await sendReminder(result)).toBe(false);
+
+        expect(mockAdmittedSend).not.toHaveBeenCalled();
+        expect(mockClearInput).not.toHaveBeenCalled();
+        expect(mockClearUploadedFiles).not.toHaveBeenCalled();
+        expect(mockSetChatMode).not.toHaveBeenCalled();
+        expect(info).toHaveBeenCalledWith(
+          "Send or clear your draft first",
+          expect.anything(),
+        );
+        info.mockRestore();
+      },
+    );
+
+    it("waits for admission, and a refused send is not counted or cleared as sent", async () => {
+      let admit!: () => void;
+      mockAdmittedSend.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((resolve) => {
+            admit = () => resolve(undefined);
+          }),
+      );
+      const { result } = renderReminder("needs_input");
+      let settled: boolean | undefined;
+      let pending!: Promise<void>;
+      act(() => {
+        pending = result.current
+          .handleSendRetestReminder(RETEST)
+          .then((sent) => {
+            settled = sent;
+          });
+      });
+      await waitFor(() => expect(mockAdmittedSend).toHaveBeenCalledTimes(1));
+      // Not sent until the request is admitted.
+      expect(settled).toBeUndefined();
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+      await act(async () => {
+        admit();
+        await pending;
+      });
+      expect(settled).toBe(true);
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "chat_user_submission",
+        expect.objectContaining({ mode: "agent", queued: false }),
+      );
+
+      // A refusal rejects with its reason instead of resolving true.
+      mockCaptureAuthenticatedEvent.mockClear();
+      mockClearInput.mockClear();
+      mockAdmittedSend.mockRejectedValueOnce(new Error("Usage limit reached"));
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow("Usage limit reached");
+      });
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalled();
+      expect(mockClearInput).not.toHaveBeenCalled();
+
+      // A server reason is passed on word for word, even one about goals:
+      // nothing is rewritten by matching the message text.
+      const reason = "Your plan has no goal runs left today.";
+      mockAdmittedSend.mockRejectedValueOnce(new Error(reason));
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow(new Error(reason));
+      });
+
+      // An outcome the sender could not confirm is mapped by its type.
+      mockAdmittedSend.mockRejectedValueOnce(
+        new GoalSubmissionUnconfirmedError(undefined, "chat-1"),
+      );
+      await act(async () => {
+        await expect(
+          result.current.handleSendRetestReminder(RETEST),
+        ).rejects.toThrow(
+          new Error(
+            "The request may have been sent. Check this task before sending again.",
+          ),
+        );
+      });
+    });
+
+    it("shows a refused send on the card, records no send and lets the user retry", async () => {
+      const error = jest.spyOn(toast, "error").mockImplementation(() => "");
+      mockAdmittedSend.mockRejectedValueOnce(new Error("Usage limit reached"));
+      const { result } = renderReminder("needs_input");
+      const button = await renderCard(result);
+
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "Could not send the retest request",
+          { description: "Usage limit reached" },
+        ),
+      );
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(sentEvents()).toHaveLength(0);
+
+      // The same card can send once the request is accepted.
+      fireEvent.click(button);
+      await waitFor(() => expect(sentEvents()).toHaveLength(1));
+      expect(mockAdmittedSend).toHaveBeenCalledTimes(2);
+      error.mockRestore();
+    });
+
+    it("refuses without the admission-aware sender and leaves the card retryable", async () => {
+      const error = jest.spyOn(toast, "error").mockImplementation(() => "");
+      mockChatMode = "ask";
+      const { result } = renderReminder("needs_input", false);
+      const button = await renderCard(result);
+
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "Could not send the retest request",
+          {
+            description:
+              "This task cannot confirm a send right now. Nothing was sent.",
+          },
+        ),
+      );
+      // It fails closed: no fire-and-forget send, no mode switch, no event.
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(sentEvents()).toHaveLength(0);
+      await waitFor(() => expect(button).toBeEnabled());
+      error.mockRestore();
+    });
+
+    it("keeps an Ask task in Ask and sends nothing when its computer cannot run Agent", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      mockChatMode = "ask";
+      // Ask leaves the computer out of sendDisabledReason; Agent needs it.
+      const reason = "Reconnect your computer or choose another environment";
+      const { result } = renderReminder("needs_input", true, reason);
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(info).toHaveBeenCalledWith(reason);
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      info.mockRestore();
+    });
+
+    it("does not switch an offline task to Agent mode or send", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      mockChatMode = "ask";
+      Object.defineProperty(navigator, "onLine", {
+        configurable: true,
+        value: false,
+      });
+      const { result } = renderReminder("needs_input");
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(mockSetChatMode).not.toHaveBeenCalled();
+      expect(mockAdmittedSend).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith("You're offline", expect.anything());
+      info.mockRestore();
+    });
+
+    it("does not answer a paused Agent with the retest request", async () => {
+      const info = jest.spyOn(toast, "info").mockImplementation(() => "");
+      const { result } = renderHook(() =>
+        useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          stop: mockStop,
+          regenerate: jest.fn(),
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          status: "ready",
+          pendingUserWait: {
+            runId: "run-1",
+            toolCallId: "tool-1",
+            status: "waiting",
+            published: true,
+          },
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+        }),
+      );
+
+      expect(await sendReminder(result)).toBe(false);
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith(
+        "Answer the Agent first",
+        expect.anything(),
+      );
+      info.mockRestore();
+    });
+  });
+
   it("does not resume a blocked Agent goal from Ask", async () => {
     mockChatMode = "ask";
     mockInput = "A separate question";
@@ -3513,7 +4009,7 @@ describe("useChatHandlers steer todo handoff", () => {
           criteria: ["Verify the new file"],
           sandboxPreference: "e2b",
           permissionMode: "full_access",
-          selectedModel: "hackerai-standard",
+          selectedModel: "hackerai-fast",
         },
       }),
     } as Response);
@@ -3612,7 +4108,7 @@ describe("useChatHandlers steer todo handoff", () => {
       }),
     );
     await act(async () => {
-      await import("@/lib/chat/compaction/prune-tool-outputs");
+      await import("@/lib/chat/compaction/storage-compaction");
     });
     await act(async () => {
       expect(
@@ -3709,7 +4205,7 @@ describe("useChatHandlers steer todo handoff", () => {
       }),
     );
     await act(async () => {
-      await import("@/lib/chat/compaction/prune-tool-outputs");
+      await import("@/lib/chat/compaction/storage-compaction");
     });
     await act(async () => {
       expect(
@@ -3801,7 +4297,7 @@ describe("useChatHandlers steer todo handoff", () => {
           }),
         );
         await act(async () => {
-          await import("@/lib/chat/compaction/prune-tool-outputs");
+          await import("@/lib/chat/compaction/storage-compaction");
         });
         await act(async () => {
           expect(
@@ -3884,7 +4380,7 @@ describe("useChatHandlers steer todo handoff", () => {
       );
       if (preloaded)
         await act(async () => {
-          await import("@/lib/chat/compaction/prune-tool-outputs");
+          await import("@/lib/chat/compaction/storage-compaction");
         });
       let stopped!: Promise<boolean>;
       act(() => {
@@ -4026,7 +4522,16 @@ describe("useChatHandlers steer todo handoff", () => {
           "save_outcome",
           "save_error_code",
           "frontend_build_commit",
-          ...(expectedId ? ["convex_request_id"] : []),
+          ...(expectedId
+            ? [
+                "convex_request_id",
+                // No auth source in this harness: closed "unavailable".
+                "save_auth_v1_request_convex_auth_state",
+                "save_auth_v1_convex_auth_state",
+                "save_auth_v1_request_provider_state",
+                "save_auth_v1_provider_state",
+              ]
+            : []),
         ].sort(),
       );
       expect(JSON.stringify(outcomes)).not.toMatch(/CANARY|chat-1/);
@@ -4037,6 +4542,647 @@ describe("useChatHandlers steer todo handoff", () => {
       );
     },
   );
+
+  describe("Stop save auth diagnostics", () => {
+    const actualClient = jest.requireActual<
+      typeof import("@/lib/analytics/client")
+    >("@/lib/analytics/client");
+    const convexAuthDiagnostics =
+      require("@/lib/auth/convex-auth-diagnostics") as typeof import("@/lib/auth/convex-auth-diagnostics");
+    const { sanitizeAgentCancellationEvent } = jest.requireActual<
+      typeof import("@/lib/analytics/agent-cancellation-privacy")
+    >("@/lib/analytics/agent-cancellation-privacy");
+    // The SDK's exact redacted rejection of this mutation.
+    const SDK_REJECTION =
+      "[CONVEX M(messages:saveAssistantMessage)] [Request ID: 0123456789abcdef] Server Error\n  Called by client";
+    const BASELINE = {
+      diagnostic_version: 1,
+      preparation_outcome: "not_needed",
+      save_outcome: "rejected",
+      save_error_code: "other",
+      convex_request_id: "0123456789abcdef",
+      frontend_build_commit: expect.any(String),
+    };
+    const AUTHENTICATED = { isLoading: false, isAuthenticated: true };
+    const UNAUTHENTICATED = { isLoading: false, isAuthenticated: false };
+    let unpublishProvider: (() => void) | undefined;
+    const publishProvider = (
+      state: Parameters<
+        typeof convexAuthDiagnostics.publishConvexAuthProviderState
+      >[0],
+    ) => {
+      unpublishProvider?.();
+      unpublishProvider =
+        convexAuthDiagnostics.publishConvexAuthProviderState(state);
+    };
+
+    beforeEach(() => {
+      mockGetPermittedAnalyticsScope = actualClient.getPermittedAnalyticsScope;
+      actualClient.setAuthenticatedAnalyticsUserId("user-a");
+      publishProvider("ready");
+    });
+    afterEach(() => {
+      unpublishProvider?.();
+      unpublishProvider = undefined;
+      actualClient.setAuthenticatedAnalyticsUserId(null);
+      mockGetPermittedAnalyticsScope = () => mockStableAnalyticsScope;
+      mockProviderStateFailure = undefined;
+    });
+
+    const renderStop = (convexClientAuth?: unknown) =>
+      renderHook(
+        ({ auth }: { auth?: unknown }) =>
+          useChatHandlers({
+            chatId: "chat-1",
+            messages,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate: jest.fn(),
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: "streaming",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            convexClientAuth: auth as never,
+          }),
+        { initialProps: { auth: convexClientAuth } },
+      );
+    const deferSave = () => {
+      let reject!: (error: unknown) => void;
+      mockSaveAssistantMessage.mockImplementationOnce(
+        () =>
+          new Promise<null>((_resolve, rejectSave) => {
+            reject = rejectSave;
+          }),
+      );
+      return (error: unknown) => reject(error);
+    };
+    const stopOutcomes = () =>
+      mockCaptureCancellationEvent.mock.calls
+        .map(
+          ([input]) =>
+            input as { event: string; properties: Record<string, unknown> },
+        )
+        .filter((input) => input.event === "chat_stop_snapshot_save_outcome");
+    const authKeys = (properties: Record<string, unknown>) =>
+      Object.keys(properties).filter((key) => key.startsWith("save_auth_"));
+    const expectSaveThenCancel = () => {
+      expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(1);
+      expect(mockCancelStream).toHaveBeenCalledTimes(1);
+      expect(mockSaveAssistantMessage.mock.invocationCallOrder[0]).toBeLessThan(
+        mockCancelStream.mock.invocationCallOrder[0],
+      );
+    };
+
+    it("records dispatch and rejection auth for an exact SDK rejection across an auth flip", async () => {
+      const rejectSave = deferSave();
+      const { result, rerender } = renderStop(AUTHENTICATED);
+      let stopped!: Promise<boolean>;
+      act(() => {
+        stopped = result.current.handleStop({ requireSavedResponse: true });
+      });
+      expectSaveThenCancel();
+      // Auth flips after dispatch and before the rejection is observed.
+      rerender({ auth: UNAUTHENTICATED });
+      publishProvider("token_recovery");
+      await act(async () => {
+        rejectSave(new Error(SDK_REJECTION));
+        expect(await stopped).toBe(false);
+      });
+      const outcomes = stopOutcomes();
+      expect(outcomes).toHaveLength(1);
+      const expected = {
+        ...BASELINE,
+        save_auth_v1_request_convex_auth_state: "authenticated",
+        save_auth_v1_convex_auth_state: "unauthenticated",
+        save_auth_v1_request_provider_state: "ready",
+        save_auth_v1_provider_state: "token_recovery",
+      };
+      expect(outcomes[0].properties).toEqual(expected);
+      // The same group survives the before_send filter unchanged.
+      expect(
+        sanitizeAgentCancellationEvent(
+          {
+            event: outcomes[0].event,
+            properties: { ...outcomes[0].properties, distinct_id: "user-a" },
+          },
+          () => "user-a",
+        ).properties,
+      ).toEqual({ ...expected, distinct_id: "user-a" });
+      expect(JSON.stringify(outcomes)).not.toMatch(
+        /Server Error|Called by|chat-1|user-a/,
+      );
+      expectSaveThenCancel();
+    });
+
+    it.each([
+      ["no auth change", "authenticated", "ready"],
+      ["loading at dispatch", "loading", "authkit_loading"],
+    ] as const)(
+      "records unchanged auth as a control (%s)",
+      async (_name, clientState, providerState) => {
+        publishProvider(providerState);
+        const rejectSave = deferSave();
+        const { result } = renderStop(
+          clientState === "loading"
+            ? { isLoading: true, isAuthenticated: false }
+            : AUTHENTICATED,
+        );
+        let stopped!: Promise<boolean>;
+        act(() => {
+          stopped = result.current.handleStop({ requireSavedResponse: true });
+        });
+        // Re-setting the same owner keeps its analytics scope.
+        actualClient.setAuthenticatedAnalyticsUserId("user-a");
+        await act(async () => {
+          rejectSave(new Error(SDK_REJECTION));
+          expect(await stopped).toBe(false);
+        });
+        expect(stopOutcomes()[0].properties).toEqual({
+          ...BASELINE,
+          save_auth_v1_request_convex_auth_state: clientState,
+          save_auth_v1_convex_auth_state: clientState,
+          save_auth_v1_request_provider_state: providerState,
+          save_auth_v1_provider_state: providerState,
+        });
+      },
+    );
+
+    it.each<
+      [
+        string,
+        {
+          beforeStop?: () => void;
+          afterDispatch: (unmount: () => void) => void;
+        },
+      ]
+    >([
+      [
+        "no analytics owner at dispatch",
+        {
+          beforeStop: () => actualClient.setAuthenticatedAnalyticsUserId(null),
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-a"),
+        },
+      ],
+      [
+        "no analytics owner at dispatch or rejection",
+        {
+          beforeStop: () => actualClient.setAuthenticatedAnalyticsUserId(null),
+          afterDispatch: () => {},
+        },
+      ],
+      [
+        "an owner change",
+        {
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-b"),
+        },
+      ],
+      [
+        "a switch back to the same owner",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      [
+        "consent withdrawal and regrant",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId(null);
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      ["unmount", { afterDispatch: (unmount) => unmount() }],
+      [
+        "a scope reader that throws at dispatch",
+        {
+          beforeStop: () => {
+            mockGetPermittedAnalyticsScope = () => {
+              throw new Error("private scope failure");
+            };
+          },
+          afterDispatch: () => {
+            mockGetPermittedAnalyticsScope =
+              actualClient.getPermittedAnalyticsScope;
+          },
+        },
+      ],
+      [
+        "a scope reader that throws at rejection",
+        {
+          afterDispatch: () => {
+            mockGetPermittedAnalyticsScope = () => {
+              throw new Error("private scope failure");
+            };
+          },
+        },
+      ],
+    ])(
+      "keeps the baseline rejection unaltered after %s",
+      async (_name, { beforeStop, afterDispatch }) => {
+        const rejectSave = deferSave();
+        const { result, unmount } = renderStop(AUTHENTICATED);
+        beforeStop?.();
+        let stopped!: Promise<boolean>;
+        act(() => {
+          stopped = result.current.handleStop({ requireSavedResponse: true });
+        });
+        expectSaveThenCancel();
+        afterDispatch(unmount);
+        await act(async () => {
+          rejectSave(new Error(SDK_REJECTION));
+          expect(await stopped).toBe(false);
+        });
+        const outcomes = stopOutcomes();
+        expect(outcomes).toHaveLength(1);
+        expect(outcomes[0].properties).toEqual(BASELINE);
+        expectSaveThenCancel();
+      },
+    );
+
+    it("keeps closed unavailable values when auth readers throw", async () => {
+      mockProviderStateFailure = new Error("private provider failure");
+      const rejectSave = deferSave();
+      const { result } = renderStop({
+        get isLoading(): boolean {
+          throw new Error("private auth failure");
+        },
+        isAuthenticated: true,
+      });
+      let stopped!: Promise<boolean>;
+      act(() => {
+        stopped = result.current.handleStop({ requireSavedResponse: true });
+      });
+      await act(async () => {
+        rejectSave(new Error(SDK_REJECTION));
+        expect(await stopped).toBe(false);
+      });
+      const outcomes = stopOutcomes();
+      expect(outcomes[0].properties).toEqual({
+        ...BASELINE,
+        save_auth_v1_request_convex_auth_state: "unavailable",
+        save_auth_v1_convex_auth_state: "unavailable",
+        save_auth_v1_request_provider_state: "unavailable",
+        save_auth_v1_provider_state: "unavailable",
+      });
+      expect(JSON.stringify(outcomes)).not.toContain("private");
+      expectSaveThenCancel();
+    });
+
+    it.each([
+      ["a rejection without a request ID", new Error("private failure")],
+      [
+        "another function's rejection",
+        new Error(SDK_REJECTION.replace("saveAssistantMessage", "other")),
+      ],
+      ["a non-Error rejection", SDK_REJECTION],
+    ])("adds no auth fields for %s", async (_name, error) => {
+      const rejectSave = deferSave();
+      const { result } = renderStop(AUTHENTICATED);
+      let stopped!: Promise<boolean>;
+      act(() => {
+        stopped = result.current.handleStop({ requireSavedResponse: true });
+      });
+      await act(async () => {
+        rejectSave(error);
+        expect(await stopped).toBe(false);
+      });
+      const outcomes = stopOutcomes();
+      expect(outcomes).toHaveLength(1);
+      expect(authKeys(outcomes[0].properties)).toEqual([]);
+      expect(outcomes[0].properties.convex_request_id).toBeUndefined();
+    });
+
+    it("adds no auth fields to an acknowledged save", async () => {
+      const { result } = renderStop(AUTHENTICATED);
+      await act(async () => {
+        expect(
+          await result.current.handleStop({ requireSavedResponse: true }),
+        ).toBe(true);
+      });
+      expect(stopOutcomes()).toHaveLength(0);
+      expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("edit save rejection diagnostics", () => {
+    const actualClient = jest.requireActual<
+      typeof import("@/lib/analytics/client")
+    >("@/lib/analytics/client");
+    const convexAuthDiagnostics =
+      require("@/lib/auth/convex-auth-diagnostics") as typeof import("@/lib/auth/convex-auth-diagnostics");
+    const { sanitizeChatEditSaveRejectedEvent } = jest.requireActual<
+      typeof import("@/lib/analytics/chat-persistence-check")
+    >("@/lib/analytics/chat-persistence-check");
+    // The SDK's exact redacted rejection of this mutation.
+    const SDK_REJECTION =
+      "[CONVEX M(messages:regenerateWithNewContent)] [Request ID: 0123456789abcdef] Server Error\n  Called by client";
+    const AUTHENTICATED = { isLoading: false, isAuthenticated: true };
+    const UNAUTHENTICATED = { isLoading: false, isAuthenticated: false };
+    let unpublishProvider: (() => void) | undefined;
+    const publishProvider = (
+      state: Parameters<
+        typeof convexAuthDiagnostics.publishConvexAuthProviderState
+      >[0],
+    ) => {
+      unpublishProvider?.();
+      unpublishProvider =
+        convexAuthDiagnostics.publishConvexAuthProviderState(state);
+    };
+
+    beforeEach(() => {
+      mockGetPermittedAnalyticsScope = actualClient.getPermittedAnalyticsScope;
+      actualClient.setAuthenticatedAnalyticsUserId("user-a");
+      publishProvider("ready");
+    });
+    afterEach(() => {
+      unpublishProvider?.();
+      unpublishProvider = undefined;
+      actualClient.setAuthenticatedAnalyticsUserId(null);
+      mockGetPermittedAnalyticsScope = () => mockStableAnalyticsScope;
+    });
+
+    const renderEdit = (regenerate = jest.fn()) =>
+      renderHook(
+        ({ auth }: { auth?: unknown }) =>
+          useChatHandlers({
+            chatId: "chat-1",
+            messages,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate,
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: "ready",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            activeTriggerRunRef: { current: undefined },
+            convexClientAuth: auth as never,
+          }),
+        { initialProps: { auth: AUTHENTICATED as unknown } },
+      );
+    const deferEdit = () => {
+      let reject!: (error: unknown) => void;
+      mockRegenerateWithNewContent.mockImplementationOnce(
+        () =>
+          new Promise<null>((_resolve, rejectEdit) => {
+            reject = rejectEdit;
+          }),
+      );
+      return (error: unknown) => reject(error);
+    };
+    /** Starts the edit, then settles its save after `between` runs. */
+    const rejectEdit = async (
+      hook: ReturnType<typeof renderEdit>,
+      error: unknown,
+      between: () => void = () => {},
+    ) => {
+      const reject = deferEdit();
+      const dispatched = mockRegenerateWithNewContent.mock.calls.length + 1;
+      let edit!: Promise<void>;
+      act(() => {
+        edit = hook.result.current.handleEditMessage(
+          "user-1",
+          "PRIVATE_EDIT_CANARY",
+        );
+      });
+      await waitFor(() =>
+        expect(mockRegenerateWithNewContent).toHaveBeenCalledTimes(dispatched),
+      );
+      between();
+      let settled: unknown;
+      await act(async () => {
+        reject(error);
+        settled = await edit.then(
+          () => "resolved",
+          (thrown) => thrown,
+        );
+      });
+      return settled;
+    };
+    const editEvents = () =>
+      mockCaptureCancellationEvent.mock.calls
+        .map(
+          ([input]) =>
+            input as {
+              event: string;
+              dedupeKey: string;
+              properties: Record<string, unknown>;
+            },
+        )
+        .filter((input) => input.event === "chat_edit_save_rejected");
+    // A rejected save leaves local history and the run untouched.
+    const expectNoLocalEdit = (regenerate: jest.Mock) => {
+      expect(mockRegenerateWithNewContent).toHaveBeenCalledTimes(1);
+      expect(mockSetMessages).not.toHaveBeenCalled();
+      expect(mockSetTodos).not.toHaveBeenCalled();
+      expect(regenerate).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+    };
+
+    it("records dispatch and rejection auth once for the exact SDK rejection across an auth flip", async () => {
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      const error = new Error(SDK_REJECTION);
+      const settled = await rejectEdit(hook, error, () => {
+        hook.rerender({ auth: UNAUTHENTICATED });
+        publishProvider("token_recovery");
+      });
+      // The caller still receives the SDK's own rejection object.
+      expect(settled).toBe(error);
+      expectNoLocalEdit(regenerate);
+      const events = editEvents();
+      expect(events).toHaveLength(1);
+      const expected = {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+        request_convex_auth_state: "authenticated",
+        convex_auth_state: "unauthenticated",
+        request_provider_state: "ready",
+        provider_state: "token_recovery",
+      };
+      expect(events[0].properties).toEqual(expected);
+      // The same schema survives the before_send rebuild unchanged.
+      expect(
+        sanitizeChatEditSaveRejectedEvent(
+          {
+            event: events[0].event,
+            properties: { ...events[0].properties, distinct_id: "user-a" },
+          },
+          () => ({ owner: "user-a", token: undefined }),
+        )?.properties,
+      ).toEqual({ ...expected, distinct_id: "user-a" });
+      expect(
+        JSON.stringify(mockCaptureCancellationEvent.mock.calls),
+      ).not.toMatch(/Server Error|Called by|CANARY|chat-1|user-1|user-a|todo/);
+    });
+
+    it("records each repeated rejection with unchanged auth as its own event", async () => {
+      const hook = renderEdit();
+      const error = new Error(
+        "[CONVEX M(messages:regenerateWithNewContent)] [Request ID: 0123456789abcdef] Server Error",
+      );
+      expect(await rejectEdit(hook, error)).toBe(error);
+      expect(await rejectEdit(hook, error)).toBe(error);
+      const events = editEvents();
+      const unchanged = {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+        request_convex_auth_state: "authenticated",
+        convex_auth_state: "authenticated",
+        request_provider_state: "ready",
+        provider_state: "ready",
+      };
+      expect(events.map(({ properties }) => properties)).toEqual([
+        unchanged,
+        unchanged,
+      ]);
+      // Queue deduplication must not merge two separate rejections.
+      expect(events[0].dedupeKey).not.toBe(events[1].dedupeKey);
+    });
+
+    it.each<
+      [
+        string,
+        {
+          beforeEdit?: () => void;
+          afterDispatch: (unmount: () => void) => void;
+        },
+      ]
+    >([
+      [
+        "no analytics owner at dispatch",
+        {
+          beforeEdit: () => actualClient.setAuthenticatedAnalyticsUserId(null),
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-a"),
+        },
+      ],
+      [
+        "an owner change",
+        {
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-b"),
+        },
+      ],
+      [
+        "a switch back to the same owner",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      [
+        "consent withdrawal and regrant",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId(null);
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      ["unmount", { afterDispatch: (unmount) => unmount() }],
+      [
+        "a scope reader that throws at rejection",
+        {
+          afterDispatch: () => {
+            mockGetPermittedAnalyticsScope = () => {
+              throw new Error("private scope failure");
+            };
+          },
+        },
+      ],
+    ])(
+      "records nothing and keeps the rejection after %s",
+      async (_name, { beforeEdit, afterDispatch }) => {
+        const regenerate = jest.fn();
+        const hook = renderEdit(regenerate);
+        beforeEdit?.();
+        const error = new Error(SDK_REJECTION);
+        expect(
+          await rejectEdit(hook, error, () => afterDispatch(hook.unmount)),
+        ).toBe(error);
+        expect(editEvents()).toEqual([]);
+        expectNoLocalEdit(regenerate);
+      },
+    );
+
+    it.each([
+      [
+        "another function's rejection",
+        new Error(
+          SDK_REJECTION.replace(
+            "regenerateWithNewContent",
+            "saveAssistantMessage",
+          ),
+        ),
+      ],
+      [
+        "an uppercase request ID",
+        new Error(
+          SDK_REJECTION.replace("0123456789abcdef", "0123456789ABCDEF"),
+        ),
+      ],
+      [
+        "a private message after the prefix",
+        new Error(
+          SDK_REJECTION.replace("Server Error\n", "Server Error CANARY"),
+        ),
+      ],
+      ["a non-Error rejection", SDK_REJECTION],
+    ])("records nothing for %s", async (_name, error) => {
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      expect(await rejectEdit(hook, error)).toBe(error);
+      expect(editEvents()).toEqual([]);
+      expectNoLocalEdit(regenerate);
+    });
+
+    it("keeps the not-editable toast without recording a structured rejection", async () => {
+      const error = new ConvexError({ code: "MESSAGE_NOT_EDITABLE" });
+      error.message = SDK_REJECTION;
+      const toastError = jest.spyOn(toast, "error");
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      expect(await rejectEdit(hook, error)).toBe("resolved");
+      expect(toastError).toHaveBeenCalledWith(
+        "Only the latest user message can be edited.",
+      );
+      toastError.mockRestore();
+      expect(editEvents()).toEqual([]);
+      expectNoLocalEdit(regenerate);
+    });
+
+    it("keeps the SDK rejection when analytics capture throws", async () => {
+      mockCaptureCancellationEvent.mockImplementationOnce(() => {
+        throw new Error("analytics unavailable");
+      });
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      const error = new Error(SDK_REJECTION);
+      expect(await rejectEdit(hook, error)).toBe(error);
+      expect(mockCaptureCancellationEvent).toHaveBeenCalledTimes(1);
+      expectNoLocalEdit(regenerate);
+    });
+
+    it("records nothing for a saved edit", async () => {
+      const regenerate = jest.fn();
+      const { result } = renderEdit(regenerate);
+      await act(async () => {
+        await result.current.handleEditMessage("user-1", "Edited task");
+      });
+      expect(mockRegenerateWithNewContent).toHaveBeenCalledTimes(1);
+      expect(regenerate).toHaveBeenCalledTimes(1);
+      expect(editEvents()).toEqual([]);
+    });
+  });
 
   it("reports failure to goal controls when the partial response could not be saved", async () => {
     mockSaveAssistantMessage.mockRejectedValueOnce(
@@ -4126,11 +5272,11 @@ describe("Agent recovery ordering", () => {
       expect.objectContaining({
         body: expect.objectContaining({
           selectedModel: "auto",
-          todos,
           sandboxPreference: "e2b",
         }),
       }),
     );
+    expect(mockSendMessage.mock.calls[0][1].body).not.toHaveProperty("todos");
     expect(props.regenerate).not.toHaveBeenCalled();
   });
 

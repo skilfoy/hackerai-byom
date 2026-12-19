@@ -13,6 +13,7 @@ import {
   NEW_PAYER_REPORT_FUNCTION,
   newPayerReportKey,
 } from "./newPayerReportAuth";
+import { guardContentDeletes } from "./contentDeletionGuard";
 export type {
   QueryCtx,
   MutationCtx,
@@ -81,7 +82,33 @@ function warnServiceProofRejected(observation: ServiceProofObservation) {
   }
 }
 
-function wrapBuilder<T>(builder: T): T {
+// Every mutation's database refuses a banned owner's own content deletions
+// and copies a held owner's deleted content. See contentDeletionGuard.ts.
+function withContentDeleteGuard<T extends Context>(
+  ctx: T,
+  visibility: "public" | "internal",
+): T {
+  if (!("db" in ctx)) return ctx;
+  const functionName = async () => {
+    try {
+      return (await ctx.meta.getFunctionMetadata()).name;
+    } catch {
+      return "unknown";
+    }
+  };
+  return {
+    ...ctx,
+    db: guardContentDeletes(ctx.db as generated.DatabaseWriter, {
+      visibility,
+      functionName,
+    }),
+  };
+}
+
+function wrapBuilder<T>(
+  builder: T,
+  contentDeleteGuard?: "public" | "internal",
+): T {
   return ((definition: Definition) => {
     const handler = async (ctx: Context, args: Record<string, unknown>) => {
       let authorizedArgs = args;
@@ -134,7 +161,13 @@ function wrapBuilder<T>(builder: T): T {
         authorizedArgs = { ...args, serviceKey: secret };
       }
       try {
-        return await definition.handler(serviceContext(ctx), authorizedArgs);
+        const context = serviceContext(ctx);
+        return await definition.handler(
+          contentDeleteGuard
+            ? withContentDeleteGuard(context, contentDeleteGuard)
+            : context,
+          authorizedArgs,
+        );
       } catch (error) {
         // Handlers use the local credential for existing authorization checks.
         // Never let an application-thrown error copy it back into native logs.
@@ -180,8 +213,11 @@ function wrapBuilder<T>(builder: T): T {
 }
 
 export const query = wrapBuilder(generated.query);
-export const mutation = wrapBuilder(generated.mutation);
+export const mutation = wrapBuilder(generated.mutation, "public");
 export const action = wrapBuilder(generated.action);
 export const internalQuery = wrapBuilder(generated.internalQuery);
-export const internalMutation = wrapBuilder(generated.internalMutation);
+export const internalMutation = wrapBuilder(
+  generated.internalMutation,
+  "internal",
+);
 export const internalAction = wrapBuilder(generated.internalAction);

@@ -1,6 +1,10 @@
 import { resolveCloudWorkspaceRegion } from "./cloud-workspace-routing";
 import { DEFAULT_TRIGGER_RUN_REGION } from "@/lib/api/trigger-region";
-import { readFailures } from "@/lib/cloud-recovery/store";
+import {
+  readFailures,
+  resumeTimeoutHoldActive,
+} from "@/lib/cloud-recovery/store";
+import { CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE } from "./cloud-unavailability-message";
 import {
   ensureCloudNetwork,
   parseCloudNetworkSuboperation,
@@ -19,7 +23,11 @@ import type {
   CloudSandboxProvider,
   CloudSandboxSelectionReason,
 } from "./cloud-sandbox-provider";
-import { ensureSandboxConnection, E2BAcquisitionError } from "./sandbox";
+import {
+  ensureSandboxConnection,
+  E2BAcquisitionError,
+  type CloudCreateStep,
+} from "./sandbox";
 import { isE2BSandbox } from "./sandbox-types";
 import { phLogger } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
@@ -66,7 +74,8 @@ export async function ensureCloudSandboxConnection(options: {
 }): Promise<{ sandbox: Sandbox; provider: CloudSandboxProvider }> {
   const startedAt = Date.now();
   const acquisitionId = randomUUID();
-  let lastReportedStage: CloudAcquisitionStage = "unknown";
+  // The assertion keeps TypeScript from narrowing this closure-written latch.
+  let lastReportedStage = "unknown" as CloudAcquisitionStage;
   // Keep the selection as reported when the provider connect starts.
   // Later verification reports do not describe that selected connect.
   let connectPausedResumeSelected: boolean | undefined;
@@ -103,6 +112,9 @@ export async function ensureCloudSandboxConnection(options: {
   // The network step last entered by this acquisition; "unknown" until the
   // shared network service reports one. Exported only for network_check.
   let networkSuboperation: CloudNetworkSuboperation | "unknown" = "unknown";
+  // The create step last entered; exported only while the create stage is the
+  // last one reported, so success or a later stage never carries it.
+  let createStep: CloudCreateStep | undefined;
   const recordOutcome = (outcome: "success" | "error") => {
     const fields = {
       chat_id: options.context?.chatId,
@@ -206,6 +218,32 @@ export async function ensureCloudSandboxConnection(options: {
         (state?.phase === "e2b" && state.destinationId !== failed.sandboxId))
     )
       throw new CloudWorkspaceUnavailableError();
+    // Checked before activity is registered: recovery needs 15 quiet minutes.
+    // A timed-out resume can still finish at E2B, so hold only while the
+    // workspace is verifiably paused; a read failure resumes normally.
+    if (
+      failed &&
+      destinationId === failed.sandboxId &&
+      (await resumeTimeoutHoldActive(options.userId, failed, destinationId)) &&
+      (await Sandbox.getInfo(destinationId, {
+        ...getE2BClusterRouting(workspaceRegion).createCluster
+          .connectionOptions,
+        requestTimeoutMs: 10_000,
+      }).then(
+        (info) => info.sandboxId === destinationId && info.state === "paused",
+        () => false,
+      ))
+    ) {
+      options.signal?.throwIfAborted();
+      throw new E2BAcquisitionError(
+        CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE,
+        {
+          e2b_phase: "connect",
+          e2b_error_category: "permanent",
+          cloud_resume_timeout_hold: true,
+        },
+      );
+    }
     // Ordinary retries must remain pinned to the known failed workspace. A
     // temporarily empty inventory cannot authorize an empty replacement.
     // Register activity before any provider connect or create. The recovery
@@ -225,6 +263,9 @@ export async function ensureCloudSandboxConnection(options: {
       {
         signal: options.signal,
         reportStage,
+        reportCreateStep: (step) => {
+          createStep = step;
+        },
         initialSandbox:
           options.initialSandbox && isE2BSandbox(options.initialSandbox)
             ? options.initialSandbox
@@ -284,6 +325,12 @@ export async function ensureCloudSandboxConnection(options: {
               ? "null"
               : typeof error,
         acquisition_last_reported_stage: lastReportedStage,
+        ...(aborted && lastReportedStage === "create"
+          ? {
+              acquisition_create_step:
+                createStep ?? "before_reservation_transition",
+            }
+          : {}),
       };
     } catch {
       /* Optional diagnostics cannot mask the original acquisition failure. */

@@ -1,15 +1,19 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
+import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { getUserID } from "@/lib/auth/get-user-id";
 import { phLogger } from "@/lib/posthog/server";
+import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
   PREVIEW_DEFER_OPEN_PARAM,
   PREVIEW_DEFER_WAIT_PARAM,
   withPreviewClientContext,
 } from "@/lib/ai/browser-handoff/preview-activation-diagnostics";
+import { BROWSER_DAEMON_PROGRESS_SEQUENCES } from "@/lib/ai/browser-handoff/daemon-program";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import {
   normalizeBrowserInput,
@@ -19,6 +23,7 @@ import {
   BrowserPreviewRefreshDeferred,
   BrowserPreviewUnavailable,
   type BrowserCaptureFailureContext,
+  type BrowserStatusSuccess,
   type BrowserInputFailureContext,
   type BrowserViewportFailureContext,
   captureBrowserFrame,
@@ -29,6 +34,7 @@ import {
   browserRelayStopFailureContext,
   browserSessionReadFailureContext,
   browserSandboxIdentityFailureContext,
+  browserSandboxLookupFailureContext,
   getPrivateStreamPort,
   sendBrowserInput,
   resizeBrowserViewport,
@@ -42,8 +48,27 @@ export const maxDuration = 30;
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const json = (body: unknown, status = 200) =>
-  NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
+const json = (
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = { "Cache-Control": "no-store" },
+) => NextResponse.json(body, { status, headers });
+const FRAME_HASH_RE = /^[a-f0-9]{16,64}$/i;
+
+function parseIfFrameHash(params: URLSearchParams): string | null {
+  const values = params.getAll("ifFrameHash");
+  if (values.length !== 1) return null;
+  const value = values[0];
+  return FRAME_HASH_RE.test(value) ? value.toLowerCase() : null;
+}
+
+function etagMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const normalizedTarget = etag.replace(/^W\//, "");
+  return header
+    .split(",")
+    .some((tag) => tag.trim().replace(/^W\//, "") === normalizedTarget);
+}
 const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
 class BrowserAuthenticationError extends Error {}
 
@@ -82,6 +107,9 @@ type PreviewDeferralReason = "wait" | "open";
 type NegotiatedPreviewDeferrals = "neither" | PreviewDeferralReason | "both";
 /** Which qualifying setup-only capture shape held; closed for telemetry. */
 type SetupOnlyCondition = "version_only" | "open_pre_socket";
+/** How the selected-CLOSE owner reread ended without a 410; closed for telemetry. */
+type SelectedCloseReread =
+  "skipped" | "still_active" | "unconfirmed" | "failed" | "aborted";
 
 // The OTLP logger caps records at 80 attributes, seven of them supplied by the logger.
 const MAX_BROWSER_PREVIEW_LOG_FIELDS = 72;
@@ -190,6 +218,264 @@ function hasRecentSelectedCloseReceipt(context?: BrowserCaptureFailureContext) {
   );
 }
 
+/**
+ * A fresh status lookup's delivered helper deadline awaiting a response, beside
+ * the selected session's recent sticky OPEN that completed with exit 1 and its
+ * recent live STARTED other wrapper: the only scope of the failed-OPEN listener
+ * queue code. A diagnostic scope, never a route decision.
+ */
+function isFailedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 3 &&
+    context.capture_deadline_phase === "awaiting_response" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "completed" &&
+    context.capture_open_exit_code === 1 &&
+    context.capture_open_session_matches === true &&
+    (context.capture_open_age === "lt10s" ||
+      context.capture_open_age === "lt60s") &&
+    context.capture_wrapper_action === "other" &&
+    context.capture_wrapper_phase === "started" &&
+    context.capture_wrapper_session_matches === true &&
+    context.capture_wrapper_process_visibility === "same_incarnation_visible" &&
+    (context.capture_wrapper_age === "lt10s" ||
+      context.capture_wrapper_age === "lt60s")
+  );
+}
+
+/**
+ * A fresh status lookup's delivered helper deadline awaiting a response with one held
+ * beside at least one pending connection, after the selected session's older sticky OPEN
+ * that completed with exit 0 and its latest wrapper, an older completed other command
+ * that exited 1: the only scope of the completed-OPEN pre-connect code. A diagnostic
+ * scope, never a route decision.
+ */
+function isCompletedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 3 &&
+    context.capture_deadline_phase === "awaiting_response" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "completed" &&
+    context.capture_open_exit_code === 0 &&
+    context.capture_open_session_matches === true &&
+    context.capture_open_age === "older" &&
+    context.capture_wrapper_action === "other" &&
+    context.capture_wrapper_phase === "completed" &&
+    context.capture_wrapper_exit_code === 1 &&
+    context.capture_wrapper_session_matches === true &&
+    context.capture_wrapper_age === "older" &&
+    context.capture_daemon_socket_queue_version === 1 &&
+    (context.capture_daemon_socket_pending_count ?? 0) >= 1 &&
+    context.capture_daemon_socket_held_count === 1
+  );
+}
+
+/**
+ * A fresh status lookup's delivered helper deadline awaiting a response with one held
+ * beside at least one pending connection, after the selected session's sticky OPEN that
+ * completed with exit 0 and its latest wrapper, a recent live STARTED other command of
+ * class other with its exact incarnation visible: the only scope of the live-other
+ * pre-connect code. A diagnostic scope, never a route decision.
+ */
+function isLiveOtherStatusDeadline(context?: BrowserCaptureFailureContext) {
+  return (
+    isLiveOtherStatusDeadlineScope(context) &&
+    (context?.capture_daemon_socket_pending_count ?? 0) >= 1 &&
+    context?.capture_daemon_socket_held_count === 1
+  );
+}
+
+/**
+ * That same live-other status deadline with none pending and two to four held, beside
+ * the selected daemon's recorded PID visible to this UID: the only scope of the
+ * multi-held pre-connect overlap code. A diagnostic scope, never a route decision.
+ */
+function isLiveOtherMultiHeldStatusDeadline(
+  context?: BrowserCaptureFailureContext,
+) {
+  const held = context?.capture_daemon_socket_held_count;
+  return (
+    isLiveOtherStatusDeadlineScope(context) &&
+    context?.capture_daemon_pid_status === "recorded" &&
+    context.capture_daemon_process_visibility === "same_uid" &&
+    context.capture_daemon_socket_pending_count === 0 &&
+    held !== undefined &&
+    held >= 2 &&
+    held <= 4
+  );
+}
+
+/** The live-other records and queue version both pre-connect codes share. */
+function isLiveOtherStatusDeadlineScope(
+  context?: BrowserCaptureFailureContext,
+) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 3 &&
+    context.capture_deadline_phase === "awaiting_response" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "completed" &&
+    context.capture_open_exit_code === 0 &&
+    context.capture_open_session_matches === true &&
+    context.capture_wrapper_action === "other" &&
+    context.capture_wrapper_phase === "started" &&
+    context.capture_wrapper_session_matches === true &&
+    context.capture_wrapper_process_visibility === "same_incarnation_visible" &&
+    context.capture_wrapper_command_class === "other" &&
+    (context.capture_wrapper_age === "lt10s" ||
+      context.capture_wrapper_age === "lt60s") &&
+    context.capture_daemon_socket_queue_version === 1
+  );
+}
+
+const FRESH_STAT_OUTCOMES = new Set([
+  "sdk_rejected",
+  "size_rejected",
+  "cleanup_replaced",
+]);
+
+/**
+ * The fresh_stat group, whole or empty: only beside that stage and a supported
+ * outcome, with only the SDK labels the capture recorded for an SDK rejection.
+ */
+function freshStatFields(context?: BrowserCaptureFailureContext) {
+  if (
+    context?.capture_stage !== "fresh_stat" ||
+    !FRESH_STAT_OUTCOMES.has(context.capture_fresh_stat_v1 ?? "")
+  )
+    return {};
+  const fields: Record<string, unknown> = {
+    capture_fresh_stat_v1: context.capture_fresh_stat_v1,
+  };
+  if (context.capture_fresh_stat_v1 === "sdk_rejected")
+    for (const key of [
+      "capture_fresh_stat_error_kind",
+      "capture_fresh_stat_http_status",
+      "capture_fresh_stat_type_error_signal",
+      "capture_fresh_stat_transport_code",
+    ] as const)
+      if (context[key] !== undefined) fields[key] = context[key];
+  return fields;
+}
+
+const FRAME_BRIDGE_SDK_PHASES = new Set(["start", "wait"]);
+const FRAME_BRIDGE_TIMEOUT_ORIGINS = new Set<
+  BrowserCaptureFailureContext["capture_frame_bridge_timeout_origin_v1"]
+>([
+  "rpc_deadline",
+  "rpc_canceled",
+  "sandbox_unavailable",
+  "sandbox_gone",
+  "unclassified",
+]);
+
+/**
+ * The frame_bridge SDK timeout pair, whole or empty: only beside that stage,
+ * with both closed values the capture recorded.
+ */
+function frameBridgeSdkFields(context?: BrowserCaptureFailureContext) {
+  if (
+    context?.capture_stage !== "frame_bridge" ||
+    context.capture_error_kind !== "timeout" ||
+    !FRAME_BRIDGE_SDK_PHASES.has(
+      context.capture_frame_bridge_sdk_phase_v1 ?? "",
+    ) ||
+    !FRAME_BRIDGE_TIMEOUT_ORIGINS.has(
+      context.capture_frame_bridge_timeout_origin_v1,
+    )
+  )
+    return {};
+  return {
+    capture_frame_bridge_sdk_phase_v1:
+      context.capture_frame_bridge_sdk_phase_v1,
+    capture_frame_bridge_timeout_origin_v1:
+      context.capture_frame_bridge_timeout_origin_v1,
+  };
+}
+
+const STATUS_SCRIPT_SELECTIONS = new Set<unknown>([
+  "staged_shm",
+  "staged_tmp",
+  "inline",
+]);
+
+// Sample by the final hex digit of the platform request ID (about 1/16).
+// The ID never enters this log. A valid stream port says nothing about the
+// subsequent screenshot, frame delivery or recovery of an earlier request.
+const STATUS_PROGRESS = new Set<unknown>([
+  ...Object.values(BROWSER_DAEMON_PROGRESS_SEQUENCES),
+  "unrecognized",
+  "unreadable",
+]);
+const STATUS_TIMES = new Set<unknown>([
+  "lt1s",
+  "lt3s",
+  "lt6s",
+  "lt7s",
+  "gte7s",
+  "unmeasured",
+]);
+
+function sampleStatusSuccess(request: NextRequest) {
+  try {
+    const id = request.headers.get("x-vercel-id");
+    return id?.endsWith("0") && BROWSER_PREVIEW_REQUEST_ID.test(id);
+  } catch {
+    return false;
+  }
+}
+
+// Keep owned-port requests separate. The helper can satisfy one from a
+// verified listener without sending the daemon a status request.
+function recordStatusSuccess(control: BrowserStatusSuccess, owned: boolean) {
+  try {
+    const { script, progress, ack, elapsed, entry_delivery, write_delivery } =
+      control;
+    if (
+      !STATUS_SCRIPT_SELECTIONS.has(script) ||
+      !STATUS_PROGRESS.has(progress) ||
+      !STATUS_TIMES.has(ack) ||
+      !STATUS_TIMES.has(elapsed) ||
+      (entry_delivery !== undefined && !STATUS_TIMES.has(entry_delivery)) ||
+      (write_delivery !== undefined && !STATUS_TIMES.has(write_delivery))
+    )
+      return;
+    const build = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    phLogger.info(
+      owned
+        ? "agent_browser_owned_status_success_sampled"
+        : "agent_browser_status_success_sampled",
+      {
+        diagnostic_version: 1,
+        ...(build &&
+          /^[a-f0-9]{40}$/i.test(build) && {
+            web_build_commit: build.toLowerCase(),
+          }),
+        script,
+        progress,
+        ack,
+        elapsed,
+        ...(entry_delivery && { entry_delivery }),
+        ...(write_delivery && { write_delivery }),
+      },
+    );
+    after(async () => {
+      try {
+        await phLogger.flush();
+      } catch {
+        /* Best-effort delivery. */
+      }
+    });
+  } catch {
+    /* A dropped sample cannot change the preview. */
+  }
+}
+
 type PreviewGetStage =
   | "resolve_session"
   | "connect_sandbox"
@@ -206,6 +492,7 @@ const unavailableGet = (
   session?: NonNullable<Awaited<ReturnType<typeof resolveSession>>>["session"],
   captureContext?: BrowserCaptureFailureContext,
   negotiatedDeferrals?: NegotiatedPreviewDeferrals,
+  selectedCloseReread?: SelectedCloseReread,
 ) => {
   const response = unavailable(error);
   if (response.status !== 503) return response;
@@ -219,9 +506,29 @@ const unavailableGet = (
     const {
       capture_active_other_command_v1: activeOtherCommand,
       capture_close_proof_failure_v1: closeProofFailure,
+      capture_close_proof_publication_v1: closeProofPublication,
+      capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
+      // Appended after every other field below, in a slot still left.
+      capture_completed_open_preconnect_held_v1: completedOpenPreconnectHeld,
+      // Appended after that, in a slot still left.
+      capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
+      // Appended after that, in a slot still left.
+      capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
+      // Appended after that, last of all, in a slot still left.
+      capture_status_script_v1: statusScript,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
+      capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
       capture_open_pre_socket_v1: _preSocketOpen,
+      // Appended last below, whole or not at all.
+      capture_fresh_stat_v1: _freshStat,
+      capture_fresh_stat_error_kind: _freshStatErrorKind,
+      capture_fresh_stat_http_status: _freshStatHttpStatus,
+      capture_fresh_stat_type_error_signal: _freshStatTypeErrorSignal,
+      capture_fresh_stat_transport_code: _freshStatTransportCode,
+      // Appended after it, whole or not at all.
+      capture_frame_bridge_sdk_phase_v1: _bridgeSdkPhase,
+      capture_frame_bridge_timeout_origin_v1: _bridgeTimeoutOrigin,
       ...captureFields
     } = captureContext ?? {};
     const fields = {
@@ -296,11 +603,141 @@ const unavailableGet = (
           : deliveredExitProgress !== undefined
             ? { capture_sdk_delivered_exit_progress_v1: deliveredExitProgress }
             : {};
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const eventFields = {
       ...logFields,
       ...(stage === "capture_frame" &&
         Object.keys(logFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS &&
         optionalCaptureField),
+    };
+    const closedFields = {
+      ...eventFields,
+      // Lowest priority: only beside that absent close proof, in a slot left after
+      // every other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        closeProofFailure === "proof_absent" &&
+        closeProofPublication !== undefined &&
+        "capture_close_proof_failure_v1" in eventFields &&
+        Object.keys(eventFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_close_proof_publication_v1: closeProofPublication,
+        }),
+    };
+    const timedFields = {
+      ...closedFields,
+      // Only beside the wait marker it times, in a slot left after every other
+      // field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        writeProgressDelivery !== undefined &&
+        "capture_sdk_wait_progress_v1" in closedFields &&
+        Object.keys(closedFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
+        }),
+    };
+    const queuedFields = {
+      ...timedFields,
+      // Only for a negotiated OPEN deferral's failed-OPEN status deadline,
+      // in a slot left after every other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        failedOpenListenerQueue !== undefined &&
+        (negotiatedDeferrals === "open" || negotiatedDeferrals === "both") &&
+        isFailedOpenStatusDeadline(captureContext) &&
+        Object.keys(timedFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
+        }),
+    };
+    const freshStat =
+      stage === "capture_frame" ? freshStatFields(captureContext) : {};
+    const statFields = {
+      ...queuedFields,
+      // Last and whole: only in slots left after every other field.
+      ...(Object.keys(queuedFields).length + Object.keys(freshStat).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && freshStat),
+    };
+    const bridgeSdk =
+      stage === "capture_frame" ? frameBridgeSdkFields(captureContext) : {};
+    const bridgeFields = {
+      ...statFields,
+      // After fresh_stat (a disjoint stage), whole, only in slots still left.
+      ...(Object.keys(statFields).length + Object.keys(bridgeSdk).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && bridgeSdk),
+    };
+    const lookup =
+      (stage === "connect_sandbox" &&
+        browserSandboxLookupFailureContext(error)) ||
+      {};
+    const lookupFields = {
+      ...bridgeFields,
+      // Last and whole: only this GET's own lookup rejection, in slots still left.
+      ...(Object.keys(bridgeFields).length + Object.keys(lookup).length <=
+        MAX_BROWSER_PREVIEW_LOG_FIELDS && lookup),
+    };
+    const heldFields = {
+      ...lookupFields,
+      // Only a fresh GET's completed-OPEN status deadline, with or without a
+      // negotiated deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (completedOpenPreconnectHeld === "present" ||
+          completedOpenPreconnectHeld === "absent") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isCompletedOpenStatusDeadline(captureContext) &&
+        Object.keys(lookupFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_completed_open_preconnect_held_v1:
+            completedOpenPreconnectHeld,
+        }),
+    };
+    const rereadFields = {
+      ...heldFields,
+      // Lowest priority: only beside the retained proof mismatch that admitted
+      // the selected-CLOSE reread, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        selectedCloseReread !== undefined &&
+        closeProofFailure === "proof_mismatch" &&
+        "capture_close_proof_failure_v1" in heldFields &&
+        Object.keys(heldFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_selected_close_reread_v1: selectedCloseReread,
+        }),
+    };
+    const liveOtherFields = {
+      ...rereadFields,
+      // Only a fresh GET's live-other status deadline, with or without a negotiated
+      // deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (liveOtherPreconnectHeld === "present" ||
+          liveOtherPreconnectHeld === "absent") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isLiveOtherStatusDeadline(captureContext) &&
+        Object.keys(rereadFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
+        }),
+    };
+    const overlapFields = {
+      ...liveOtherFields,
+      // Only a fresh GET's multi-held live-other status deadline, with or without a
+      // negotiated deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (multiHeldOverlap === "none" ||
+          multiHeldOverlap === "some" ||
+          multiHeldOverlap === "all") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isLiveOtherMultiHeldStatusDeadline(captureContext) &&
+        Object.keys(liveOtherFields).length <
+          MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...overlapFields,
+      // Only beside a logged status wait marker with the rpc_deadline origin, in
+      // a slot left after every other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        STATUS_SCRIPT_SELECTIONS.has(statusScript) &&
+        overlapFields.capture_error_kind === "timeout" &&
+        overlapFields.capture_stage === "stream_status" &&
+        overlapFields.capture_sdk_command_phase === "wait" &&
+        overlapFields.capture_sdk_wait_timeout_origin_v1 === "rpc_deadline" &&
+        typeof overlapFields.capture_sdk_wait_progress_v1 === "string" &&
+        Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_status_script_v1: statusScript,
+        }),
     });
     after(async () => {
       try {
@@ -526,7 +963,9 @@ export const GET = withServiceQueryRecovery(async function GET(
   if (!resolved) return json({ state: "expired" }, 404);
   try {
     stage = "connect_sandbox";
-    const sandbox = await connectBrowserSandbox(resolved.session);
+    const sandbox = await connectBrowserSandbox(resolved.session, {
+      observeLookupFailure: true,
+    });
     stage = "read_active_session";
     const browserSessionName = await getActiveBrowserSessionName(
       sandbox,
@@ -575,6 +1014,18 @@ export const GET = withServiceQueryRecovery(async function GET(
         {
           recognizeClosed: true,
           observeStatusProgress: true,
+          ...(sampleStatusSuccess(request) &&
+            (fresh
+              ? {
+                  onStatusSuccess: (control) =>
+                    recordStatusSuccess(control, false),
+                }
+              : {
+                  onOwnedStatusSuccess: (control) =>
+                    recordStatusSuccess(control, true),
+                })),
+          observeFreshStat: true,
+          observeFrameBridgeSdkPhase: true,
           ...(deferDuringWait && { deferDuringWait: true }),
           ...(deferDuringOpen && { deferDuringOpen: true }),
           // Display-only: input always installs a separate POST take frame first.
@@ -608,11 +1059,11 @@ export const GET = withServiceQueryRecovery(async function GET(
       browserSessionName
     )
       return json({ state: "stale" }, 409);
-    if (setupCondition) {
-      recordPreviewPending(request, "setup_only", setupCondition);
-      return json({ state: "loading" }, 202);
-    }
     if (frame === undefined) {
+      if (setupCondition) {
+        recordPreviewPending(request, "setup_only", setupCondition);
+        return json({ state: "loading" }, 202);
+      }
       const response = json(
         {
           state: resolved.session.state,
@@ -624,12 +1075,59 @@ export const GET = withServiceQueryRecovery(async function GET(
       if (deferralReason) recordPreviewPending(request, deferralReason);
       return response;
     }
-    return json({ state: resolved.session.state, frame, now: Date.now() });
+    const frameImage = typeof frame.image === "string" ? frame.image : "";
+    const frameHash = createHash("sha256").update(frameImage).digest("hex");
+    const etagDigest = createHash("sha256")
+      .update(
+        JSON.stringify([
+          resolved.session.state,
+          browserSessionName,
+          frame.width ?? 0,
+          frame.height ?? 0,
+          frameHash,
+        ]),
+      )
+      .digest("hex")
+      .slice(0, 32);
+    const etag = `"${etagDigest}"`;
+    const frameHeaders = {
+      ETag: etag,
+      "Cache-Control": "private, no-cache",
+    };
+    if (etagMatches(request.headers?.get?.("if-none-match") ?? null, etag)) {
+      return new NextResponse(null, { status: 304, headers: frameHeaders });
+    }
+    const requestedFrameHash = parseIfFrameHash(query);
+    if (requestedFrameHash && requestedFrameHash === frameHash) {
+      const { image: _omitted, ...frameMeta } = frame;
+      return json(
+        {
+          state: resolved.session.state,
+          frame: frameMeta,
+          frameHash,
+          frameUnchanged: true,
+          now: Date.now(),
+        },
+        200,
+        frameHeaders,
+      );
+    }
+    return json(
+      {
+        state: resolved.session.state,
+        frame,
+        frameHash,
+        now: Date.now(),
+      },
+      200,
+      frameHeaders,
+    );
   } catch (error) {
     const session = resolved.session;
     const activeSessionRead =
-      (stage === "read_active_session" || stage === "verify_active_session") &&
-      request.nextUrl.searchParams.get("fresh") === "1"
+      stage === "read_active_session" ||
+      (stage === "verify_active_session" &&
+        request.nextUrl.searchParams.get("fresh") === "1")
         ? browserSessionReadFailureContext(error)
         : undefined;
     const missingActiveSession =
@@ -645,6 +1143,9 @@ export const GET = withServiceQueryRecovery(async function GET(
       stage === "capture_frame" &&
       request.nextUrl.searchParams.get("fresh") === "1" &&
       hasRecentSelectedCloseReceipt(captureContext);
+    // Only this exact path reports how its reread ended; "skipped" until attempted.
+    let selectedCloseReread: SelectedCloseReread | undefined =
+      missingSocketAfterSelectedClose ? "skipped" : undefined;
     if (
       (missingActiveSession ||
         missingFreshFrame ||
@@ -661,6 +1162,7 @@ export const GET = withServiceQueryRecovery(async function GET(
         request.signal,
         AbortSignal.timeout(1_500),
       ]);
+      let rereadReturned = false;
       try {
         const current = await getConvexClient(signal).query(
           api.browserHandoffs.getForBackend,
@@ -671,6 +1173,7 @@ export const GET = withServiceQueryRecovery(async function GET(
             allowEnded: true,
           },
         );
+        rereadReturned = true;
         if (
           !signal.aborted &&
           current?.state === "closed" &&
@@ -681,8 +1184,26 @@ export const GET = withServiceQueryRecovery(async function GET(
         ) {
           return json({ state: "closed" }, 410);
         }
+        if (missingSocketAfterSelectedClose)
+          selectedCloseReread = signal.aborted
+            ? "aborted"
+            : current?.sessionId === session.sessionId &&
+                current.runId === session.runId &&
+                current.userId === resolved.userId &&
+                current.runActive === true &&
+                typeof current.state === "string" &&
+                current.state !== "closed"
+              ? "still_active"
+              : "unconfirmed";
       } catch {
         // Retain the original capture failure if closure cannot be confirmed.
+        // A returned row whose checks threw reports nothing rather than a guess.
+        if (missingSocketAfterSelectedClose)
+          selectedCloseReread = rereadReturned
+            ? undefined
+            : signal.aborted
+              ? "aborted"
+              : "failed";
       }
     }
     return unavailableGet(
@@ -693,6 +1214,7 @@ export const GET = withServiceQueryRecovery(async function GET(
       resolved.session,
       captureContext,
       negotiatedDeferrals,
+      selectedCloseReread,
     );
   }
 });
@@ -707,7 +1229,61 @@ type BrowserAction = {
   height?: unknown;
   requestId?: unknown;
   note?: unknown;
+  saveLogin?: unknown;
 };
+
+type SaveLoginRequest = {
+  name: string;
+  accountRole: string;
+  origins: string[];
+  checkPath?: string;
+  identityMarker?: string;
+  scope: "personal" | "project";
+  replaceSavedLoginId?: Id<"saved_logins">;
+};
+
+/** Shape only: the backend owns the field rules and reports their messages. */
+function parseSaveLogin(value: unknown): SaveLoginRequest | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const save = value as Record<string, unknown>;
+  const optional = (key: string) =>
+    save[key] === undefined || typeof save[key] === "string";
+  if (
+    typeof save.name !== "string" ||
+    typeof save.accountRole !== "string" ||
+    !Array.isArray(save.origins) ||
+    !save.origins.every((origin) => typeof origin === "string") ||
+    (save.scope !== "personal" && save.scope !== "project") ||
+    !optional("checkPath") ||
+    !optional("identityMarker") ||
+    !optional("replaceSavedLoginId")
+  )
+    return null;
+  return {
+    name: save.name,
+    accountRole: save.accountRole,
+    origins: save.origins as string[],
+    scope: save.scope,
+    ...(save.checkPath !== undefined && {
+      checkPath: save.checkPath as string,
+    }),
+    ...(save.identityMarker !== undefined && {
+      identityMarker: save.identityMarker as string,
+    }),
+    ...(save.replaceSavedLoginId !== undefined && {
+      replaceSavedLoginId: save.replaceSavedLoginId as Id<"saved_logins">,
+    }),
+  };
+}
+
+const savedLoginMessage = (error: unknown) =>
+  error instanceof ConvexError &&
+  typeof error.data === "object" &&
+  error.data !== null &&
+  error.data.code === "VALIDATION_ERROR" &&
+  typeof error.data.message === "string"
+    ? error.data.message
+    : null;
 
 /**
  * Apply authenticated browser controls with the existing grant, rollback and
@@ -871,6 +1447,7 @@ export async function POST(
           (context) => {
             captureContext = context;
           },
+          { freshScreenshotOnly: true },
         ),
         startBrowserRelay(
           sandbox,
@@ -954,6 +1531,16 @@ export async function POST(
         requestId: body.requestId as string,
         note: (body.note as string | undefined) ?? "",
       });
+    const saveLogin =
+      body.saveLogin === undefined ? undefined : parseSaveLogin(body.saveLogin);
+    // Refused before resume begins: the user keeps control and can fix it.
+    const saveRefused = (error: string, status: number) =>
+      json({ error, saveLoginRejected: true }, status);
+    if (saveLogin === null) return saveRefused("Invalid saved login", 400);
+    if (saveLogin && !(await isSavedTestLoginsEnabled(userId)))
+      // The worker of a run without the flag never takes a save, so a request
+      // created now would stay pending.
+      return saveRefused("Saved logins are not available", 403);
     if (session.runActive === false || session.state === "agent") {
       try {
         const continuation = await saveNote();
@@ -961,6 +1548,7 @@ export async function POST(
           state: session.state,
           restart: !continuation.runActive,
           continuation,
+          ...(saveLogin && { loginSave: "unavailable" }),
         });
       } catch {
         return json(
@@ -974,6 +1562,36 @@ export async function POST(
       body.browserSessionName.length > 80
     )
       return json({ error: "A current browser frame is required" }, 400);
+    let loginSave: "requested" | "pending" | undefined;
+    if (saveLogin && session.loginSavePending) {
+      // An earlier exit attempt recorded it; the worker takes it on resume.
+      loginSave = "pending";
+    } else if (saveLogin) {
+      let requested: "requested" | "pending" | "unavailable" | "not_taken";
+      try {
+        requested = await convex.mutation(
+          api.browserHandoffs.requestLoginSaveForBackend,
+          {
+            ...scope,
+            grant: typeof body.grant === "string" ? body.grant : "",
+            ...saveLogin,
+          },
+        );
+      } catch (error) {
+        const message = savedLoginMessage(error);
+        return message
+          ? saveRefused(message, 400)
+          : saveRefused("Could not save the login. Please try again.", 503);
+      }
+      if (requested === "unavailable") return json({ state: "stale" }, 409);
+      // The run's worker started without saved logins and will never take it.
+      if (requested === "not_taken")
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
+      loginSave = requested;
+    }
     const started = await convex.mutation(
       api.browserHandoffs.beginResumeForBackend,
       {
@@ -1028,6 +1646,7 @@ export async function POST(
         (context) => {
           captureContext = context;
         },
+        { freshScreenshotOnly: true },
       );
       if (Date.now() - frame.capturedAt > 15_000) {
         captureFrameAgeExceeded = true;
@@ -1051,7 +1670,13 @@ export async function POST(
         agent_id: session.agentId,
       });
       after(() => phLogger.flush());
-      return json({ state: "agent", frame, continuation, restart: false });
+      return json({
+        state: "agent",
+        frame,
+        continuation,
+        restart: false,
+        ...(loginSave && { loginSave }),
+      });
     } catch (error) {
       if (unpaused) {
         try {

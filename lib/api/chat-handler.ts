@@ -1,10 +1,15 @@
-import { setupChatStreamResumption } from "@/lib/api/chat-stream-resumption";
+import {
+  getPooledResumableStreamContext,
+  setupChatStreamResumption,
+} from "@/lib/api/chat-stream-resumption";
+import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
   getLatestUserTaskText,
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
+import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
 import { createChatFinishObserver } from "@/lib/api/chat-finish-observer";
 import { markLoopRecoveryCheckpoint } from "@/lib/chat/message-reconciliation";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
@@ -17,6 +22,14 @@ import {
 } from "@/lib/experiments/regional-subscription-first.server";
 import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { hasCompletedAssistantText } from "@/lib/analytics/free-activation";
+import {
+  enforceFreeAgentActivationAskAdmission,
+  evaluateFreeAgentActivation,
+  isFinalAssistantSaveReceipt,
+  parseDeferredRegenerateAssistantIds,
+  persistThenRecordFreeAgentAskResponse,
+  type FreeAgentActivationEnrollment,
+} from "@/lib/activation/free-agent-activation.server";
 import {
   appendProviderEmptyResponseFailure,
   getProviderOutputDiagnostics,
@@ -41,7 +54,6 @@ import { systemPrompt } from "@/lib/system-prompt";
 import { getResumeSection } from "@/lib/system-prompt/resume";
 import {
   AGENT_MAX_STREAM_DURATION_MS,
-  BUDGET_EXHAUSTION_FINISH_REASON,
   getAgentAutoContinueStopSource,
 } from "@/lib/chat/stop-conditions";
 import { createTools } from "@/lib/ai/tools";
@@ -49,6 +61,7 @@ import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { assertTermsAccepted } from "@/lib/legal/terms-acceptance.server";
 import type {
   LimitRescueRequest,
   Todo,
@@ -75,20 +88,7 @@ import {
   acquireFreeRunConcurrencyLock,
   checkFreeMonthlyCostLimit,
   checkRateLimit,
-  deductUsage,
-  deductUsageDelta,
-  addUsageDeductionDelta,
   createUsageSettlementState,
-  getUsageSettlementInitialDeduction,
-  getUnsettledUsagePoints,
-  getPaidDailyFreeAllowanceStatus,
-  hasPaidDailyFreeAllowanceConsent,
-  paidDailyFreeAllowanceStatusToMetadata,
-  recordPaidDailyFreeAllowanceCost,
-  recordFreeMonthlyCost,
-  replaceUsageSettlementState,
-  reservePaidDailyFreeAllowanceRequest,
-  shouldSettleUsageMidRun,
   type PaidDailyFreeAllowanceReservation,
   UsageRefundTracker,
 } from "@/lib/rate-limit";
@@ -97,13 +97,17 @@ import {
   captureBudgetSnapshot,
 } from "@/lib/chat/budget-monitor";
 import { UsageTracker } from "@/lib/usage-tracker";
-import type { UsageLogPersistence } from "@/lib/db/actions";
 import {
   getMaxTokensForSubscription,
   safeCountTokens,
 } from "@/lib/token-utils";
 import { ChatSDKError } from "@/lib/errors";
 import PostHogClient from "@/app/posthog";
+import {
+  checkFreeCostCapWithExposure,
+  freeAllowancePolicyForAssignment,
+  resolveFreeAllowanceResetAssignment,
+} from "@/lib/experiments/free-allowance-reset";
 import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
 import {
   captureAgentBudgetAbort,
@@ -111,18 +115,18 @@ import {
   captureToolCalls,
   captureIncompleteUsageCost,
   captureUsageCost,
-  captureUsageSettlement,
   createChatLogger,
   resolveAgentAbortSource,
   shutdownPostHog,
   type ChatLogger,
 } from "@/lib/api/chat-logger";
 import {
-  KIMI_MAX_REASONING_EFFORT,
-  shouldUseMaxKimiReasoning,
-} from "@/lib/ai/kimi-reasoning";
+  createMidRunUsageSettler,
+  settleFinalChatUsage,
+} from "@/lib/api/chat-usage-settlement";
 import {
   countFileAttachments,
+  createStreamMessageMetadata,
   stripImageAttachments,
   sendRateLimitWarnings,
   isProviderApiError,
@@ -139,13 +143,13 @@ import {
   getRetryFallbackModel,
   isAutoModelSelectionForRetry,
   isExplicitDeepSeekProSelectionForRetry,
-  resolveServedModelForCostAccounting,
   shouldRetryAbliterationError,
 } from "@/lib/api/chat-stream-helpers";
 import { geolocation } from "@vercel/functions";
 import { AbliterationVisionError } from "@/lib/chat/abliteration-vision";
 import { NextRequest } from "next/server";
 import {
+  commitFreeAskRegenerateChain,
   getMessagesByChatId,
   getNotes,
   getUserCustomization,
@@ -154,6 +158,7 @@ import {
   saveMessage,
   updateChat,
   updateChatTitle,
+  validateFreeAskRegenerateChain,
 } from "@/lib/db/actions";
 import {
   createCancellationSubscriber,
@@ -166,6 +171,7 @@ import {
   createVisionSummaryRecoveryController,
   describeImageAttachmentsWithAuxiliaryVision,
   describeImageWithAuxiliaryVision,
+  getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
 import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
 import {
@@ -192,7 +198,6 @@ import {
   getEmptyProcessedMessagesMetadata,
 } from "@/lib/utils/local-attachment-messages";
 import { after } from "next/server";
-import { createResumableStreamContext } from "resumable-stream";
 import {
   writeUploadStartStatus,
   writeUploadCompleteStatus,
@@ -201,7 +206,6 @@ import {
 import { Id } from "@/convex/_generated/dataModel";
 import { phLogger } from "@/lib/posthog/server";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
-import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { buildAgentStepLimitTelemetry } from "@/lib/analytics/agent-step-limit-telemetry";
 import {
@@ -211,12 +215,10 @@ import {
 } from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import {
-  capturePaidDailyFreeAllowanceServerEvent,
+  attemptPaidDailyFreeAllowanceRescue,
   createPaidDailyFreeAllowanceBudgetSnapshot,
-  createPaidDailyFreeAllowanceRateLimitInfo,
   createPaidDailyFreeAllowanceUsageLogContext,
-  getPaidDailyFreeAllowanceModel,
-  getRateLimitErrorCapReason,
+  releasePaidDailyFreeAllowanceLease,
 } from "@/lib/api/paid-daily-free-allowance-rescue";
 import {
   createProviderContentBlockedFinishReasonError,
@@ -225,7 +227,16 @@ import {
   getProviderStatusCode,
   getUserFriendlyProviderError,
   isProviderContentFilterFinishReason,
+  isRetriableProviderStreamDisconnectError,
 } from "@/lib/utils/error-utils";
+import { getFailedOpenRouterProviderSlug } from "@/lib/api/provider-terminal-error";
+import {
+  getPaidRecoveryBillingRateCap,
+  isPaidDeepSeekRecoveryModel,
+} from "@/lib/chat/paid-deepseek-recovery";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
+import { messagesNeedMaxVisionModel } from "@/lib/ai/max-text-model";
 import {
   requireChatId,
   requireChatMessagesArray,
@@ -236,12 +247,12 @@ import {
 import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
 import { isDesktopPreference } from "@/lib/sandbox/environment";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
-import { canAgentUseSchedules } from "@/lib/schedules/access";
+import { canUseSchedules } from "@/lib/schedules/access";
 import {
   createAgentStream,
   initAgentStreamState,
   recordExplicitModelFallback,
-  resetServedModelTelemetryForRetry,
+  resetAgentStreamStateForRetry,
   retryUsesDifferentModel,
   type AgentStreamContext,
 } from "@/lib/api/agent-stream-runner";
@@ -268,7 +279,7 @@ import { FREE_RUN_LOCK_TTL_SECONDS } from "@/lib/rate-limit/free-config";
 
 function getStreamContext() {
   try {
-    return createResumableStreamContext({ waitUntil: after });
+    return getPooledResumableStreamContext({ waitUntil: after });
   } catch (_) {
     return null;
   }
@@ -311,20 +322,13 @@ export const createChatHandler = () => {
       ) {
         return;
       }
-      const result = await recordPaidDailyFreeAllowanceCost(
-        paidDailyFreeAllowanceUserId,
-        0,
-        paidDailyFreeAllowanceReservation,
-      );
-      paidDailyFreeAllowanceFinalized = result.recorded;
-      if (!result.recorded) {
-        phLogger.warn("Paid daily free allowance lease release failed", {
+      paidDailyFreeAllowanceFinalized =
+        await releasePaidDailyFreeAllowanceLease({
           userId: paidDailyFreeAllowanceUserId,
           chatId: outerChatId,
           endpoint,
-          cost_record_failure_reason: result.unavailableReason,
+          reservation: paidDailyFreeAllowanceReservation,
         });
-      }
     };
     const releaseFreeRunLockOnce = async () => {
       const release = releaseFreeRunLock;
@@ -351,6 +355,7 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate,
         limitRescue: rawLimitRescue,
         projectId: rawProjectId,
+        deferredRegenerateAssistantIds: rawDeferredRegenerateAssistantIds,
       } = rawRequestBody as {
         messages: unknown;
         mode: unknown;
@@ -365,15 +370,23 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate?: boolean;
         limitRescue?: unknown;
         projectId?: unknown;
+        deferredRegenerateAssistantIds?: unknown;
       };
       const mode = requireVercelChatMode(rawMode);
       const chatId = requireChatId(rawChatId);
+      const deferredRegenerateAssistantIds =
+        parseDeferredRegenerateAssistantIds(rawDeferredRegenerateAssistantIds, {
+          regenerate: regenerate === true,
+        });
       const analyticsRequestContext = readAnalyticsRequestContext(req.headers);
       const requestedProjectId = requireOptionalIdentifier(
         "projectId",
         rawProjectId,
       );
-      const isAutoContinue = rawIsAutoContinue === true;
+      // Only Agent turns continue automatically. On Ask the flag is just
+      // client input, which must not hide the user's turn or exempt the
+      // reply from free Ask accounting.
+      const isAutoContinue = isAgentMode(mode) && rawIsAutoContinue === true;
       const isAutomaticContinuation =
         isAutoContinue && rawIsAutomaticContinuation === true;
       outerChatId = chatId;
@@ -396,16 +409,32 @@ export const createChatHandler = () => {
       });
       const requestMessages = requireChatMessagesArray(messages);
 
+      const identity = await getUserIDAndPro(req);
       const {
         userId,
         subscription,
         organizationId,
         freeQuotaSubject: legacyQuotaSubject,
         freeUsageQuotaSubject,
-      } = await getUserIDAndPro(req);
+        analyticsAccountCohort,
+        accountCreatedAt,
+      } = identity;
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
       paidDailyFreeAllowanceUserId = userId;
       const freeUsageSubject = freeQuotaSubject ?? userId;
+      // Never rejects; overlaps the remaining preflight and is awaited only
+      // at the cost-cap check, where exposure is recorded.
+      const freeAllowanceResetAssignmentPromise =
+        subscription === "free"
+          ? resolveFreeAllowanceResetAssignment({
+              posthog: (posthog ??= PostHogClient()),
+              userId,
+              subscription,
+              freeUsageSubject,
+              accountCreatedAt,
+              analyticsAccountCohort,
+            })
+          : Promise.resolve(undefined);
       let selectedModelOverride: SelectedModel | undefined = toConnectionModel(
         normalizeSelectedModelOverrideForSubscription(
           coerceSelectedModel(rawSelectedModel ?? null),
@@ -424,6 +453,11 @@ export const createChatHandler = () => {
         retryNetworkFailure: true,
         signal: req.signal,
       });
+      await assertTermsAccepted({
+        userId,
+        accountCreatedAt,
+        signal: req.signal,
+      });
       await enforceRegionalSubscriptionFirst({
         userId,
         subscription,
@@ -432,15 +466,34 @@ export const createChatHandler = () => {
       });
       usageRefundTracker.setUser(userId, subscription, organizationId);
       assertChatModeAccess({ mode, subscription });
+      if (deferredRegenerateAssistantIds && subscription !== "free") {
+        throw new ChatSDKError(
+          "bad_request:api",
+          "Deferred regeneration is only available for free Ask requests.",
+          {
+            invalid_request_field: "deferredRegenerateAssistantIds",
+            invalid_request_field_reason: "free_ask_only",
+          },
+        );
+      }
+      let freeAgentActivation: FreeAgentActivationEnrollment | undefined;
       if (subscription === "free") {
         const lock = await acquireFreeRunConcurrencyLock(
           freeUsageSubject,
           FREE_RUN_LOCK_TTL_SECONDS,
         );
         releaseFreeRunLock = lock.release;
+        // Under the run lock and before quota or provider work, so parallel
+        // tabs cannot pass the introduction limit. This route is Ask-only.
+        freeAgentActivation = await evaluateFreeAgentActivation({
+          request: req,
+          identity,
+          posthog: (posthog ??= PostHogClient()),
+        });
+        await enforceFreeAgentActivationAskAdmission(freeAgentActivation);
       }
       const userLocation = geolocation(req);
-      const { triggerRegion: executionRegion, requestRegionClass } =
+      const { triggerRegion: executionRegion } =
         getRegionalExecutionContextForVercelRequest(req, userLocation);
 
       // Add user context to logger (only region, not full location for privacy)
@@ -533,7 +586,7 @@ export const createChatHandler = () => {
           ? stripImageAttachments(fetched.truncatedMessages)
           : fetched.truncatedMessages;
 
-      const baseTodos: Todo[] = getBaseTodosForRequest(
+      let baseTodos: Todo[] = getBaseTodosForRequest(
         (chat?.todos as unknown as Todo[]) || [],
         { regenerate },
       );
@@ -564,9 +617,31 @@ export const createChatHandler = () => {
         projectId: projectContext.projectId,
       });
 
+      // The capped-refill stage is frozen for this request's check and
+      // settlement.
+      const freeAllowanceResetAssignment =
+        await freeAllowanceResetAssignmentPromise;
+      const freeAllowance = freeAllowancePolicyForAssignment(
+        freeAllowanceResetAssignment,
+      );
       const freeMonthlyBudgetSnapshot =
         subscription === "free"
-          ? await checkFreeMonthlyCostLimit(freeUsageSubject)
+          ? await checkFreeCostCapWithExposure(
+              () =>
+                checkFreeMonthlyCostLimit(
+                  freeUsageSubject,
+                  undefined,
+                  freeAllowance,
+                ),
+              {
+                posthog,
+                userId,
+                assignment: freeAllowanceResetAssignment,
+                surface: isAgentMode(mode) ? "agent" : "ask",
+                mode,
+                dedupeId: requestId,
+              },
+            )
           : null;
 
       // Free ask: pre-flight rate-limit before any token counting/model work.
@@ -706,9 +781,12 @@ export const createChatHandler = () => {
       const findingHuntAssignment = isAgentMode(mode)
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
-      const scheduleToolAssignment = isAgentMode(mode)
-        ? canAgentUseSchedules(userId, subscription)
+      // Ask never receives the bug bounty report tool.
+      const findingBountyReportAssignment = isAgentMode(mode)
+        ? isFindingBountyReportEnabled(userId)
         : Promise.resolve(false);
+      const scheduleToolsEnabled =
+        isAgentMode(mode) && canUseSchedules(subscription);
       const notesEnabled =
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);
@@ -757,97 +835,21 @@ export const createChatHandler = () => {
             freeQuotaSubject,
           ));
       } catch (error) {
-        if (!(error instanceof ChatSDKError)) {
-          throw error;
-        }
-
-        const capReason = getRateLimitErrorCapReason(error);
-        if (capReason !== "monthly_exhausted") {
-          if (limitRescue) {
-            capturePaidDailyFreeAllowanceServerEvent({
-              event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceBlocked,
-              userId,
-              subscription,
-              mode,
-              chatId,
-              endpoint,
-              extra: {
-                blocked_reason: "not_monthly_exhausted",
-                cap_reason: capReason,
-              },
-            });
-          }
-          throw error;
-        }
-
-        const allowanceContext = {
-          userId,
-          subscription,
-          mode,
-          capReason,
-          hasAttachments: fileCounts.totalFiles > 0,
-          selectedModel: selectedModelOverride ?? null,
-        };
-        const allowanceStatus =
-          await getPaidDailyFreeAllowanceStatus(allowanceContext);
-        const allowanceMetadata =
-          paidDailyFreeAllowanceStatusToMetadata(allowanceStatus);
-        error.metadata = {
-          ...error.metadata,
-          paidDailyFreeAllowance: allowanceMetadata,
-        };
-
-        if (!hasPaidDailyFreeAllowanceConsent(allowanceStatus, limitRescue)) {
-          throw error;
-        }
-
-        const allowanceReservation = await reservePaidDailyFreeAllowanceRequest(
-          allowanceContext,
-          { requireExistingConsent: !limitRescue },
-        );
-        error.metadata = {
-          ...error.metadata,
-          paidDailyFreeAllowance: paidDailyFreeAllowanceStatusToMetadata(
-            allowanceReservation.status,
-          ),
-        };
-
-        if (!allowanceReservation.allowed) {
-          capturePaidDailyFreeAllowanceServerEvent({
-            event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceBlocked,
-            userId,
-            subscription,
-            mode,
-            chatId,
-            endpoint,
-            reservation: allowanceReservation,
-            extra: {
-              blocked_reason:
-                allowanceReservation.blockReason ??
-                allowanceReservation.status.unavailableReason,
-              cap_reason: capReason,
-            },
-          });
-          throw error;
-        }
-
-        paidDailyFreeAllowanceReservation = allowanceReservation;
-        selectedModel = getPaidDailyFreeAllowanceModel(mode);
-        chatLogger.setChat(chatLogContext, selectedModel);
-        rateLimitInfo =
-          createPaidDailyFreeAllowanceRateLimitInfo(allowanceReservation);
-        capturePaidDailyFreeAllowanceServerEvent({
-          event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceStarted,
+        const rescue = await attemptPaidDailyFreeAllowanceRescue({
+          error,
           userId,
           subscription,
           mode,
           chatId,
           endpoint,
-          reservation: allowanceReservation,
-          extra: {
-            selected_model: selectedModel,
-          },
+          limitRescue,
+          hasAttachments: fileCounts.totalFiles > 0,
+          selectedModelOverride,
         });
+        paidDailyFreeAllowanceReservation = rescue.reservation;
+        selectedModel = rescue.selectedModel;
+        chatLogger.setChat(chatLogContext, selectedModel);
+        rateLimitInfo = rescue.rateLimitInfo;
       }
 
       const activeFlashRoutingAssignment = getActiveFlashRoutingAssignment(
@@ -895,6 +897,43 @@ export const createChatHandler = () => {
       );
 
       chatLogger.getBuilder().setAssistantId(assistantMessageId);
+
+      // A potentially gated free Ask regeneration keeps the old answer saved
+      // through setup, generation, cancellation and persistence failures.
+      // Here, after every admission/preflight check, only verify (read-only)
+      // that the owned trailing chain is exactly the one being replaced; the
+      // old chain is deleted only after the replacement is durably saved.
+      // Regenerate history already excludes that chain.
+      if (deferredRegenerateAssistantIds) {
+        await validateFreeAskRegenerateChain({
+          chatId,
+          userId,
+          expectedAssistantIds: deferredRegenerateAssistantIds,
+        });
+        if (todos !== undefined) {
+          baseTodos = getBaseTodosForRequest(todos, { regenerate });
+        }
+      }
+      // `supersededAssistantId` is only ever this handler's own primary
+      // attempt ID, passed after a successful provider retry.
+      const commitDeferredRegenerate = deferredRegenerateAssistantIds
+        ? (
+              replacementAssistantId: string,
+              finalTodos: Todo[],
+              supersededAssistantId?: string,
+            ) =>
+            () =>
+              commitFreeAskRegenerateChain({
+                chatId,
+                userId,
+                expectedAssistantIds: deferredRegenerateAssistantIds,
+                replacementAssistantId,
+                ...(supersededAssistantId !== undefined && {
+                  supersededAssistantId,
+                }),
+                todos: finalTodos,
+              })
+        : undefined;
 
       // Start cancellation subscriber (Redis pub/sub with fallback to polling)
       let subscriberStopped = false;
@@ -1029,7 +1068,9 @@ export const createChatHandler = () => {
                 notesRelevantRecallEnabled:
                   notesEnabled && (await notesRecallAssignment),
                 findingHuntToolsEnabled: await findingHuntAssignment,
-                ...((await scheduleToolAssignment) && {
+                findingBountyReportToolsEnabled:
+                  await findingBountyReportAssignment,
+                ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),
                 signal: userStopSignal.signal,
@@ -1231,8 +1272,7 @@ export const createChatHandler = () => {
                   writer,
                   (title) => updateChatTitle({ chatId, title }),
                   (costDollars) => {
-                    usageTracker.providerCost += costDollars;
-                    usageTracker.nonModelCost += costDollars;
+                    usageTracker.addTitleGenerationCost(costDollars);
                     chatLogger?.getBuilder().addToolCost(costDollars);
                   },
                 )
@@ -1340,12 +1380,6 @@ export const createChatHandler = () => {
 
             const configuredModelId =
               trackedProvider.languageModel(selectedModel).modelId;
-            const useMaxKimiReasoning = shouldUseMaxKimiReasoning({
-              subscription,
-              mode,
-              selectedModel,
-              configuredModelId,
-            });
             const streamStartTime = Date.now();
             const budgetMonitor = effectiveBudgetSnapshot
               ? new BudgetMonitor(
@@ -1378,10 +1412,27 @@ export const createChatHandler = () => {
                     mode,
                     selectedModelOverride,
                     {
-                      hasImageInputs: requestHasImages,
+                      // Ergo reads neither images nor PDFs.
+                      hasImageInputs:
+                        requestHasImages ||
+                        messagesNeedMaxVisionModel(fetched.truncatedMessages) ||
+                        messagesNeedMaxVisionModel(processedMessages),
+                      subscription,
                     },
                   );
             let activeModelName = selectedModel;
+            const paidDeepSeekRoute =
+              selectedModelOverride !== "hackerai-max" &&
+              isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
+            // A recovery model the user did not pick bills at no more than
+            // DeepSeek 1017's rates.
+            usageTracker.setModelBillingRateCap(
+              getPaidRecoveryBillingRateCap({
+                routeModel: selectedModel,
+                subscription,
+                selectedModelOverride,
+              }),
+            );
 
             let hasRecordedUsage = false;
             // Snapshot cache tokens before fallback retry so we can isolate fallback-only metrics
@@ -1391,7 +1442,28 @@ export const createChatHandler = () => {
               subscription === "free" || paidDailyFreeAllowanceReservation
                 ? null
                 : createUsageSettlementState(rateLimitInfo);
-            let usageSettlementSequence = 0;
+            const {
+              settleUsageAfterStep,
+              getMidRunCount: getUsageSettlementMidRunCount,
+            } = createMidRunUsageSettler({
+              isUsageRecorded: () => hasRecordedUsage,
+              usageSettlementState,
+              userId,
+              organizationId,
+              chatId,
+              endpoint,
+              mode,
+              subscription,
+              getSelectedModel: () => selectedModel,
+              requestId,
+              extraUsageConfig,
+              usageTracker,
+              usageRefundTracker,
+              posthog,
+              routingExperimentContext,
+              state,
+              onBudgetExhausted: () => userStopSignal.abort(),
+            });
 
             // Observe title cost readiness before settlement, without overlapping timers.
             const deductAccumulatedUsage = async (
@@ -1421,205 +1493,53 @@ export const createChatHandler = () => {
                     sandboxCostRecorded = true;
 
                     if (!usageTracker.hasUsage) {
-                      // Release an unused rescue lease so a failed provider start
-                      // does not block the user's next sequential rescue.
+                      // Release an unused rescue lease and refund any preflight
+                      // reservation so a failed provider start does not charge
+                      // preflight or block the user's next sequential rescue.
                       if (paidDailyFreeAllowanceReservation) {
                         await releasePaidDailyFreeAllowanceReservation();
                         hasRecordedUsage = paidDailyFreeAllowanceFinalized;
                       }
+                      await usageRefundTracker.refund();
                       // Nothing billable survived, but discarded retries were
                       // still incurred. Report them without charging.
                       await reportIncompleteAskUsageCost?.("settlement");
                       return;
                     }
                     hasRecordedUsage = true;
-                    const usageRecordArgs = {
+                    const settled = await settleFinalChatUsage({
+                      userId,
+                      organizationId,
+                      chatId,
+                      assistantMessageId: assistantMessageIdForUsage,
+                      endpoint,
+                      mode,
+                      subscription,
                       selectedModel,
                       selectedModelOverride,
-                      responseModel: state.responseModel,
                       configuredModelId,
-                      accountingModel: resolveServedModelForCostAccounting({
-                        modelName: activeModelName,
-                        responseModel: state.responseModel,
-                        mode,
-                      }),
+                      activeModelName,
+                      estimatedInputTokens,
+                      extraUsageConfig,
                       rateLimitInfo,
-                    };
-                    let usageCostRecord =
-                      usageTracker.createUsageCostRecord(usageRecordArgs);
-
-                    // Use the same resolved provider/hybrid total that powers
-                    // mid-run settlement. This preserves authoritative step costs
-                    // and estimates only the individual steps missing provider cost.
-                    const settledCostDollars = usageCostRecord.costDollars;
-                    let usageLog: UsageLogPersistence | "not_applicable" =
-                      "not_applicable";
-
+                      usageTracker,
+                      usageRefundTracker,
+                      usageSettlementState,
+                      state,
+                      paidDailyFreeAllowanceReservation,
+                      freeUsageSubject,
+                      freeAllowance,
+                    });
                     if (paidDailyFreeAllowanceReservation) {
-                      const allowanceCostRecord =
-                        await recordPaidDailyFreeAllowanceCost(
-                          userId,
-                          usageCostRecord.costDollars,
-                          paidDailyFreeAllowanceReservation,
-                        );
                       paidDailyFreeAllowanceFinalized =
-                        allowanceCostRecord.recorded;
-                      if (!allowanceCostRecord.recorded) {
-                        phLogger.warn(
-                          "Paid daily free allowance cost recording failed",
-                          {
-                            userId,
-                            chatId,
-                            endpoint,
-                            mode,
-                            subscription,
-                            selected_model: selectedModel,
-                            cost_dollars: usageCostRecord.costDollars,
-                            cost_record_failure_reason:
-                              allowanceCostRecord.unavailableReason,
-                          },
-                        );
-                      }
-                      usageLog = await usageTracker.log({
-                        userId,
-                        organizationId,
-                        chatId,
-                        assistantMessageId: assistantMessageIdForUsage,
-                        endpoint,
-                        mode,
-                        subscription,
-                        selectedModel,
-                        selectedModelOverride,
-                        responseModel: state.responseModel,
-                        configuredModelId,
-                        accountingModel: usageRecordArgs.accountingModel,
-                        rateLimitInfo,
-                        modelFallback: state.usageModelFallback,
-                      });
-                      const cutOff = state.stoppedDueToBudgetExhaustion;
-                      capturePaidDailyFreeAllowanceServerEvent({
-                        event: cutOff
-                          ? PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceCutOff
-                          : PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceSucceeded,
-                        userId,
-                        subscription,
-                        mode,
-                        chatId,
-                        endpoint,
-                        reservation: paidDailyFreeAllowanceReservation,
-                        extra: {
-                          cost_dollars: usageCostRecord.costDollars,
-                          model_cost_dollars: usageCostRecord.modelCostDollars,
-                          non_model_cost_dollars:
-                            usageCostRecord.nonModelCostDollars,
-                          selected_model: selectedModel,
-                          response_model: state.responseModel,
-                          cost_source: usageCostRecord.costSource,
-                          paid_daily_free_allowance_cost_recorded:
-                            allowanceCostRecord.recorded,
-                          paid_daily_free_allowance_cost_record_failure_reason:
-                            allowanceCostRecord.recorded
-                              ? undefined
-                              : allowanceCostRecord.unavailableReason,
-                          paid_daily_free_allowance_cost_record_next_dollars:
-                            allowanceCostRecord.recorded
-                              ? allowanceCostRecord.nextCostDollars
-                              : undefined,
-                        },
-                      });
-                    } else if (subscription === "free") {
-                      await recordFreeMonthlyCost(
-                        freeUsageSubject,
-                        usageCostRecord.costDollars,
-                      );
-                    } else {
-                      const deductionResult = await deductUsage(
-                        userId,
-                        subscription,
-                        estimatedInputTokens,
-                        usageTracker.inputTokens,
-                        usageTracker.outputTokens,
-                        extraUsageConfig,
-                        settledCostDollars,
-                        selectedModel,
-                        usageTracker.nonModelCost,
-                        organizationId,
-                        usageSettlementState
-                          ? getUsageSettlementInitialDeduction(
-                              usageSettlementState,
-                            )
-                          : rateLimitInfo,
-                        usageRecordArgs.accountingModel,
-                        usageTracker.usageSettlementId,
-                      );
-                      if (usageSettlementState) {
-                        usageRefundTracker.recordDeductions({
-                          ...rateLimitInfo,
-                          pointsDeducted:
-                            deductionResult.includedPointsDeducted,
-                          extraUsagePointsDeducted:
-                            deductionResult.extraUsagePointsDeducted,
-                        });
-                        replaceUsageSettlementState(
-                          usageSettlementState,
-                          deductionResult,
-                        );
-                      }
-                      if (deductionResult.uncoveredPoints > 0) {
-                        state.stoppedDueToBudgetExhaustion = true;
-                        if (state.streamFinishReason !== "error") {
-                          state.streamFinishReason =
-                            BUDGET_EXHAUSTION_FINISH_REASON;
-                        }
-                        phLogger.warn("Usage deduction left uncovered cost", {
-                          chatId,
-                          endpoint,
-                          mode,
-                          userId,
-                          organizationId,
-                          subscription,
-                          selectedModel,
-                          uncoveredPoints: deductionResult.uncoveredPoints,
-                          usageDeductionFailureReason:
-                            deductionResult.usageDeductionFailureReason,
-                        });
-                      }
-                      const billingBreakdown =
-                        deductionResult.includedPointsDeducted > 0 ||
-                        deductionResult.extraUsagePointsDeducted > 0 ||
-                        deductionResult.uncoveredPoints > 0 ||
-                        deductionResult.usageDeductionFailed ||
-                        !!deductionResult.usageDeductionFailureReason
-                          ? deductionResult
-                          : undefined;
-                      usageCostRecord = usageTracker.createUsageCostRecord({
-                        ...usageRecordArgs,
-                        billingBreakdown,
-                      });
-                      usageLog = await usageTracker.log({
-                        userId,
-                        organizationId,
-                        chatId,
-                        assistantMessageId: assistantMessageIdForUsage,
-                        endpoint,
-                        mode,
-                        subscription,
-                        selectedModel,
-                        selectedModelOverride,
-                        responseModel: state.responseModel,
-                        configuredModelId,
-                        accountingModel: usageRecordArgs.accountingModel,
-                        rateLimitInfo,
-                        billingBreakdown,
-                        modelFallback: state.usageModelFallback,
-                      });
+                        settled.paidDailyFreeAllowanceFinalized;
                     }
                     captureUsageCost({
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
                       usageSettlementId: usageTracker.usageSettlementId,
-                      usageLog,
+                      usageLog: settled.usageLog,
                       posthog,
                       userId,
                       subscription,
@@ -1627,7 +1547,7 @@ export const createChatHandler = () => {
                       chatId,
                       endpoint,
                       mode,
-                      usage: usageCostRecord,
+                      usage: settled.usageCostRecord,
                       ...(sandboxCost > 0 && { sandboxUsage }),
                       responseModel: state.responseModel,
                       analyticsRequestContext,
@@ -1639,7 +1559,7 @@ export const createChatHandler = () => {
                       ...(usageSettlementState && {
                         usageSettlement: {
                           id: usageTracker.usageSettlementId,
-                          midRunCount: usageSettlementSequence,
+                          midRunCount: getUsageSettlementMidRunCount(),
                         },
                       }),
                       ...(paidDailyFreeAllowanceReservation && {
@@ -1658,135 +1578,11 @@ export const createChatHandler = () => {
                 // Settlement outcome is unknown here; report known costs only.
                 await reportIncompleteAskUsageCost?.("settlement");
                 throw error;
-              } finally {
-                await observeFinish(
-                  "release_run_lock",
-                  () => releaseFreeRunLockOnce(),
-                  finishPhase,
-                );
               }
+              // The free run lock is released by each caller's finally, after
+              // the final assistant save and activation counting, so another
+              // tab cannot pass Ask admission before this response is counted.
             };
-
-            const settleUsageAfterStep: AgentStreamContext["settleUsageAfterStep"] =
-              async ({
-                currentCostDollars,
-                sandboxCostDollars,
-                force,
-                model,
-              }) => {
-                if (hasRecordedUsage) return;
-                if (!usageSettlementState) return;
-                if (
-                  !shouldSettleUsageMidRun({
-                    state: usageSettlementState,
-                    currentCostDollars,
-                    force,
-                  })
-                ) {
-                  return;
-                }
-
-                const additionalCostPoints = getUnsettledUsagePoints(
-                  usageSettlementState,
-                  currentCostDollars,
-                );
-                if (additionalCostPoints <= 0) return;
-                usageSettlementSequence += 1;
-
-                let deductionResult: Awaited<
-                  ReturnType<typeof deductUsageDelta>
-                >;
-                try {
-                  deductionResult = await deductUsageDelta(
-                    userId,
-                    subscription,
-                    additionalCostPoints,
-                    extraUsageConfig,
-                    organizationId,
-                    usageTracker.usageSettlementId,
-                    usageSettlementSequence,
-                  );
-                } catch (error) {
-                  phLogger.warn("Mid-run usage settlement failed", {
-                    event: "mid_run_usage_settlement_failed",
-                    chat_id: chatId,
-                    endpoint,
-                    mode,
-                    user_id: userId,
-                    organization_id: organizationId,
-                    subscription,
-                    selected_model: selectedModel,
-                    additional_cost_points: additionalCostPoints,
-                    usage_settlement_id: usageTracker.usageSettlementId,
-                    current_cost_dollars: currentCostDollars,
-                    sandbox_cost_dollars: sandboxCostDollars,
-                    force,
-                    error_name:
-                      error instanceof Error ? error.name : "UnknownError",
-                  });
-                  deductionResult = {
-                    includedPointsDeducted: 0,
-                    extraUsagePointsDeducted: 0,
-                    uncoveredPoints: additionalCostPoints,
-                    usageDeductionFailed: true,
-                    usageDeductionFailureReason: "deduction_failed",
-                  };
-                }
-
-                captureUsageSettlement({
-                  posthog,
-                  userId,
-                  subscription,
-                  organizationId,
-                  chatId,
-                  endpoint,
-                  mode,
-                  model,
-                  requestId,
-                  usageSettlementId: usageTracker.usageSettlementId,
-                  settlementSequence: usageSettlementSequence,
-                  currentCostDollars,
-                  sandboxCostDollars,
-                  requestedDeltaPoints: additionalCostPoints,
-                  deduction: deductionResult,
-                  forced: force,
-                  experiment: routingExperimentContext,
-                });
-
-                usageRefundTracker.addDeductions(deductionResult);
-                const cumulativeDeduction = addUsageDeductionDelta(
-                  usageSettlementState,
-                  deductionResult,
-                );
-                if (cumulativeDeduction.uncoveredPoints <= 0) return;
-
-                state.stoppedDueToBudgetExhaustion = true;
-                if (state.streamFinishReason !== "error") {
-                  state.streamFinishReason = BUDGET_EXHAUSTION_FINISH_REASON;
-                }
-                phLogger.warn("Mid-run usage settlement left uncovered cost", {
-                  event: "mid_run_usage_settlement_uncovered",
-                  chat_id: chatId,
-                  endpoint,
-                  mode,
-                  user_id: userId,
-                  organization_id: organizationId,
-                  subscription,
-                  selected_model: selectedModel,
-                  additional_cost_points: additionalCostPoints,
-                  current_cost_dollars: currentCostDollars,
-                  sandbox_cost_dollars: sandboxCostDollars,
-                  included_points_deducted:
-                    cumulativeDeduction.includedPointsDeducted,
-                  extra_usage_points_deducted:
-                    cumulativeDeduction.extraUsagePointsDeducted,
-                  uncovered_points: cumulativeDeduction.uncoveredPoints,
-                  usage_deduction_failure_reason:
-                    cumulativeDeduction.usageDeductionFailureReason,
-                  force,
-                });
-                userStopSignal.abort();
-              };
 
             const backgroundStreamWork = new Set<Promise<void>>();
             const registerBackgroundStreamWork = (work: Promise<void>) => {
@@ -1857,6 +1653,13 @@ export const createChatHandler = () => {
                     { hasImageInputs: true },
                   );
                 }
+                // Ergo cannot read images, so paid recovery uses Grok.
+                else if (
+                  requestHasImages &&
+                  fallbackModel === MAX_ERGO_MODEL_KEY
+                ) {
+                  fallbackModel = GROK_4_6_BEDROCK_MODEL_KEY;
+                }
               },
               trackedProvider,
               currentSystemPrompt,
@@ -1909,15 +1712,6 @@ export const createChatHandler = () => {
               registerBackgroundWork: registerBackgroundStreamWork,
               getSandboxCostDollars: getSandboxSessionCost,
               settleUsageAfterStep,
-              ...(useMaxKimiReasoning && {
-                providerReasoningOverride: {
-                  modelName: selectedModel,
-                  reasoning: {
-                    enabled: true,
-                    effort: KIMI_MAX_REASONING_EFFORT,
-                  },
-                },
-              }),
               onBudgetAbort: (details) =>
                 captureAgentBudgetAbort({
                   posthog,
@@ -2018,21 +1812,7 @@ export const createChatHandler = () => {
                   selectedModel,
                   apiRetryModel,
                 );
-                resetServedModelTelemetryForRetry(state);
-                state.lastStepInputTokens = 0;
-                state.stoppedDueToStepLimit = false;
-                state.stoppedDueToTokenExhaustion = false;
-                state.stoppedDueToElapsedTimeout = false;
-                state.stoppedDueToDoomLoop = false;
-                state.stoppedDueToAssistantContentLoop = false;
-                state.assistantContentLoopDetection = undefined;
-                state.stoppedDueToBudgetExhaustion = false;
-                state.stoppedDueToAgentRunSpendCap = false;
-                state.stoppedDueToPostSummarizationIncomplete = false;
-                state.postSummarizationContinuationActive = false;
-                state.postSummarizationToolCallCount = 0;
-                state.postSummarizationText = "";
-                state.budgetAbortDetails = undefined;
+                resetAgentStreamStateForRetry(state);
                 preFallbackCacheRead = usageTracker.cacheReadTokens;
                 preFallbackCacheWrite = usageTracker.cacheWriteTokens;
                 // Discard the failed primary leg's model usage so the user is
@@ -2099,24 +1879,10 @@ export const createChatHandler = () => {
               result.toUIMessageStream({
                 onError: formatToolStreamError,
                 generateMessageId: () => assistantMessageId,
-                messageMetadata: ({ part }) => {
-                  if (part.type === "start") {
-                    return {
-                      mode,
-                      createdAt: streamStartTime,
-                      generationStartedAt: streamStartTime,
-                    };
-                  }
-
-                  if (part.type === "finish") {
-                    return {
-                      mode,
-                      createdAt: streamStartTime,
-                      generationStartedAt: streamStartTime,
-                      generationTimeMs: Date.now() - streamStartTime,
-                    };
-                  }
-                },
+                messageMetadata: createStreamMessageMetadata({
+                  mode,
+                  startTime: streamStartTime,
+                }),
                 onFinish: async ({ messages, isAborted }) => {
                   let retryScheduled = false;
                   let visionSummaryRecoveryFailure: unknown;
@@ -2234,7 +2000,35 @@ export const createChatHandler = () => {
                       uiMessagesContainImageViewResult(
                         loopRecoveryMessages ?? state.finalMessages,
                       );
+                    // A paid DeepSeek transport failure retries the failed
+                    // step's model without the failed upstream, before
+                    // vision-summary or model-switch recovery.
+                    const paidProviderSkip =
+                      paidDeepSeekRoute &&
+                      hasTerminalProviderStreamError &&
+                      !providerContentBlocked &&
+                      !shouldRecoverAbliterationStreamError &&
+                      !loopTriggeredRetry &&
+                      isPaidDeepSeekRecoveryModel(
+                        activeModelName,
+                        subscription,
+                      ) &&
+                      isRetriableProviderStreamDisconnectError(
+                        state.providerError,
+                      );
+                    // Ergo cannot read images or PDFs, so paid recovery
+                    // switches to Grok once this request has media.
+                    if (
+                      paidDeepSeekRoute &&
+                      fallbackModel === MAX_ERGO_MODEL_KEY &&
+                      messagesNeedMaxVisionModel([
+                        ...state.finalMessages,
+                        ...messages,
+                      ])
+                    )
+                      fallbackModel = GROK_4_6_BEDROCK_MODEL_KEY;
                     const shouldRetryWithVisionSummary =
+                      !paidProviderSkip &&
                       directGlmVisionEnabled &&
                       !shouldRecoverAbliterationStreamError &&
                       !visionSummaryRecovery.isEnabled() &&
@@ -2290,25 +2084,28 @@ export const createChatHandler = () => {
                         : undefined;
                       const retryModel = shouldRecoverAbliterationStreamError
                         ? fallbackModel
-                        : shouldRetryWithVisionSummary
-                          ? selectModel(
-                              mode,
-                              subscription,
-                              selectedModelOverride,
-                              false,
-                              false,
-                              { extraUsageAvailable },
-                            )
-                          : shouldRetryWithoutImageToolResults
-                            ? selectedModel
-                            : providerContentBlocked
-                              ? getContentFilterRetryModel(
-                                  selectedModel,
-                                  mode,
-                                  blockedProviderModel,
-                                  fallbackModel,
-                                )
-                              : fallbackModel;
+                        : paidProviderSkip
+                          ? activeModelName
+                          : shouldRetryWithVisionSummary
+                            ? selectModel(
+                                mode,
+                                subscription,
+                                selectedModelOverride,
+                                false,
+                                false,
+                                { extraUsageAvailable },
+                              )
+                            : shouldRetryWithoutImageToolResults
+                              ? selectedModel
+                              : providerContentBlocked
+                                ? getContentFilterRetryModel(
+                                    selectedModel,
+                                    mode,
+                                    blockedProviderModel,
+                                    fallbackModel,
+                                    { subscription },
+                                  )
+                                : fallbackModel;
                       const retryModelSlug =
                         trackedProvider.languageModel(retryModel).modelId;
                       const shouldAttemptProviderRetry =
@@ -2320,6 +2117,7 @@ export const createChatHandler = () => {
                         (!isAborted || stoppedDueToAssistantContentLoop) &&
                         !userStopSignal.signal.aborted &&
                         (isAutoModel ||
+                          paidProviderSkip ||
                           Boolean(emptyResponseContinuation) ||
                           shouldRecoverAbliterationStreamError ||
                           shouldRetryWithVisionSummary ||
@@ -2370,6 +2168,9 @@ export const createChatHandler = () => {
                             userId,
                             subscription,
                             ...extractErrorDetails(summaryError),
+                            ...getAuxiliaryVisionRecoveryFailureDiagnostic(
+                              summaryError,
+                            ),
                           });
                         }
                       }
@@ -2445,23 +2246,34 @@ export const createChatHandler = () => {
                         !userStopSignal.signal.aborted
                       ) {
                         isRetryWithFallback = true;
-                        state.lastStepInputTokens = 0;
-                        state.stoppedDueToStepLimit = false;
-                        state.streamFinishReason = undefined;
-                        state.providerError = undefined;
-                        state.providerRejectedMultimodalToolResults = false;
-                        state.stoppedDueToTokenExhaustion = false;
-                        state.stoppedDueToElapsedTimeout = false;
-                        state.stoppedDueToDoomLoop = false;
-                        state.stoppedDueToAssistantContentLoop = false;
-                        state.assistantContentLoopDetection = undefined;
-                        state.stoppedDueToBudgetExhaustion = false;
-                        state.stoppedDueToAgentRunSpendCap = false;
-                        state.stoppedDueToPostSummarizationIncomplete = false;
-                        state.postSummarizationContinuationActive = false;
-                        state.postSummarizationToolCallCount = 0;
-                        state.postSummarizationText = "";
-                        state.budgetAbortDetails = undefined;
+                        // A paid retry avoids the failed upstream, which
+                        // Ergo can share with DeepSeek. A skip with
+                        // an unknown upstream uses a fresh OpenRouter session.
+                        const failedProviderSlug = paidDeepSeekRoute
+                          ? getFailedOpenRouterProviderSlug(
+                              state.providerError,
+                              state.providerErrorMetadata,
+                            )
+                          : undefined;
+                        streamCtx.ignoredProviderSlugs = failedProviderSlug
+                          ? [failedProviderSlug]
+                          : undefined;
+                        streamCtx.cacheSessionRecoveryKey =
+                          paidProviderSkip && !failedProviderSlug
+                            ? `${requestId}:provider-skip`
+                            : undefined;
+                        if (paidProviderSkip)
+                          phLogger.info("Paid provider skip retry", {
+                            event: "ask_paid_provider_skip_retry",
+                            chatId,
+                            mode,
+                            retryModel,
+                            ignoredProviderSlugs:
+                              streamCtx.ignoredProviderSlugs ?? [],
+                            sessionReset: Boolean(
+                              streamCtx.cacheSessionRecoveryKey,
+                            ),
+                          });
                         const fallbackStartTime = Date.now();
                         preFallbackCacheRead = usageTracker.cacheReadTokens;
                         preFallbackCacheWrite = usageTracker.cacheWriteTokens;
@@ -2469,7 +2281,7 @@ export const createChatHandler = () => {
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
-                        resetServedModelTelemetryForRetry(state);
+                        resetAgentStreamStateForRetry(state);
                         if (loopContinuation) {
                           state.finalMessages = [
                             ...(shouldRetryWithVisionSummary
@@ -2600,29 +2412,12 @@ export const createChatHandler = () => {
                           retryResult.toUIMessageStream({
                             onError: formatToolStreamError,
                             generateMessageId: () => retryMessageId,
-                            messageMetadata: ({ part }) => {
-                              if (part.type === "start") {
-                                return {
-                                  mode,
-                                  createdAt: fallbackStartTime,
-                                  generationStartedAt: fallbackStartTime,
-                                  ...(loopRecoverySourceMessageId && {
-                                    recoverySourceMessageId:
-                                      loopRecoverySourceMessageId,
-                                  }),
-                                };
-                              }
-
-                              if (part.type === "finish") {
-                                return {
-                                  mode,
-                                  createdAt: fallbackStartTime,
-                                  generationStartedAt: fallbackStartTime,
-                                  generationTimeMs:
-                                    Date.now() - fallbackStartTime,
-                                };
-                              }
-                            },
+                            messageMetadata: createStreamMessageMetadata({
+                              mode,
+                              startTime: fallbackStartTime,
+                              recoverySourceMessageId:
+                                loopRecoverySourceMessageId,
+                            }),
                             onFinish: async ({
                               messages: retryMessages,
                               isAborted: retryAborted,
@@ -2824,17 +2619,21 @@ export const createChatHandler = () => {
                                     await observeFinish(
                                       "update_chat",
                                       () =>
-                                        updateChat({
-                                          chatId,
-                                          title: generatedTitle,
-                                          finishReason:
-                                            state.streamFinishReason,
-                                          todos: mergedTodos,
-                                          defaultModelSlug: mode,
-                                          sandboxType:
-                                            sandboxManager.getEffectivePreference(),
-                                          selectedModel: selectedModelOverride,
-                                        }),
+                                        updateChat(
+                                          {
+                                            chatId,
+                                            title: generatedTitle,
+                                            finishReason:
+                                              state.streamFinishReason,
+                                            todos: mergedTodos,
+                                            defaultModelSlug: mode,
+                                            sandboxType:
+                                              sandboxManager.getEffectivePreference(),
+                                            selectedModel:
+                                              selectedModelOverride,
+                                          },
+                                          { phase: "provider_retry", outcome },
+                                        ),
                                       "provider_retry",
                                     );
                                   } else {
@@ -2852,50 +2651,81 @@ export const createChatHandler = () => {
                                   );
 
                                   // Only save NEW assistant messages from retry (skip already-saved user messages)
-                                  for (const msg of retryMessages) {
-                                    if (msg.role !== "assistant") continue;
+                                  await persistThenRecordFreeAgentAskResponse({
+                                    enrollment: freeAgentActivation,
+                                    mode,
+                                    succeeded:
+                                      outcome === "success" &&
+                                      state.streamFinishReason !== "error" &&
+                                      state.providerError == null,
+                                    messages: retryMessages,
+                                    responseId: retryMessageId,
+                                    onPersistedSuccess:
+                                      commitDeferredRegenerate?.(
+                                        retryMessageId,
+                                        mergedTodos,
+                                        assistantMessageId,
+                                      ),
+                                    persist: async () => {
+                                      let finalAssistantSaved = false;
+                                      for (const msg of retryMessages) {
+                                        if (msg.role !== "assistant") continue;
 
-                                    const processed =
-                                      summarizationTracker.processMessageForSave(
-                                        msg,
-                                      );
+                                        const processed =
+                                          summarizationTracker.processMessageForSave(
+                                            msg,
+                                          );
 
-                                    await observeFinish(
-                                      "save_message",
-                                      () =>
-                                        saveMessage({
-                                          chatId,
-                                          userId,
-                                          message: processed,
-                                          extraFileIds: newFileIds,
-                                          usage: state.streamUsage,
-                                          model: state.responseModel,
-                                          mode,
-                                          generationStartedAt:
-                                            fallbackStartTime,
-                                          generationTimeMs:
-                                            Date.now() - fallbackStartTime,
-                                          finishReason:
-                                            state.streamFinishReason,
-                                          userInitiatedAbort:
-                                            retryAborted &&
-                                            !(
-                                              preemptiveTimeout?.isPreemptive() ??
-                                              false
-                                            ) &&
-                                            !state.stoppedDueToBudgetExhaustion &&
-                                            !state.stoppedDueToAgentRunSpendCap &&
-                                            !state.stoppedDueToElapsedTimeout,
-                                          abliterationRouting:
-                                            abliteratedTelemetry?.getRoutingMarker(
-                                              !retryAborted &&
-                                                state.streamFinishReason ===
-                                                  "stop",
-                                            ),
-                                        }),
-                                      "provider_retry",
-                                    );
-                                  }
+                                        const acknowledgement =
+                                          await observeFinish(
+                                            "save_message",
+                                            () =>
+                                              saveMessage({
+                                                chatId,
+                                                userId,
+                                                message: processed,
+                                                extraFileIds: newFileIds,
+                                                usage: state.streamUsage,
+                                                model: state.responseModel,
+                                                mode,
+                                                generationStartedAt:
+                                                  fallbackStartTime,
+                                                generationTimeMs:
+                                                  Date.now() -
+                                                  fallbackStartTime,
+                                                finishReason:
+                                                  state.streamFinishReason,
+                                                userInitiatedAbort:
+                                                  retryAborted &&
+                                                  !(
+                                                    preemptiveTimeout?.isPreemptive() ??
+                                                    false
+                                                  ) &&
+                                                  !state.stoppedDueToBudgetExhaustion &&
+                                                  !state.stoppedDueToAgentRunSpendCap &&
+                                                  !state.stoppedDueToElapsedTimeout,
+                                                abliterationRouting:
+                                                  abliteratedTelemetry?.getRoutingMarker(
+                                                    !retryAborted &&
+                                                      state.streamFinishReason ===
+                                                        "stop",
+                                                  ),
+                                              }),
+                                            "provider_retry",
+                                          );
+                                        if (
+                                          isFinalAssistantSaveReceipt(
+                                            processed,
+                                            retryMessageId,
+                                            acknowledgement,
+                                          )
+                                        ) {
+                                          finalAssistantSaved = true;
+                                        }
+                                      }
+                                      return finalAssistantSaved;
+                                    },
+                                  });
 
                                   // Send file metadata via stream for resumable stream clients
                                   sendFileMetadataToStream(accumulatedFiles);
@@ -2930,7 +2760,7 @@ export const createChatHandler = () => {
                                   fallbackDurationMs:
                                     Date.now() - fallbackStartTime,
                                   fallbackSuccess:
-                                    fallbackHasContent && !retryEmptyResponse,
+                                    outcome === "success" && fallbackHasContent,
                                   fallbackWasAborted: retryAborted,
                                   fallbackMessageCount: retryMessages.length,
                                   fallbackPartTypes,
@@ -3252,16 +3082,19 @@ export const createChatHandler = () => {
                         await observeFinish(
                           "update_chat",
                           () =>
-                            updateChat({
-                              chatId,
-                              title: generatedTitle,
-                              finishReason: state.streamFinishReason,
-                              todos: mergedTodos,
-                              defaultModelSlug: mode,
-                              sandboxType:
-                                sandboxManager.getEffectivePreference(),
-                              selectedModel: selectedModelOverride,
-                            }),
+                            updateChat(
+                              {
+                                chatId,
+                                title: generatedTitle,
+                                finishReason: state.streamFinishReason,
+                                todos: mergedTodos,
+                                defaultModelSlug: mode,
+                                sandboxType:
+                                  sandboxManager.getEffectivePreference(),
+                                selectedModel: selectedModelOverride,
+                              },
+                              { phase: "primary", outcome },
+                            ),
                           "primary",
                         );
                         logStep("update_chat", stepStart);
@@ -3394,105 +3227,141 @@ export const createChatHandler = () => {
 
                       // Save messages (either full save or just append extraFileIds)
                       stepStart = beginStep("save_messages");
-                      for (const message of messages) {
-                        let processedMessage =
-                          summarizationTracker.processMessageForSave(message);
+                      await persistThenRecordFreeAgentAskResponse({
+                        enrollment: freeAgentActivation,
+                        mode,
+                        succeeded:
+                          outcome === "success" &&
+                          state.streamFinishReason !== "error" &&
+                          state.providerError == null,
+                        messages,
+                        responseId: assistantMessageId,
+                        onPersistedSuccess: commitDeferredRegenerate?.(
+                          assistantMessageId,
+                          mergedTodos,
+                        ),
+                        persist: async () => {
+                          let finalAssistantSaved = false;
+                          for (const message of messages) {
+                            let processedMessage =
+                              summarizationTracker.processMessageForSave(
+                                message,
+                              );
 
-                        // Skip saving messages with no parts or files
-                        // This prevents saving empty messages on error that would accumulate on retry
-                        if (
-                          (!processedMessage.parts ||
-                            processedMessage.parts.length === 0) &&
-                          newFileIds.length === 0
-                        ) {
-                          continue;
-                        }
+                            // Skip saving messages with no parts or files
+                            // This prevents saving empty messages on error that would accumulate on retry
+                            if (
+                              (!processedMessage.parts ||
+                                processedMessage.parts.length === 0) &&
+                              newFileIds.length === 0
+                            ) {
+                              continue;
+                            }
 
-                        // Use resolvedUsage which was already awaited above on abort
-                        // Falls back to state.streamUsage for non-abort cases
-                        // On explicit user stop, use updateOnly as safety net:
-                        // only patch existing messages (add files/usage), don't create new ones.
-                        // Budget/provider/system aborts must insert partial work if no row exists.
-                        try {
-                          await observeFinish(
-                            "save_message",
-                            () =>
-                              saveMessage({
-                                chatId,
-                                userId,
-                                message: processedMessage,
-                                extraFileIds: newFileIds,
-                                model: state.responseModel || configuredModelId,
-                                mode,
-                                generationStartedAt:
-                                  processedMessage.role === "assistant"
-                                    ? streamStartTime
-                                    : undefined,
-                                generationTimeMs: Date.now() - streamStartTime,
-                                finishReason: state.streamFinishReason,
-                                usage: resolvedUsage ?? state.streamUsage,
-                                abliterationRouting:
-                                  abliteratedTelemetry?.getRoutingMarker(
-                                    !isAborted &&
-                                      state.streamFinishReason === "stop",
-                                  ),
-                                userInitiatedAbort: isUserInitiatedAbort,
-                                updateOnly: shouldUseUpdateOnlyForAbortedSave({
-                                  isAborted,
-                                  isUserInitiatedAbort,
-                                })
-                                  ? true
-                                  : undefined,
-                                isHidden:
-                                  isAutoContinue &&
-                                  processedMessage.role === "user"
-                                    ? true
-                                    : undefined,
-                                wasAborted: isAborted,
-                                wasPreemptiveTimeout: isPreemptiveAbort,
-                              }),
-                            "primary",
-                          );
-                        } catch (error) {
-                          if (isPreemptiveAbort) {
-                            console.error(
-                              JSON.stringify({
-                                level: "error",
-                                event: "preemptive_timeout_message_save_failed",
-                                service: "chat-handler",
-                                timestamp: new Date().toISOString(),
-                                chat_id: chatId,
-                                user_id: userId,
-                                message_id: processedMessage.id,
-                                message_role: processedMessage.role,
-                                mode,
-                                model: state.responseModel || configuredModelId,
-                                finish_reason: state.streamFinishReason,
-                                time_since_timeout_trigger_ms: triggerTime
-                                  ? Date.now() - triggerTime
-                                  : null,
-                                stream_duration_ms:
-                                  Date.now() - streamStartTime,
-                                error_name:
-                                  error instanceof Error
-                                    ? error.name
-                                    : typeof error,
-                                error_message:
-                                  error instanceof Error
-                                    ? error.message
-                                    : String(error),
-                                error_metadata:
-                                  error &&
-                                  typeof error === "object" &&
-                                  "metadata" in error
-                                    ? (error as { metadata?: unknown }).metadata
-                                    : undefined,
-                              }),
-                            );
+                            // Use resolvedUsage which was already awaited above on abort
+                            // Falls back to state.streamUsage for non-abort cases
+                            // On explicit user stop, use updateOnly as safety net:
+                            // only patch existing messages (add files/usage), don't create new ones.
+                            // Budget/provider/system aborts must insert partial work if no row exists.
+                            let acknowledgement: unknown;
+                            try {
+                              acknowledgement = await observeFinish(
+                                "save_message",
+                                () =>
+                                  saveMessage({
+                                    chatId,
+                                    userId,
+                                    message: processedMessage,
+                                    extraFileIds: newFileIds,
+                                    model:
+                                      state.responseModel || configuredModelId,
+                                    mode,
+                                    generationStartedAt:
+                                      processedMessage.role === "assistant"
+                                        ? streamStartTime
+                                        : undefined,
+                                    generationTimeMs:
+                                      Date.now() - streamStartTime,
+                                    finishReason: state.streamFinishReason,
+                                    usage: resolvedUsage ?? state.streamUsage,
+                                    abliterationRouting:
+                                      abliteratedTelemetry?.getRoutingMarker(
+                                        !isAborted &&
+                                          state.streamFinishReason === "stop",
+                                      ),
+                                    userInitiatedAbort: isUserInitiatedAbort,
+                                    updateOnly:
+                                      shouldUseUpdateOnlyForAbortedSave({
+                                        isAborted,
+                                        isUserInitiatedAbort,
+                                      })
+                                        ? true
+                                        : undefined,
+                                    isHidden:
+                                      isAutoContinue &&
+                                      processedMessage.role === "user"
+                                        ? true
+                                        : undefined,
+                                    wasAborted: isAborted,
+                                    wasPreemptiveTimeout: isPreemptiveAbort,
+                                  }),
+                                "primary",
+                              );
+                            } catch (error) {
+                              if (isPreemptiveAbort) {
+                                console.error(
+                                  JSON.stringify({
+                                    level: "error",
+                                    event:
+                                      "preemptive_timeout_message_save_failed",
+                                    service: "chat-handler",
+                                    timestamp: new Date().toISOString(),
+                                    chat_id: chatId,
+                                    user_id: userId,
+                                    message_id: processedMessage.id,
+                                    message_role: processedMessage.role,
+                                    mode,
+                                    model:
+                                      state.responseModel || configuredModelId,
+                                    finish_reason: state.streamFinishReason,
+                                    time_since_timeout_trigger_ms: triggerTime
+                                      ? Date.now() - triggerTime
+                                      : null,
+                                    stream_duration_ms:
+                                      Date.now() - streamStartTime,
+                                    error_name:
+                                      error instanceof Error
+                                        ? error.name
+                                        : typeof error,
+                                    error_message:
+                                      error instanceof Error
+                                        ? error.message
+                                        : String(error),
+                                    error_metadata:
+                                      error &&
+                                      typeof error === "object" &&
+                                      "metadata" in error
+                                        ? (error as { metadata?: unknown })
+                                            .metadata
+                                        : undefined,
+                                  }),
+                                );
+                              }
+                              throw error;
+                            }
+                            if (
+                              isFinalAssistantSaveReceipt(
+                                processedMessage,
+                                assistantMessageId,
+                                acknowledgement,
+                              )
+                            ) {
+                              finalAssistantSaved = true;
+                            }
                           }
-                          throw error;
-                        }
-                      }
+                          return finalAssistantSaved;
+                        },
+                      });
                       logStep("save_messages", stepStart);
 
                       // Send file metadata via stream for resumable stream clients
@@ -3623,7 +3492,7 @@ export const createChatHandler = () => {
       });
 
       return createUIMessageStreamResponse({
-        stream,
+        stream: optimizeUiStreamForWire(stream),
         headers: {
           "Transfer-Encoding": "chunked",
         },

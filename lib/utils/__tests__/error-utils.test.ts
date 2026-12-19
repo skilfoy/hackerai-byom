@@ -476,6 +476,53 @@ describe("provider error classification", () => {
     );
   });
 
+  it("explains a PDF page rejection without changing provider recovery", () => {
+    const message =
+      "image processing failed: processing failed: PDF pages exceed the remaining conversation image limit";
+    const error = new APICallError({
+      message: "Provider returned error",
+      url: "https://us.openrouter.ai/api/v1/chat/completions",
+      requestBodyValues: {},
+      statusCode: 400,
+      data: {
+        error: {
+          code: 400,
+          metadata: { provider_name: "Amazon Bedrock", raw: message },
+        },
+      },
+      isRetryable: false,
+    });
+    const guidance =
+      "The PDF pages exceed this chat’s remaining image limit. Start a new chat and attach only the pages you need.";
+
+    expect(getUserFriendlyProviderError(error)).toBe(guidance);
+    expect(
+      getUserFriendlyProviderError({ error: { code: 400, message } }),
+    ).toBe(guidance);
+    expect(
+      getUserFriendlyProviderError(
+        Object.assign(new Error("Provider terminal error", { cause: error }), {
+          statusCode: 400,
+        }),
+      ),
+    ).toBe(guidance);
+    expect(
+      getUserFriendlyProviderError(apiCallError({ statusCode: 429, message })),
+    ).toContain("temporarily rate limited");
+    expect(classifyProviderOverflowError(error)).toBeNull();
+    expect(isProviderRequestRejectionError(error)).toBe(true);
+  });
+
+  it("keeps other PDF and image processing failures on their existing paths", () => {
+    const error = apiCallError({
+      statusCode: 400,
+      message: "image processing failed: PDF pages could not be read",
+    });
+    expect(getUserFriendlyProviderError(error)).toContain(
+      "The model could not process this request.",
+    );
+  });
+
   it("redacts signed image URLs from every extracted telemetry field", () => {
     const signedUrl =
       "https://bucket.s3.amazonaws.com/user-files/user_123/private-image.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access-key&X-Amz-Signature=signature-secret";
@@ -780,6 +827,25 @@ describe("provider error classification", () => {
 
     expect(classifyProviderOverflowError(err)).toBe("context");
     expect(getUserFriendlyProviderError(err)).toContain("context limit");
+  });
+});
+
+describe("provider error details shown in chat", () => {
+  const detailFor = (message: string) =>
+    getUserFriendlyProviderError(
+      apiCallError({ statusCode: 502, data: { error: { message } } }),
+    ).split("Details: HTTP 502 — ")[1];
+
+  it("drops an emoji that straddles the length cap instead of leaving half of it", () => {
+    const detail = detailFor(`${"a".repeat(299)}😀 rest of provider error`);
+
+    expect(detail).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(detail).toBe(`${"a".repeat(299)}…`);
+  });
+
+  it("still cuts plain text exactly at the length cap", () => {
+    expect(detailFor("b".repeat(300))).toBe("b".repeat(300));
+    expect(detailFor("b".repeat(301))).toBe(`${"b".repeat(300)}…`);
   });
 });
 

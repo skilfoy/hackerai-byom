@@ -41,6 +41,7 @@ jest.mock("next/server", () => ({
   NextResponse: {
     json: (body: unknown, init?: ResponseInit) => ({
       status: init?.status ?? 200,
+      headers: new Headers(init?.headers),
       json: async () => body,
     }),
   },
@@ -154,6 +155,7 @@ describe("billing API routes", () => {
             request({
               flow: "payment_method",
               surface,
+              renewalInvoiceId: "in_recovery",
               returnPath: "/c/test",
             }) as never,
           )
@@ -163,6 +165,7 @@ describe("billing API routes", () => {
         "payment_method",
         {
           surface,
+          renewalInvoiceId: "in_recovery",
           returnPath: "/c/test",
         },
       );
@@ -252,22 +255,64 @@ describe("billing API routes", () => {
     expect(mockRedirectToBillingPortal).not.toHaveBeenCalled();
   });
 
-  it("returns subscription cancellation status", async () => {
+  it("returns subscription cancellation status with private short-TTL cache headers when healthy", async () => {
     mockGetSubscriptionCancellationStatus.mockResolvedValue({
       hasActiveSubscription: true,
       cancelAtPeriodEnd: true,
       currentPeriodEnd: 1_782_444_800_000,
+      subscriptionStatus: "active",
     } as never);
     const { GET } = await import("../subscription-status/route");
 
     const response = await GET();
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("private, max-age=180");
+    expect(response.headers.get("Vary")).toBe("Cookie");
     await expect(response.json()).resolves.toEqual({
       hasActiveSubscription: true,
       cancelAtPeriodEnd: true,
       currentPeriodEnd: 1_782_444_800_000,
+      subscriptionStatus: "active",
     });
+  });
+
+  it.each([
+    "https://hackerai.example/api/billing/subscription-status?fresh=1",
+    "https://hackerai.example/api/billing/subscription-status?billing-recovery-return=1",
+  ])("bypasses HTTP cache on %s", async (url) => {
+    mockGetSubscriptionCancellationStatus.mockResolvedValue({
+      hasActiveSubscription: true,
+      cancelAtPeriodEnd: false,
+      subscriptionStatus: "active",
+    } as never);
+    const { GET } = await import("../subscription-status/route");
+
+    const response = await GET({ url } as never);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(response.headers.get("Vary")).toBe("Cookie");
+  });
+
+  it.each([
+    { subscriptionStatus: "past_due", renewalPaymentRequired: true },
+    { subscriptionStatus: "active", upgradeLookupUnavailable: true },
+  ])("never caches unresolved billing status %j", async (billing) => {
+    mockGetSubscriptionCancellationStatus.mockResolvedValue({
+      hasActiveSubscription: true,
+      cancelAtPeriodEnd: false,
+      ...billing,
+    } as never);
+    const { GET } = await import("../subscription-status/route");
+
+    const response = await GET({
+      url: "https://hackerai.example/api/billing/subscription-status",
+    } as never);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(response.headers.get("Vary")).toBe("Cookie");
   });
 
   it("keeps a subscription through a stable POST endpoint", async () => {

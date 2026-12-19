@@ -28,6 +28,11 @@ jest.mock("convex/values", () => ({
   ConvexError: class ConvexError extends Error {},
 }));
 
+jest.mock("convex/server", () => ({
+  ...(jest.requireActual("convex/server") as Record<string, unknown>),
+  paginationOptsValidator: "paginationOptsValidator",
+}));
+
 const mockBlocked = jest.fn<any>().mockResolvedValue(false);
 jest.mock("../lib/suspensionGuards", () => ({
   isUserBlockedFromChatHistory: (...args: unknown[]) => mockBlocked(...args),
@@ -47,12 +52,21 @@ const {
   consumePendingMessagesForBackend,
   failUnattachedForBackend,
   finishForBackend,
+  getForBackend,
+  getForParentBackend,
+  getMessagesOwned,
+  getMessagesOwnedPaginated,
+  getTabSummaryOwned,
+  listActiveForParentBackend,
+  listActiveForUserBackend,
+  listForParentBackend,
   listForParentMessage,
   markFinalizingForBackend,
   markResultConsumedForParentBackend,
   markResultInjectedForParentBackend,
   reconcileAttachedRun,
   reconcileQueuedReservation,
+  requireOwnedForBackend,
   reserveForBackend,
   resumeForBackend,
   sendMessageForBackend,
@@ -152,6 +166,7 @@ const args = {
     truncatedEntryCount: 1,
   },
   selectedModel: "agent-model",
+  billingPolicy: "extra_only" as const,
   subscription: "pro" as const,
 };
 
@@ -430,13 +445,13 @@ describe("subagent reservation", () => {
     expect(insert).not.toHaveBeenCalled();
   });
 
-  it("reuses an active validation of the same candidate before applying limits", async () => {
+  it("reuses an active validation of the same candidate from parentRuns without a secondary candidate query", async () => {
     const { ctx, insert } = makeCtx({
-      parentRuns: [{ status: "running" }],
-      sameCandidate: [
+      parentRuns: [
         {
           subagent_id: "sa_candidate",
           parent_trigger_run_id: "parent-run",
+          candidate_fingerprint: args.candidateFingerprint,
           status: "running",
           trigger_run_id: "child-run",
         },
@@ -449,6 +464,10 @@ describe("subagent reservation", () => {
       triggerRunId: "child-run",
     });
     expect(insert).not.toHaveBeenCalled();
+    // Should not issue a redundant by_user_chat_and_candidate lookup.
+    expect(
+      ctx.db.query.mock.calls.filter(([t]: [string]) => t === "subagent_runs"),
+    ).toHaveLength(2);
   });
 
   it("enforces the aggregate parent spend limit", async () => {
@@ -510,7 +529,12 @@ describe("subagent reservation", () => {
 
   it("creates a depth-one queued validation child", async () => {
     const { ctx, insert, runAfter } = makeCtx({});
-    await expect(reserveForBackend.handler(ctx, args)).resolves.toEqual({
+    await expect(
+      reserveForBackend.handler(ctx, {
+        ...args,
+        selectedModelOverride: "hackerai-max",
+      }),
+    ).resolves.toEqual({
       outcome: "created",
       subagentId: "sa_new",
       status: "queued",
@@ -537,6 +561,9 @@ describe("subagent reservation", () => {
           omittedEntryCount: 1,
           truncatedEntryCount: 1,
         },
+        selected_model: "agent-model",
+        selected_model_override: "hackerai-max",
+        billing_policy: "extra_only",
         cost_limit_dollars: 1,
       }),
     );
@@ -1725,4 +1752,272 @@ describe("suspended child attachment", () => {
       if (outcome === "stale") expect(patch).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("subagent wire-byte projections", () => {
+  const bulkyAuthContext = {
+    text: "Authorized scope transcript. ".repeat(400),
+    complete: true,
+    omittedUserMessageCount: 0,
+    truncatedUserMessageCount: 0,
+  };
+  const bulkyConversationContext = {
+    text: "Prior conversation turns. ".repeat(600),
+    complete: true,
+    omittedEntryCount: 0,
+    truncatedEntryCount: 0,
+  };
+  const makeSubagentRow = (overrides: Record<string, unknown> = {}) => ({
+    _id: "subagent-doc-1",
+    subagent_id: "sa_09041c08070448b5a5cee3c7c5454b66",
+    user_id: "user-1",
+    chat_id: "chat-1",
+    parent_message_id: "parent-msg-1",
+    parent_tool_call_id: "tool-1",
+    parent_trigger_run_id: "parent-run-1",
+    trigger_run_id: "child-run-1",
+    profile: "security_task",
+    depth: 1,
+    status: "running",
+    name: "Auth bypass check",
+    objective: "Verify IDOR across invoice endpoints",
+    candidate_fingerprint: "fp-1",
+    context_refs: [],
+    subscription: "pro",
+    cost_limit_dollars: 1,
+    auto_review_rollout_phase: "enforce",
+    auto_review_authorization_context: bulkyAuthContext,
+    auto_review_conversation_context: bulkyConversationContext,
+    created_at: 100,
+    updated_at: 200,
+    ...overrides,
+  });
+
+  it("omits bulky auto_review contexts from parent/user/claim queries (>=90% byte cut) while preserving them on getForBackend", async () => {
+    const activeRow = makeSubagentRow();
+    const terminalRow = makeSubagentRow({
+      _id: "subagent-doc-2",
+      subagent_id: "sa_completed_01",
+      status: "completed",
+      summary: "Confirmed finding.",
+      completed_at: 250,
+    });
+    const makeQueryCtx = (rows: unknown[]) => ({
+      db: {
+        query: jest.fn(() => ({
+          withIndex: jest.fn(() => ({
+            first: jest.fn<any>().mockResolvedValue(rows[0] ?? null),
+            take: jest.fn<any>().mockResolvedValue(rows),
+            order: jest.fn(() => ({
+              take: jest.fn<any>().mockResolvedValue(rows),
+            })),
+          })),
+        })),
+        patch: jest.fn<any>().mockResolvedValue(undefined),
+      },
+    });
+
+    // getForBackend MUST retain auto_review contexts for trigger/subagent.ts approval evaluator.
+    const fullRow = await getForBackend.handler(
+      makeQueryCtx([activeRow]) as any,
+      { serviceKey: "service-key", subagentId: activeRow.subagent_id },
+    );
+    expect(fullRow.auto_review_authorization_context).toEqual(bulkyAuthContext);
+    expect(fullRow.auto_review_conversation_context).toEqual(
+      bulkyConversationContext,
+    );
+
+    const listResult = await listForParentBackend.handler(
+      makeQueryCtx([activeRow]) as any,
+      {
+        serviceKey: "service-key",
+        userId: "user-1",
+        chatId: "chat-1",
+        parentTriggerRunId: "parent-run-1",
+      },
+    );
+    const activeResult = await listActiveForParentBackend.handler(
+      makeQueryCtx([activeRow]) as any,
+      { serviceKey: "service-key", parentTriggerRunId: "parent-run-1" },
+    );
+    const getParentResult = await getForParentBackend.handler(
+      makeQueryCtx([activeRow]) as any,
+      {
+        serviceKey: "service-key",
+        userId: "user-1",
+        chatId: "chat-1",
+        parentTriggerRunId: "parent-run-1",
+        targetAgentId: activeRow.subagent_id,
+      },
+    );
+    const activeUserResult = await listActiveForUserBackend.handler(
+      makeQueryCtx([activeRow]) as any,
+      { serviceKey: "service-key", userId: "user-1", limit: 10 },
+    );
+    const ownedResult = await requireOwnedForBackend.handler(
+      makeQueryCtx([activeRow]) as any,
+      {
+        serviceKey: "service-key",
+        subagentId: activeRow.subagent_id,
+        userId: "user-1",
+      },
+    );
+    const claimResult = await claimNextTerminalForParentBackend.handler(
+      makeQueryCtx([activeRow, terminalRow]) as any,
+      {
+        serviceKey: "service-key",
+        userId: "user-1",
+        chatId: "chat-1",
+        parentTriggerRunId: "parent-run-1",
+        deliveryClaimId: "claim-1",
+      },
+    );
+
+    const projectedRows = [
+      listResult[0],
+      activeResult[0],
+      getParentResult,
+      activeUserResult.runs[0],
+      ownedResult,
+      claimResult.terminal,
+      claimResult.active[0],
+    ];
+    for (const projected of projectedRows) {
+      expect(projected).not.toHaveProperty("auto_review_authorization_context");
+      expect(projected).not.toHaveProperty("auto_review_conversation_context");
+      expect(projected).toHaveProperty("subagent_id");
+      expect(projected).toHaveProperty("status");
+    }
+
+    const rawBytes = Buffer.byteLength(JSON.stringify(activeRow), "utf8");
+    const projectedBytes = Buffer.byteLength(
+      JSON.stringify(listResult[0]),
+      "utf8",
+    );
+    expect(1 - projectedBytes / rawBytes).toBeGreaterThanOrEqual(0.9);
+  });
+
+  it("strips client-unused *ProviderMetadata from transcript parts in getMessagesOwned and getMessagesOwnedPaginated", async () => {
+    const originalReasoningPart = {
+      type: "reasoning",
+      text: "Checking auth header validation",
+      providerMetadata: {
+        anthropic: { signature: "s".repeat(2048) },
+      },
+    };
+    const originalToolPart = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "call-1",
+      state: "output-available",
+      input: { command: "curl -i https://example.test" },
+      output: { result: { output: "HTTP/1.1 200 OK" } },
+      callProviderMetadata: { google: { thoughtSignature: "g".repeat(2048) } },
+      resultProviderMetadata: { openai: { itemId: "o".repeat(1024) } },
+    };
+    const storedMessage = {
+      _id: "msg-1",
+      subagent_id: "sa_1",
+      user_id: "user-1",
+      sequence: 1,
+      role: "assistant",
+      parts: [originalReasoningPart, originalToolPart],
+      created_at: 1000,
+      updated_at: 1001,
+    };
+    const makeCtx = () => ({
+      auth: {
+        getUserIdentity: jest
+          .fn<any>()
+          .mockResolvedValue({ subject: "user-1" }),
+      },
+      db: {
+        query: jest.fn((table: string) => ({
+          withIndex: jest.fn(() =>
+            table === "subagent_runs"
+              ? {
+                  first: jest.fn<any>().mockResolvedValue({
+                    subagent_id: "sa_1",
+                    user_id: "user-1",
+                  }),
+                }
+              : {
+                  order: jest.fn(() => ({
+                    take: jest.fn<any>().mockResolvedValue([storedMessage]),
+                    paginate: jest.fn<any>().mockResolvedValue({
+                      page: [storedMessage],
+                      isDone: false,
+                      continueCursor: "cursor-2",
+                    }),
+                  })),
+                },
+          ),
+        })),
+      },
+    });
+
+    const legacy = await getMessagesOwned.handler(makeCtx() as any, {
+      subagentId: "sa_1",
+    });
+    const paginated = await getMessagesOwnedPaginated.handler(
+      makeCtx() as any,
+      {
+        subagentId: "sa_1",
+        paginationOpts: { numItems: 20, cursor: null },
+      },
+    );
+
+    for (const msg of [legacy[0], paginated.page[0]]) {
+      expect(msg.parts[0]).toEqual({
+        type: "reasoning",
+        text: "Checking auth header validation",
+      });
+      expect(msg.parts[1]).toEqual({
+        type: "tool-run_terminal_cmd",
+        toolCallId: "call-1",
+        state: "output-available",
+        input: { command: "curl -i https://example.test" },
+        output: { result: { output: "HTTP/1.1 200 OK" } },
+      });
+    }
+    expect(paginated.isDone).toBe(false);
+    expect(paginated.continueCursor).toBe("cursor-2");
+    // Ensure stored objects are not mutated in place.
+    expect(originalReasoningPart).toHaveProperty("providerMetadata");
+    expect(originalToolPart).toHaveProperty("callProviderMetadata");
+    expect(originalToolPart).toHaveProperty("resultProviderMetadata");
+  });
+
+  it("returns only id, title, and status from getTabSummaryOwned and enforces ownership", async () => {
+    const ownedRow = makeSubagentRow({
+      name: "Endpoint fuzzer",
+      objective: "Long objective ".repeat(200),
+      summary: "Long summary ".repeat(200),
+    });
+    const makeCtx = (userId: string) => ({
+      auth: {
+        getUserIdentity: jest.fn<any>().mockResolvedValue({ subject: userId }),
+      },
+      db: {
+        query: jest.fn(() => ({
+          withIndex: jest.fn(() => ({
+            first: jest.fn<any>().mockResolvedValue(ownedRow),
+          })),
+        })),
+      },
+    });
+
+    const summary = await getTabSummaryOwned.handler(makeCtx("user-1") as any, {
+      subagentId: ownedRow.subagent_id,
+    });
+    expect(summary).toEqual({
+      subagent_id: ownedRow.subagent_id,
+      title: "Endpoint fuzzer",
+      status: "running",
+    });
+    await expect(
+      getTabSummaryOwned.handler(makeCtx("other-user") as any, {
+        subagentId: ownedRow.subagent_id,
+      }),
+    ).resolves.toBeNull();
+  });
 });

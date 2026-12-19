@@ -3,10 +3,9 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import dynamic from "next/dynamic";
 import { Terminal } from "lucide-react";
-import { codeToHtml } from "shiki";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { isInteractiveShellAction } from "@/app/components/tools/shell-tool-utils";
-import { isWebAssemblyAvailable } from "@/lib/utils/shiki";
+import { escapeHtml, renderAnsiToHtml } from "@/lib/utils/ansi-to-html";
 import type { SidebarTerminal } from "@/types/chat";
 
 const XtermRenderer = dynamic(
@@ -31,141 +30,129 @@ interface AnsiCodeBlockProps {
   code: string;
   isWrapped?: boolean;
   isStreaming?: boolean;
-  theme?: string;
   className?: string;
   style?: React.CSSProperties;
   delay?: number;
 }
 
-// Cache for rendered ANSI content to avoid re-rendering identical content
+// Bounded LRU cache for settled ANSI content (skip writes while streaming so
+// intermediate prefixes do not accumulate in module memory).
 const ansiCache = new Map<string, string>();
-const MAX_CACHE_SIZE = 100;
+const MAX_CACHE_ENTRIES = 40;
+const MAX_CACHE_CHARS = 2 * 1024 * 1024;
+let ansiCacheTotalChars = 0;
 
-// Clean cache when it gets too large
-const cleanCache = () => {
-  if (ansiCache.size >= MAX_CACHE_SIZE) {
-    const entries = Array.from(ansiCache.entries());
-    // Remove only the overflow count of oldest entries (FIFO)
-    const toRemove = Math.max(0, ansiCache.size - MAX_CACHE_SIZE + 1);
-    for (let i = 0; i < toRemove; i++) {
-      ansiCache.delete(entries[i][0]);
-    }
+const getEntryChars = (key: string, value: string): number =>
+  key.length + value.length;
+
+const getCachedAnsi = (codeToRender: string): string | undefined => {
+  const cached = ansiCache.get(codeToRender);
+  if (cached === undefined) return undefined;
+  // Promote to most-recently-used position.
+  ansiCache.delete(codeToRender);
+  ansiCache.set(codeToRender, cached);
+  return cached;
+};
+
+const evictOldestAnsiCacheEntries = (incomingChars: number) => {
+  while (
+    ansiCache.size > 0 &&
+    (ansiCache.size >= MAX_CACHE_ENTRIES ||
+      ansiCacheTotalChars + incomingChars > MAX_CACHE_CHARS)
+  ) {
+    const oldest = ansiCache.entries().next().value;
+    if (!oldest) break;
+    const [oldestKey, oldestValue] = oldest;
+    ansiCache.delete(oldestKey);
+    ansiCacheTotalChars = Math.max(
+      0,
+      ansiCacheTotalChars - getEntryChars(oldestKey, oldestValue),
+    );
   }
 };
 
-const createPlainTextHtml = (codeToRender: string): string => {
-  const escapedCode = codeToRender.replace(/[&<>"']/g, (char) => {
-    const entities: Record<string, string> = {
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#39;",
-    };
-    return entities[char];
-  });
-  return `<pre><code>${escapedCode}</code></pre>`;
+const createPlainTextHtml = (codeToRender: string): string =>
+  `<pre><code>${escapeHtml(codeToRender)}</code></pre>`;
+
+const renderCachedAnsi = (
+  codeToRender: string,
+  { allowCacheWrite = true }: { allowCacheWrite?: boolean } = {},
+): string => {
+  const cached = getCachedAnsi(codeToRender);
+  if (cached !== undefined) return cached;
+
+  let html: string;
+  try {
+    html = renderAnsiToHtml(codeToRender);
+  } catch (error) {
+    console.error("Failed to render ANSI code:", error);
+    html = createPlainTextHtml(codeToRender);
+  }
+
+  if (allowCacheWrite) {
+    const entryChars = getEntryChars(codeToRender, html);
+    if (entryChars <= MAX_CACHE_CHARS) {
+      evictOldestAnsiCacheEntries(entryChars);
+      ansiCache.set(codeToRender, html);
+      ansiCacheTotalChars += entryChars;
+    }
+  }
+  return html;
 };
 
 /**
- * Optimized ANSI code renderer with streaming support
- * Uses native Shiki codeToHtml with react-shiki patterns for performance
+ * Pure-JS ANSI terminal renderer with bounded streaming batches.
  *
  * Features:
- * - Bounded rendering batches so continuous output keeps making visible progress
- * - Caching to avoid re-rendering identical content
- * - Race condition protection for async renders
- * - Memory management with cache cleanup
- * - Proper HTML escaping for fallback content
+ * - Zero Shiki / WASM downloads; uses Houston's exact 16-color ANSI palette
+ * - Bounded rendering batches so continuous streams keep making visible progress
+ * - Bounded LRU cache (entry + char budget) for settled output; skipped while streaming
+ * - Strict HTML escaping against XSS
  */
 const AnsiCodeBlock = ({
   code,
   isWrapped,
   isStreaming = false,
-  theme = "houston",
   className,
   style,
   delay: customDelay,
 }: AnsiCodeBlockProps) => {
-  const [htmlContent, setHtmlContent] = useState<string>("");
-  const [isRendering, setIsRendering] = useState(false);
+  const effectiveDelay = customDelay ?? (isStreaming ? 150 : 0);
+  const immediateOrCachedHtml = useMemo(() => {
+    if (!code) return "";
+    if (effectiveDelay === 0) {
+      return renderCachedAnsi(code, { allowCacheWrite: !isStreaming });
+    }
+    return getCachedAnsi(code) ?? "";
+  }, [code, effectiveDelay, isStreaming]);
+  const [streamedHtml, setStreamedHtml] = useState<string>("");
   const renderTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const pendingCodeRef = useRef("");
   const lastRenderedCodeRef = useRef<string>("");
-  const cacheKeyRef = useRef<string>("");
 
   const scheduleRender = useCallback(
-    (code: string) => {
-      // A replacement invalidates an old highlight immediately. Appended output
-      // may still display its in-flight prefix while the next batch is pending.
-      if (!code.startsWith(pendingCodeRef.current)) cacheKeyRef.current = "";
-      pendingCodeRef.current = code;
+    (nextCode: string) => {
+      pendingCodeRef.current = nextCode;
+
       // Keep the first chunk's deadline. Restarting it on every update can
       // leave the terminal blank until a continuous stream finally stops.
       if (renderTimeoutRef.current !== null) return;
 
-      const delay = customDelay ?? (isStreaming ? 150 : 0);
-
-      renderTimeoutRef.current = setTimeout(async () => {
+      renderTimeoutRef.current = setTimeout(() => {
         renderTimeoutRef.current = null;
         const codeToRender = pendingCodeRef.current;
-        const cacheKey = `${codeToRender}-${isWrapped}-${theme}`;
-        cacheKeyRef.current = cacheKey;
 
-        // Skip if we've already rendered this exact content
         if (lastRenderedCodeRef.current === codeToRender) {
           return;
         }
 
-        // Check cache first
-        if (ansiCache.has(cacheKey)) {
-          setHtmlContent(ansiCache.get(cacheKey)!);
-          lastRenderedCodeRef.current = codeToRender;
-          return;
-        }
-
-        setIsRendering(true);
-
-        try {
-          if (!isWebAssemblyAvailable()) {
-            const fallbackHtml = createPlainTextHtml(codeToRender);
-            if (cacheKeyRef.current === cacheKey) {
-              setHtmlContent(fallbackHtml);
-              cleanCache();
-              ansiCache.set(cacheKey, fallbackHtml);
-              lastRenderedCodeRef.current = codeToRender;
-            }
-            return;
-          }
-
-          const html = await codeToHtml(codeToRender, {
-            lang: "ansi",
-            theme: theme,
-          });
-
-          // Only update if this is still the current render request
-          if (cacheKeyRef.current === cacheKey) {
-            setHtmlContent(html);
-            cleanCache();
-            ansiCache.set(cacheKey, html);
-            lastRenderedCodeRef.current = codeToRender;
-          }
-        } catch (error) {
-          console.error("Failed to render ANSI code:", error);
-          const fallbackHtml = createPlainTextHtml(codeToRender);
-
-          if (cacheKeyRef.current === cacheKey) {
-            setHtmlContent(fallbackHtml);
-            cleanCache();
-            ansiCache.set(cacheKey, fallbackHtml);
-            lastRenderedCodeRef.current = codeToRender;
-          }
-        } finally {
-          if (cacheKeyRef.current === cacheKey) setIsRendering(false);
-        }
-      }, delay);
+        setStreamedHtml(
+          renderCachedAnsi(codeToRender, { allowCacheWrite: !isStreaming }),
+        );
+        lastRenderedCodeRef.current = codeToRender;
+      }, effectiveDelay);
     },
-    [isStreaming, isWrapped, theme, customDelay],
+    [effectiveDelay, isStreaming],
   );
 
   useEffect(
@@ -174,27 +161,26 @@ const AnsiCodeBlock = ({
         clearTimeout(renderTimeoutRef.current);
         renderTimeoutRef.current = null;
       }
-      cacheKeyRef.current = "";
     },
     [scheduleRender],
   );
 
   useEffect(() => {
-    if (code) {
+    if (code && effectiveDelay > 0) {
       scheduleRender(code);
-    } else {
-      if (renderTimeoutRef.current !== null) {
-        clearTimeout(renderTimeoutRef.current);
-        renderTimeoutRef.current = null;
-      }
-      cacheKeyRef.current = "";
-      setHtmlContent("");
-      setIsRendering(false);
-      lastRenderedCodeRef.current = "";
+      return;
     }
-  }, [code, scheduleRender]);
 
-  // Memoize the className to prevent unnecessary re-calculations (react-shiki pattern)
+    if (renderTimeoutRef.current !== null) {
+      clearTimeout(renderTimeoutRef.current);
+      renderTimeoutRef.current = null;
+    }
+    pendingCodeRef.current = code;
+  }, [code, effectiveDelay, scheduleRender]);
+
+  const htmlContent = !code ? "" : immediateOrCachedHtml || streamedHtml;
+
+  // Memoize the className to prevent unnecessary re-calculations
   const containerClassName = useMemo(() => {
     const heightClasses = "h-full [&_pre]:h-full [&_pre]:flex [&_pre]:flex-col";
     const baseClasses = `shiki not-prose relative bg-transparent text-sm font-[450] text-card-foreground [&_pre]:!bg-transparent [&_pre]:px-[1em] [&_pre]:py-[1em] [&_pre]:rounded-none [&_pre]:m-0 [&_pre]:min-w-0 [&_code]:bg-transparent [&_span]:bg-transparent ${heightClasses} ${
@@ -205,8 +191,8 @@ const AnsiCodeBlock = ({
     return className ? `${baseClasses} ${className}` : baseClasses;
   }, [isWrapped, className]);
 
-  // Show loading state for initial render or when switching between very different content
-  if (!htmlContent && (isRendering || code)) {
+  // Show loading state while the initial streaming throttle batch is pending
+  if (!htmlContent && code) {
     return (
       <div className="px-4 py-4 text-muted-foreground">
         <Shimmer>
@@ -263,6 +249,7 @@ export const TerminalCodeBlock = ({
       ? `${commandPrefix} ${command}\n${output}`
       : `${commandPrefix} ${command}`;
   const displayContent = output || "";
+  const isStreaming = status === "streaming" || isExecuting;
 
   // For non-sidebar variant, keep the original terminal look
   if (variant !== "sidebar") {
@@ -303,9 +290,8 @@ export const TerminalCodeBlock = ({
               <AnsiCodeBlock
                 code={displayContent}
                 isWrapped={isWrapped}
-                isStreaming={status === "streaming" || isExecuting}
-                theme="houston"
-                delay={150}
+                isStreaming={isStreaming}
+                delay={isStreaming ? 150 : 0}
               />
             )}
           </div>
@@ -317,7 +303,7 @@ export const TerminalCodeBlock = ({
   // For sidebar variant, use file block style (no floating buttons since header handles them).
   // rawBytes is only populated for interactive PTY contexts (interact_terminal_session
   // actions or run_terminal_cmd interactive=true) where cursor-movement / TUI rendering
-  // matters. Non-interactive exec falls through to AnsiCodeBlock (shiki).
+  // matters. Non-interactive exec falls through to AnsiCodeBlock.
   const useXterm = rawBytes !== undefined;
   const preExecutionLabel =
     executionPhase === "reviewing"
@@ -372,16 +358,15 @@ export const TerminalCodeBlock = ({
         ) : useXterm ? (
           <XtermRenderer
             bytes={rawBytes}
-            isStreaming={status === "streaming" || isExecuting}
+            isStreaming={isStreaming}
             className="h-full w-full"
           />
         ) : (
           <AnsiCodeBlock
             code={terminalContent}
             isWrapped={isWrapped}
-            isStreaming={status === "streaming" || isExecuting}
-            theme="houston"
-            delay={150}
+            isStreaming={isStreaming}
+            delay={isStreaming ? 150 : 0}
             className="h-full w-full"
           />
         )}

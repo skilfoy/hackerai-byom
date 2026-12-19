@@ -2,6 +2,10 @@ import { describe, expect, it, jest, beforeEach } from "@jest/globals";
 
 const mockListSubscriptions = jest.fn();
 const mockRetrievePrice = jest.fn();
+const mockListCustomers = jest.fn();
+jest.mock("@/lib/suspensions", () => ({
+  hasActiveSuspensionForUser: async () => false,
+}));
 const mockRetrievePaymentIntent = jest.fn();
 const mockGetBillingStatusContext = jest.fn();
 const mockPostHogError = jest.fn();
@@ -17,6 +21,7 @@ jest.mock("@/app/api/stripe", () => ({
     subscriptions: {
       list: mockListSubscriptions,
     },
+    customers: { list: mockListCustomers },
     prices: { retrieve: mockRetrievePrice },
     paymentIntents: { retrieve: mockRetrievePaymentIntent },
     invoices: { list: mockListInvoices },
@@ -46,6 +51,28 @@ describe("getSubscriptionCancellationStatusAction", () => {
     } as never);
   });
 
+  it("keeps active subscription details but signals a transient pending upgrade lookup failure", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub_123",
+          status: "active",
+          pending_update: {},
+          items: { data: [] },
+        },
+      ],
+    } as never);
+    mockListCustomers.mockRejectedValueOnce(new Error("unavailable") as never);
+    const { default: getStatus } = await import("../subscription-status");
+    const status = await getStatus();
+    expect(status).toMatchObject({
+      subscriptionStatus: "active",
+      hasActiveSubscription: true,
+      upgradeLookupUnavailable: true,
+    });
+    expect(status.pendingUltraUpgrade).toBeUndefined();
+  });
+
   it("returns ordinary free status without calling Stripe when the user has no billing context", async () => {
     mockGetBillingStatusContext.mockResolvedValue(null as never);
     const { default: getStatus } = await import("../subscription-status");
@@ -56,23 +83,40 @@ describe("getSubscriptionCancellationStatusAction", () => {
     expect(mockListSubscriptions).not.toHaveBeenCalled();
   });
 
-  it("refreshes a recovered customer with more than ten historical subscriptions", async () => {
+  it("refreshes a recovered customer with more than ten non-canceled historical subscriptions via pagination", async () => {
     const history = Array.from({ length: 11 }, (_, i) => ({
       id: `sub_${i}`,
-      status: "canceled",
+      status: "incomplete",
     }));
     mockListSubscriptions.mockImplementation(
-      async ({ limit }: { limit: number }) =>
-        ({
-          data: history.slice(0, limit),
-          has_more: history.length > limit,
-        }) as never,
+      async ({
+        limit,
+        starting_after,
+      }: {
+        limit: number;
+        starting_after?: string;
+      }) => {
+        const startIndex = starting_after
+          ? history.findIndex((sub) => sub.id === starting_after) + 1
+          : 0;
+        const page = history.slice(startIndex, startIndex + limit);
+        return {
+          data: page,
+          has_more: startIndex + limit < history.length,
+        } as never;
+      },
     );
     const { default: getStatus } = await import("../subscription-status");
     await expect(getStatus()).resolves.toMatchObject({
       hasActiveSubscription: false,
       checkoutRequiresReview: false,
     });
+    expect(mockListSubscriptions).toHaveBeenCalledTimes(2);
+    expect(mockListSubscriptions).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ limit: 10 }),
+    );
+    expect(mockListSubscriptions.mock.calls[0][0]).not.toHaveProperty("status");
   });
 
   it("includes a current subscription beyond the first history page", async () => {
@@ -144,8 +188,7 @@ describe("getSubscriptionCancellationStatusAction", () => {
     });
     expect(mockListSubscriptions).toHaveBeenCalledWith({
       customer: "cus_123",
-      status: "all",
-      limit: 100,
+      limit: 10,
       expand: [
         "data.items.data.price",
         "data.schedule",
@@ -153,6 +196,7 @@ describe("getSubscriptionCancellationStatusAction", () => {
         "data.latest_invoice.payments",
       ],
     });
+    expect(mockListSubscriptions.mock.calls[0][0]).not.toHaveProperty("status");
   });
 
   it("exposes annual switching after a void attempt and preserves billing status if the check fails", async () => {
@@ -780,5 +824,20 @@ describe("ambiguous subscription history", () => {
     await expect(getStatus()).rejects.toThrow(
       "Unable to determine a single current subscription",
     );
+  });
+
+  it("stops paginating immediately once overlapping current subscriptions are detected on page 1", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        { id: "sub_a", status: "active" },
+        { id: "sub_b", status: "past_due" },
+      ],
+      has_more: true,
+    } as never);
+    const { default: getStatus } = await import("../subscription-status");
+    await expect(getStatus()).rejects.toThrow(
+      "Unable to determine a single current subscription",
+    );
+    expect(mockListSubscriptions).toHaveBeenCalledTimes(1);
   });
 });

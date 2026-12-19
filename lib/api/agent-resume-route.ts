@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { runs, auth, ApiError } from "@trigger.dev/sdk";
 
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
-import { getChatById, setActiveTriggerRun } from "@/lib/db/actions";
+import { getChatStatusForBackend, setActiveTriggerRun } from "@/lib/db/actions";
 import { handleAgentRouteError } from "@/lib/api/agent-route-errors";
 import type { AgentApiEndpoint } from "@/lib/api/agent-endpoints";
 import {
@@ -11,9 +11,11 @@ import {
   closeAgentApprovalSession,
 } from "@/lib/api/agent-approval-session";
 import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
+import { ChatSDKError } from "@/lib/errors";
 
 import { recoverCrashedAgentRun } from "./agent-crash-recovery";
 import { AgentCrashRecoveryReplayLimitError } from "./agent-crash-recovery-error";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "./trigger-run-retrieve";
 
 const TERMINAL_STATUSES = new Set([
   "COMPLETED",
@@ -24,6 +26,39 @@ const TERMINAL_STATUSES = new Set([
   "EXPIRED",
   "TIMED_OUT",
 ]);
+
+const PUBLIC_TOKEN_WAIT_MS = 8_000;
+// Both resume routes have a 30s function budget. Leave time to return the 503.
+const PUBLIC_TOKEN_CUTOFF_MS = 25_000;
+
+function reportResumeDenial(
+  req: NextRequest,
+  endpoint: AgentApiEndpoint,
+  stage: "get_chat" | "reconcile_terminal_trigger_run",
+  result: "missing" | "owner_mismatch",
+) {
+  try {
+    // Fetch metadata is an untrusted hint. Never log arbitrary header values.
+    const site = req.headers.get("sec-fetch-site");
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "agent_resume_lookup_denied",
+        endpoint,
+        stage,
+        lookup_result_v1: result,
+        fetch_site_v1:
+          site === null
+            ? "absent"
+            : ["same-origin", "same-site", "cross-site", "none"].includes(site)
+              ? site
+              : "other",
+      }),
+    );
+  } catch {
+    // Keep the same public denial even when diagnostics fail.
+  }
+}
 
 export const createAgentResumeGet =
   ({ endpoint }: { endpoint: AgentApiEndpoint }) =>
@@ -38,6 +73,7 @@ export const createAgentResumeGet =
       req.headers.get("x-vercel-id") ??
       undefined;
     const requestStartedAt = Date.now();
+    let tokenDeadline: ReturnType<typeof setTimeout> | undefined;
     const slowRequestInterval = setInterval(() => {
       console.warn(
         JSON.stringify({
@@ -69,8 +105,14 @@ export const createAgentResumeGet =
       }
 
       stage = "get_chat";
-      const chat = await getChatById({ id: chatId });
+      const chat = await getChatStatusForBackend({ id: chatId });
       if (!chat || chat.user_id !== userId) {
+        reportResumeDenial(
+          req,
+          endpoint,
+          "get_chat",
+          chat ? "owner_mismatch" : "missing",
+        );
         return new NextResponse("Forbidden", { status: 403 });
       }
       runId = chat.active_trigger_run_id;
@@ -97,7 +139,10 @@ export const createAgentResumeGet =
       let runMetadata: unknown;
       try {
         stage = "retrieve_trigger_run";
-        const run = await runs.retrieve(runId);
+        const run = await runs.retrieve(
+          runId,
+          SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+        );
         runStatus = run.status;
         runMetadata = run.metadata;
       } catch (err) {
@@ -129,7 +174,7 @@ export const createAgentResumeGet =
                 event: "agent_crash_recovery_blocked",
                 service: "hackerai-web",
                 action: "resume",
-                reason: "replay_byte_limit",
+                reason: error.reason,
                 chat_id: chatId.slice(0, 128),
                 user_id: userId.slice(0, 128),
                 trigger_run_id: runId.slice(0, 128),
@@ -167,8 +212,14 @@ export const createAgentResumeGet =
           // its terminal status. There is nothing to resume in that case; keep
           // a real replacement run distinct from successful cancellation.
           stage = "reconcile_terminal_trigger_run";
-          const latestChat = await getChatById({ id: chatId });
+          const latestChat = await getChatStatusForBackend({ id: chatId });
           if (!latestChat || latestChat.user_id !== userId) {
+            reportResumeDenial(
+              req,
+              endpoint,
+              "reconcile_terminal_trigger_run",
+              latestChat ? "owner_mismatch" : "missing",
+            );
             return new NextResponse("Forbidden", { status: 403 });
           }
           return new NextResponse(null, {
@@ -179,20 +230,70 @@ export const createAgentResumeGet =
       }
 
       stage = "create_public_token";
+      const tokenWaitMs = Math.max(
+        0,
+        Math.min(
+          PUBLIC_TOKEN_WAIT_MS,
+          PUBLIC_TOKEN_CUTOFF_MS - (Date.now() - requestStartedAt),
+        ),
+      );
+      const publicTokenDeadlineError = (tokenCallsStarted: boolean) => {
+        try {
+          console.warn(
+            JSON.stringify({
+              timestamp: new Date().toISOString(),
+              level: "warn",
+              event: "agent_resume_public_token_deadline",
+              service: "hackerai-web",
+              agent_resume_public_token_deadline_version: 1,
+              http_status: 503,
+              endpoint,
+              action: "resume",
+              stage: "create_public_token",
+              deadline_reason:
+                tokenWaitMs < PUBLIC_TOKEN_WAIT_MS
+                  ? "handler_cutoff"
+                  : "wait_budget",
+              token_calls_started: tokenCallsStarted,
+              approval_token_required: Boolean(approvalSessionId),
+              token_wait_ms: tokenWaitMs,
+              elapsed_ms: Date.now() - requestStartedAt,
+            }),
+          );
+        } catch {
+          // Optional diagnostics must not change the deadline response.
+        }
+        return new ChatSDKError(
+          "offline:api",
+          "Reconnecting to this Agent run is taking longer than expected. Retry shortly.",
+        );
+      };
+      if (tokenWaitMs === 0) throw publicTokenDeadlineError(false);
+
+      // The SDK cannot cancel a mint. The race bounds delivery and consumes
+      // late results while leaving the run and approval session attached.
       const [publicAccessToken, approvalSessionPublicAccessToken] =
-        await Promise.all([
-          auth.createPublicToken({
-            scopes: { read: { runs: [runId] } },
-            expirationTime: "6h",
+        await Promise.race([
+          Promise.all([
+            auth.createPublicToken({
+              scopes: { read: { runs: [runId] } },
+              expirationTime: "6h",
+            }),
+            approvalSessionId
+              ? auth.createPublicToken({
+                  scopes: {
+                    write: { sessions: approvalSessionId },
+                  } as any,
+                  expirationTime: AGENT_APPROVAL_TOKEN_EXPIRATION,
+                })
+              : Promise.resolve(undefined),
+          ]),
+          new Promise<never>((_, reject) => {
+            tokenDeadline = setTimeout(
+              () => reject(publicTokenDeadlineError(true)),
+              tokenWaitMs,
+            );
           }),
-          approvalSessionId
-            ? auth.createPublicToken({
-                scopes: {
-                  write: { sessions: approvalSessionId },
-                } as any,
-                expirationTime: AGENT_APPROVAL_TOKEN_EXPIRATION,
-              })
-            : Promise.resolve(undefined),
         ]);
 
       const response = NextResponse.json({
@@ -228,6 +329,7 @@ export const createAgentResumeGet =
         },
       });
     } finally {
+      clearTimeout(tokenDeadline);
       clearInterval(slowRequestInterval);
     }
   };

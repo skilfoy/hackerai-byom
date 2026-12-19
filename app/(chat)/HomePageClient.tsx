@@ -1,17 +1,14 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
+import dynamic from "next/dynamic";
 import { useConvexAuth } from "convex/react";
 import { ChatInput } from "../components/ChatInput";
 import Header from "../components/Header";
 import Footer from "../components/Footer";
-import { Chat } from "../components/chat";
-import PricingDialog from "../components/PricingDialog";
-import { TeamWelcomeDialog } from "../components/TeamDialogs";
-import MigratePentestgptDialog from "../components/MigratePentestgptDialog";
-import { ExtraUsagePurchaseToast } from "../components/extra-usage";
 import { usePricingDialog } from "../hooks/usePricingDialog";
 import { useGlobalState } from "../contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useComposerInput } from "../contexts/ComposerState";
 import { usePentestgptMigration } from "../hooks/usePentestgptMigration";
 import { navigateToAuth } from "../hooks/useTauri";
@@ -19,6 +16,45 @@ import { useTypingAnimation } from "../hooks/useTypingAnimation";
 import { upsertDraft } from "@/lib/utils/client-storage";
 import Loading from "@/components/ui/loading";
 import { useHasAuthenticatedBefore } from "../hooks/useHasAuthenticatedBefore";
+import { useHasPersistentChatHost } from "../components/ChatLayout";
+
+const Chat = dynamic(
+  () => import("../components/chat").then((module) => module.Chat),
+  {
+    loading: () => (
+      <div className="h-full bg-background flex flex-col overflow-hidden">
+        <div className="flex-1 flex items-center justify-center">
+          <Loading />
+        </div>
+      </div>
+    ),
+  },
+);
+
+const PricingDialog = dynamic(() => import("../components/PricingDialog"), {
+  ssr: false,
+});
+
+const TeamWelcomeDialog = dynamic(
+  () =>
+    import("../components/TeamDialogs").then(
+      (module) => module.TeamWelcomeDialog,
+    ),
+  { ssr: false },
+);
+
+const MigratePentestgptDialog = dynamic(
+  () => import("../components/MigratePentestgptDialog"),
+  { ssr: false },
+);
+
+const ExtraUsagePurchaseToast = dynamic(
+  () =>
+    import("../components/extra-usage").then(
+      (module) => module.ExtraUsagePurchaseToast,
+    ),
+  { ssr: false },
+);
 
 const LOGIN_TYPING_PREFIX = "Ask HackerAI to ";
 const LOGIN_TYPING_TAILS = [
@@ -54,11 +90,18 @@ const UnauthenticatedContent = () => {
 
   React.useEffect(() => {
     const checkHash = () => {
-      if (
-        window.location.hash === "#pricing" ||
-        window.location.hash === "#team-pricing-seat-selection"
-      ) {
+      if (window.location.hash === "#pricing") {
         navigateToAuth("/signup?intent=pricing", {
+          preferSignInForReturningUser: true,
+        });
+      } else if (window.location.hash === "#team-pricing-seat-selection") {
+        // Keep Team buyers on seat selection after sign-in.
+        const billing =
+          new URLSearchParams(window.location.search).get("selectedPlan") ===
+          "yearly"
+            ? "yearly"
+            : "monthly";
+        navigateToAuth(`/signup?intent=pricing&plan=team&billing=${billing}`, {
           preferSignInForReturningUser: true,
         });
       }
@@ -131,30 +174,55 @@ export default function HomePageClient() {
   } = useGlobalState();
   const { showPricing, handleClosePricing, pricingContext } =
     usePricingDialog(subscription);
+  const billingEnabled = useBillingEnabled();
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
+  const hasPersistentChatHost = useHasPersistentChatHost();
 
   const { isMigrating, migrate } = usePentestgptMigration();
+  const [hasOpenedPricing, setHasOpenedPricing] = useState(showPricing);
+  if (showPricing && !hasOpenedPricing) {
+    setHasOpenedPricing(true);
+  }
+  const [hasOpenedTeamWelcome, setHasOpenedTeamWelcome] = useState(
+    teamWelcomeDialogOpen,
+  );
+  if (teamWelcomeDialogOpen && !hasOpenedTeamWelcome) {
+    setHasOpenedTeamWelcome(true);
+  }
+  const [hasOpenedMigrateDialog, setHasOpenedMigrateDialog] = useState(
+    migrateFromPentestgptDialogOpen,
+  );
+  if (migrateFromPentestgptDialogOpen && !hasOpenedMigrateDialog) {
+    setHasOpenedMigrateDialog(true);
+  }
+
   if (isAuthenticated || (isLoading && hasAuthHint)) {
     return (
       <>
-        <AuthenticatedContent />
+        {!hasPersistentChatHost && <AuthenticatedContent />}
         <ExtraUsagePurchaseToast />
-        <PricingDialog
-          isOpen={showPricing}
-          onClose={handleClosePricing}
-          context={pricingContext}
-        />
-        <TeamWelcomeDialog
-          open={teamWelcomeDialogOpen}
-          onOpenChange={setTeamWelcomeDialogOpen}
-        />
-        <MigratePentestgptDialog
-          open={migrateFromPentestgptDialogOpen}
-          onOpenChange={setMigrateFromPentestgptDialogOpen}
-          isMigrating={isMigrating}
-          onConfirm={migrate}
-        />
+        {billingEnabled && hasOpenedPricing && (
+          <PricingDialog
+            isOpen={showPricing}
+            onClose={handleClosePricing}
+            context={pricingContext}
+          />
+        )}
+        {hasOpenedTeamWelcome && (
+          <TeamWelcomeDialog
+            open={teamWelcomeDialogOpen}
+            onOpenChange={setTeamWelcomeDialogOpen}
+          />
+        )}
+        {hasOpenedMigrateDialog && (
+          <MigratePentestgptDialog
+            open={migrateFromPentestgptDialogOpen}
+            onOpenChange={setMigrateFromPentestgptDialogOpen}
+            isMigrating={isMigrating}
+            onConfirm={migrate}
+          />
+        )}
       </>
     );
   }

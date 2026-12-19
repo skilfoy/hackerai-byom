@@ -19,8 +19,10 @@ import {
 } from "@/lib/billing/checkout-payment-analytics";
 import { resolveUserIdsFromCustomer as resolveStripeCustomerUsers } from "@/lib/billing/resolve-customer-users";
 import {
+  customerBalanceCoveredRenewal,
   getInvoicePaidBucketResetMode,
   replacedSubscriptionPeriodFromUpdateInvoice,
+  type SubscriptionInvoiceLineFacts,
 } from "@/lib/billing/subscription-invoice-reset";
 import {
   priceBillingInterval,
@@ -35,6 +37,7 @@ import {
   paidFunnelProperties,
   subscriptionChurnHealthProperties,
 } from "@/lib/analytics/paid-funnel";
+import { subscriptionStartedAttribution } from "@/lib/analytics/paid-funnel-server";
 import {
   logStripeWebhookMissingSignature,
   logStripeWebhookSignatureVerificationFailed,
@@ -58,6 +61,10 @@ import {
 import { voidUnpaidCanceledRenewalInvoice } from "@/lib/billing/canceled-renewal-invoice";
 import { requireLatePaymentReview } from "@/lib/billing/late-payment-review";
 import {
+  restartPeriodAfterLateRenewal,
+  wasRecentlyRestartedFromInvoice,
+} from "@/lib/billing/late-renewal-period-restart";
+import {
   LATE_SUBSCRIPTION_PAYMENT_REFUND_REASON,
   reconcileLateSubscriptionPayment,
 } from "@/lib/billing/late-subscription-payment";
@@ -66,7 +73,8 @@ import {
   subscriptionPauseFromMetadata,
 } from "@/lib/billing/retention-offers";
 import { reconcilePaidPauseResume } from "@/lib/billing/pause-resume";
-import { proPlusEntryPropertiesFromMetadata } from "@/lib/experiments/pro-plus-entry";
+import { handleImmediateFailure } from "@/lib/billing/checkout-auth-immediate";
+import { checkoutRecoveryRequest } from "@/lib/billing/checkout-recovery";
 import {
   proMonthlyPricingAssignmentFromMetadata,
   proMonthlyPricingExperimentProperties,
@@ -76,6 +84,11 @@ import {
   newPayerRiskScoringEnabled,
   queueNewPayerRiskScore,
 } from "@/lib/billing/new-payer-risk-intake";
+import {
+  observeAutoReloadPayment,
+  paymentRiskShadowEnabled,
+} from "@/lib/billing/payment-risk-shadow-intake";
+import { isAutoReloadShadowCandidate } from "@/lib/billing/payment-risk-shadow-rule";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -186,6 +199,23 @@ function invoiceLineIsProration(line: Stripe.InvoiceLineItem): boolean {
     line.parent?.subscription_item_details?.proration === true ||
     line.parent?.invoice_item_details?.proration === true
   );
+}
+
+function invoiceLineFacts(
+  line: Stripe.InvoiceLineItem,
+): SubscriptionInvoiceLineFacts {
+  return {
+    subscriptionId: invoiceLineSubscriptionId(line),
+    priceId: invoiceLinePriceId(line),
+    proration: invoiceLineIsProration(line),
+    amount: line.amount,
+    ...(typeof line.quantity === "number" && { quantity: line.quantity }),
+    periodStartSeconds: line.period?.start,
+    periodEndSeconds: line.period?.end,
+    creditedInvoiceId:
+      line.parent?.subscription_item_details?.proration_details?.credited_items
+        ?.invoice ?? undefined,
+  };
 }
 
 /** Return immutable billing details recorded on a subscription invoice line. */
@@ -460,17 +490,7 @@ async function sameTierMonthlyToAnnualTransition({
   }
 
   const replaced = replacedSubscriptionPeriodFromUpdateInvoice({
-    lines: (await invoiceLineItems(invoice)).map((line) => ({
-      subscriptionId: invoiceLineSubscriptionId(line),
-      priceId: invoiceLinePriceId(line),
-      proration: invoiceLineIsProration(line),
-      amount: line.amount,
-      periodStartSeconds: line.period?.start,
-      periodEndSeconds: line.period?.end,
-      creditedInvoiceId:
-        line.parent?.subscription_item_details?.proration_details
-          ?.credited_items?.invoice ?? undefined,
-    })),
+    lines: (await invoiceLineItems(invoice)).map(invoiceLineFacts),
     subscriptionId,
     newPriceId: annualPrice.id,
     newPeriodEndSeconds: (item as { current_period_end?: number })
@@ -489,7 +509,7 @@ async function sameTierMonthlyToAnnualTransition({
   return {
     replacedPeriodEndMs: replaced.replacedPeriodEndMs,
     creditedInvoiceId: replaced.creditedInvoiceId,
-    cycleAllocationPoints: includedUsagePointsForStripePrice(annualPrice.id),
+    cycleAllocationPoints: includedUsagePointsForStripePrice(annualPrice),
   };
 }
 
@@ -1013,7 +1033,6 @@ function emitInvoicePaidRevenueAnalytics({
         stripe_price_id: invoicePrice.id,
         charged_amount_dollars: amountPaidDollars,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
-        ...proPlusEntryPropertiesFromMetadata(subscription.metadata),
         $insert_id: `${PAID_FUNNEL_EVENTS.invoicePaid}:${stripeEventId}:${uid}`,
         $set: {
           subscription_tier: tier,
@@ -1082,21 +1101,16 @@ async function emitBillingPaymentFailed(args: {
   stripeEventId: string;
   stripeEventType: "invoice.payment_failed" | "customer.subscription.deleted";
   invoice: Stripe.Invoice;
-  paymentIntent?: Stripe.PaymentIntent;
+  failureProperties: BillingFailureProperties;
+  occurredAt?: number;
+  firstFailureAt?: number;
   customerId: string;
   userIds: string[];
   orgId?: string;
   tier?: SubscriptionTier | null;
   price?: Stripe.Price;
-  lifecycle: BillingFailureProperties["billing_failure_lifecycle"];
 }) {
   if (args.userIds.length === 0) return;
-
-  const failureProperties = subscriptionPaymentFailureProperties({
-    invoice: args.invoice,
-    lifecycle: args.lifecycle,
-    paymentIntent: args.paymentIntent,
-  });
 
   for (const uid of args.userIds) {
     phLogger.event(
@@ -1121,7 +1135,13 @@ async function emitBillingPaymentFailed(args: {
         stripe_price_id: args.price?.id,
         stripe_event_id: args.stripeEventId,
         stripe_event_type: args.stripeEventType,
-        ...failureProperties,
+        ...args.failureProperties,
+        ...(args.occurredAt && {
+          occurred_at: new Date(args.occurredAt).toISOString(),
+        }),
+        ...(args.firstFailureAt && {
+          first_failure_at: new Date(args.firstFailureAt).toISOString(),
+        }),
         $insert_id: `${PAID_FUNNEL_EVENTS.billingPaymentFailed}:${args.stripeEventId}:${uid}`,
       }),
     );
@@ -1175,7 +1195,9 @@ async function recordInvoluntaryChurnEvent(args: {
           failure?.billing_reason ?? args.invoice.billing_reason ?? undefined,
         invoiceStatus:
           failure?.invoice_status ?? args.invoice.status ?? undefined,
-        attemptCount: failure?.attempt_count ?? args.invoice.attempt_count,
+        attemptCount: failure
+          ? failure.attempt_count
+          : args.invoice.attempt_count,
         outcomeType: failure?.outcome_type ?? undefined,
         outcomeReason: failure?.outcome_reason ?? undefined,
         riskLevel: failure?.risk_level ?? undefined,
@@ -1193,7 +1215,14 @@ async function recordInvoluntaryChurnEvent(args: {
     ),
   );
 
+  // Team members can observe different ledger snapshots during concurrent delivery.
+  const firstFailures = results.flatMap(
+    (result) => result.firstFailureAt ?? [],
+  );
   return {
+    firstFailureAt: firstFailures.length
+      ? Math.min(...firstFailures)
+      : undefined,
     priorFailureSeen: results.some((result) => result.priorFailureSeen),
     recovered: results.some((result) => result.recoveryResult === "recovered"),
     recoveredUserIds: args.userIds.filter(
@@ -1209,7 +1238,212 @@ async function recordInvoluntaryChurnEvent(args: {
 // Event Handlers
 // =============================================================================
 
+/**
+ * A current renewal that charged nothing because the customer's credit
+ * balance paid it in full still starts a paid period, so it refreshes the
+ * allowance like a charged renewal. Anything less certain keeps the skip.
+ */
+async function customerBalanceRenewalResetMode(args: {
+  invoice: Stripe.Invoice;
+  subscription: Stripe.Subscription;
+  customerId: string;
+  userIds: string[];
+  orgId?: string;
+  tier: SubscriptionTier;
+}): Promise<ReturnType<typeof getInvoicePaidBucketResetMode>> {
+  const { invoice, subscription } = args;
+  const skipped = {
+    mode: "skip",
+    reason: "subscription_cycle:non_positive_amount",
+  } as const;
+  // Only an applied credit balance can explain a positive, uncharged total.
+  if ((invoice.starting_balance ?? 0) >= 0) return skipped;
+  // The customer resolver returns the entire organization. A personal
+  // subscription can only renew the allowance of its sole, verified payer.
+  if (
+    args.userIds.length !== 1 ||
+    !args.orgId ||
+    stripeObjectId(subscription.customer) !== args.customerId ||
+    metadataString(subscription.metadata, "workOSOrganizationId") !==
+      args.orgId ||
+    metadataString(subscription.metadata, "userId") !== args.userIds[0]
+  ) {
+    phLogger.info("billing_customer_balance_renewal_not_applicable", {
+      stripe_invoice_id: invoice.id,
+      skip_reason: "unverified_personal_payer",
+    });
+    return skipped;
+  }
+
+  const items = subscription.items;
+  const item = items?.data[0] as
+    | (Stripe.SubscriptionItem & {
+        current_period_start?: number;
+        current_period_end?: number;
+      })
+    | undefined;
+  const coverage = customerBalanceCoveredRenewal({
+    invoice,
+    lines: (await invoiceLineItems(invoice)).map(invoiceLineFacts),
+    subscription: {
+      id: subscription.id,
+      status: subscription.status,
+      singleItem: !items?.has_more && items?.data.length === 1,
+      monthly: isSingleIntervalPrice(item?.price, "month"),
+      priceId: item?.price?.id,
+      unitAmount: item?.price?.unit_amount,
+      quantity: item?.quantity,
+      currentPeriodStartSeconds: item?.current_period_start,
+      currentPeriodEndSeconds: item?.current_period_end,
+    },
+  });
+  const properties = {
+    userId: args.userIds[0],
+    user_ids: args.userIds,
+    org_id: args.orgId,
+    subscription_tier: args.tier,
+    stripe_customer_id: args.customerId,
+    stripe_subscription_id: subscription.id,
+    stripe_invoice_id: invoice.id,
+    total_dollars: centsToDollars(invoice.total),
+  };
+  if (coverage.kind !== "covered") {
+    phLogger.info("billing_customer_balance_renewal_not_applicable", {
+      ...properties,
+      skip_reason: coverage.reason,
+    });
+    return skipped;
+  }
+  phLogger.info("billing_customer_balance_renewal_reset", properties);
+  return { mode: "full_reset", reason: "subscription_cycle" };
+}
+
 /** Handle invoice.paid — reset rate limit buckets on subscription payment. */
+/**
+ * Give a renewal that was recovered late a full billing period from the
+ * recovery time, then move the already-refilled allowance to the new deadline.
+ * Paid access and recovery bookkeeping are complete before this runs. An
+ * unknown restart outcome or a failed deadline write propagates so Stripe
+ * redelivers, and the redelivery converges on the live period.
+ */
+async function restartLateRenewalPeriod(args: {
+  subscription: Stripe.Subscription;
+  invoice: Stripe.Invoice;
+  customerId: string;
+  userIds: string[];
+  orgId?: string;
+  tier: SubscriptionTier;
+  periodStartMs?: number;
+  periodEndMs?: number;
+  previousUsagePeriodEnd?: number;
+  creditIdentity: {
+    subscriptionId: string;
+    invoiceId: string;
+    occurredAtMs: number;
+  };
+  includedUsagePoints?: number;
+}): Promise<void> {
+  // Only personal subscriptions with one identifiable payer can restart.
+  const [payerUserId, ...otherUserIds] = args.userIds;
+  if (!payerUserId || otherUserIds.length > 0 || args.tier === "team") {
+    return;
+  }
+
+  const result = await restartPeriodAfterLateRenewal(stripe, {
+    subscription: args.subscription,
+    invoice: args.invoice,
+    customerId: args.customerId,
+    invoicePeriod: {
+      ...(args.periodStartMs && { startSeconds: args.periodStartMs / 1000 }),
+      ...(args.periodEndMs && { endSeconds: args.periodEndMs / 1000 }),
+    },
+    nowSeconds: Math.floor(Date.now() / 1000),
+  });
+  const properties = {
+    userId: payerUserId,
+    org_id: args.orgId,
+    subscription_tier: args.tier,
+    stripe_customer_id: args.customerId,
+    stripe_subscription_id: args.subscription.id,
+    stripe_invoice_id: args.invoice.id,
+    attempt_count: args.invoice.attempt_count,
+  };
+  if (result.kind === "failed") {
+    phLogger.error("billing_late_renewal_period_restart_failed", {
+      ...properties,
+      failure_reason: result.reason,
+      credit_outstanding: result.creditOutstanding,
+      will_retry: result.retry,
+      requires_manual_reconciliation: result.creditOutstanding && !result.retry,
+    });
+    // An unknown outcome converges on redelivery; access is already restored.
+    if (result.retry) throw new Error("Late renewal period restart incomplete");
+    return;
+  }
+  if (result.kind === "skipped") {
+    // On-time renewals are the normal case and are not worth an event.
+    if (result.reason !== "not_late") {
+      phLogger.info("billing_late_renewal_period_restart_skipped", {
+        ...properties,
+        skip_reason: result.reason,
+      });
+    }
+    return;
+  }
+
+  // Restarted here or by another delivery: either way the allowance follows
+  // the live period, which also repairs a deadline written from a stale read.
+  const restartedPeriodEnd = monthlyUsagePeriodEndSeconds(result.subscription);
+  if (result.kind === "restarted") {
+    phLogger.event("billing_late_renewal_period_restarted", {
+      ...properties,
+      billing_mode: result.billingMode,
+      late_days: Math.floor(result.lateSeconds / 86_400),
+      credit_dollars: centsToDollars(result.creditCents),
+      currency: args.invoice.currency,
+      billing_period_end: restartedPeriodEnd
+        ? new Date(restartedPeriodEnd * 1000).toISOString()
+        : undefined,
+      $insert_id: `billing_late_renewal_period_restarted:${args.invoice.id}:${payerUserId}`,
+    });
+  }
+  if (
+    !restartedPeriodEnd ||
+    restartedPeriodEnd === args.previousUsagePeriodEnd
+  ) {
+    return;
+  }
+  // The same paid invoice only moves the bucket's deadline; it cannot refill.
+  await resetRateLimitBucketAfterPayment(
+    payerUserId,
+    args.tier,
+    args.creditIdentity,
+    restartedPeriodEnd,
+    args.includedUsagePoints,
+  );
+}
+
+/**
+ * Shadow payment-risk rule for personal auto-reload invoices. It runs after
+ * the response, so it never changes this webhook's outcome, a credit or a
+ * Stripe retry; a failure only loses this observation.
+ */
+function observePaymentRiskShadow(invoice: Stripe.Invoice): void {
+  const invoiceId = invoice.id;
+  if (
+    !invoiceId ||
+    !paymentRiskShadowEnabled() ||
+    !isAutoReloadShadowCandidate(invoice)
+  )
+    return;
+  after(() =>
+    observeAutoReloadPayment({ invoiceId, source: "live" }).then(
+      (status) => console.info("[Payment risk shadow] Intake:", status),
+      () => console.warn("[Payment risk shadow] Intake failed"),
+    ),
+  );
+}
+
 async function handleInvoicePaid(
   invoice: Stripe.Invoice,
   stripeEventId: string,
@@ -1224,7 +1458,10 @@ async function handleInvoicePaid(
     : null;
 
   // Only process subscription invoices (not one-time payments)
-  if (!subscriptionId) return;
+  if (!subscriptionId) {
+    observePaymentRiskShadow(invoice);
+    return;
+  }
 
   const customerId =
     typeof invoice.customer === "string"
@@ -1239,7 +1476,7 @@ async function handleInvoicePaid(
     return;
   }
 
-  const resetMode = getInvoicePaidBucketResetMode(invoice);
+  let resetMode = getInvoicePaidBucketResetMode(invoice);
   const customerResult = await resolveUserIdsFromCustomer(customerId);
   const { userIds, orgId } = customerResult;
   if (customerResult.reason === "lookup_failed") {
@@ -1324,7 +1561,15 @@ async function handleInvoicePaid(
   const isEntitledSubscription = ENTITLED_SUBSCRIPTION_STATUSES.has(
     subscription.status,
   );
-  const isCurrentInvoice = latestInvoiceId === invoice.id;
+  // A classic-mode period restart invoices its proration, so the recovered
+  // renewal stops being the latest invoice while Stripe may still redeliver it.
+  const isCurrentInvoice =
+    latestInvoiceId === invoice.id ||
+    wasRecentlyRestartedFromInvoice(
+      subscription,
+      invoice.id,
+      Math.floor(Date.now() / 1000),
+    );
   // The first invoice settles the pause even when a later billing period has
   // started. Entitlements and credits below still require the current invoice.
   if (
@@ -1446,9 +1691,24 @@ async function handleInvoicePaid(
     return;
   }
 
-  const includedUsagePoints = includedUsagePointsForStripePrice(
-    entitlementPrice?.id,
-  );
+  // Team renewals also clear seat debt. Keep their existing behavior until
+  // that operation is idempotent across concurrent webhook deliveries.
+  if (
+    tier !== "team" &&
+    resetMode.reason === "subscription_cycle:non_positive_amount"
+  ) {
+    resetMode = await customerBalanceRenewalResetMode({
+      invoice,
+      subscription,
+      customerId,
+      userIds,
+      orgId: orgId ?? undefined,
+      tier,
+    });
+  }
+
+  const includedUsagePoints =
+    includedUsagePointsForStripePrice(entitlementPrice);
   const annualTransition =
     resetMode.mode === "subscription_update_proration"
       ? await sameTierMonthlyToAnnualTransition({
@@ -1658,6 +1918,27 @@ async function handleInvoicePaid(
     );
   }
 
+  // Only a collected renewal payment may move the Stripe billing anchor.
+  if (resetMode.reason === "subscription_cycle" && invoice.amount_paid > 0) {
+    await restartLateRenewalPeriod({
+      subscription,
+      invoice,
+      customerId,
+      userIds,
+      orgId: orgId ?? undefined,
+      tier,
+      periodStartMs: invoiceBillingDetails.periodStart,
+      periodEndMs: invoiceBillingDetails.periodEnd,
+      previousUsagePeriodEnd: usagePeriodEnd,
+      creditIdentity: {
+        subscriptionId,
+        invoiceId: invoice.id,
+        occurredAtMs: paidTransitionAtMs,
+      },
+      includedUsagePoints,
+    });
+  }
+
   if (resetMode.reason === "subscription_create") {
     const item = entitlementItem;
     const checkoutAttemptId = metadataString(
@@ -1755,8 +2036,19 @@ async function handleInvoicePaid(
     }
 
     for (const [index, uid] of userIds.entries()) {
+      // Stable per invoice+user identity and the actual paid time, so a
+      // delayed or redelivered webhook neither duplicates nor shifts the start.
+      const attribution = subscriptionStartedAttribution({
+        userId: uid,
+        invoiceId: invoice.id,
+        stripeEventId,
+        invoicePaidAtSeconds: invoice.status_transitions?.paid_at,
+        eventOccurredAtMs,
+      });
+      const startedAtIso = attribution.eventTimestamp.toISOString();
       phLogger.event("subscription_started", {
         userId: uid,
+        ...attribution,
         from_tier: "free",
         to_tier: tier,
         conversion_type: resumedFromPause ? "pause_resume" : "free_to_paid",
@@ -1802,13 +2094,12 @@ async function handleInvoicePaid(
         stripe_price_id: invoicePrice.id,
         charged_amount_dollars: invoiceAmountPaidDollars,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
-        ...proPlusEntryPropertiesFromMetadata(subscription.metadata),
         $set: {
           subscription_tier: tier,
-          last_subscription_started_at: new Date().toISOString(),
+          last_subscription_started_at: startedAtIso,
         },
         $set_once: {
-          first_subscription_started_at: new Date().toISOString(),
+          first_subscription_started_at: startedAtIso,
           first_paid_tier: tier,
         },
       });
@@ -1832,10 +2123,21 @@ async function handleInvoicePaid(
 }
 
 async function handleInvoicePaymentFailed(
-  invoice: Stripe.Invoice,
-  stripeEventId: string,
-  eventOccurredAtMs: number,
+  event: Stripe.InvoicePaymentFailedEvent,
 ): Promise<void> {
+  const {
+    id: stripeEventId,
+    data: { object: invoice },
+  } = event;
+  const eventOccurredAtMs = stripeEventOccurredAtMs(event);
+  // The operational clock can fall back to receipt time. Never start an
+  // analytics window from that fallback or from a later, hydrated invoice.
+  const occurredAt =
+    Number.isSafeInteger(event.created) &&
+    event.created > 0 &&
+    Number.isFinite(new Date(eventOccurredAtMs).getTime())
+      ? eventOccurredAtMs
+      : undefined;
   const subscriptionId = invoiceSubscriptionId(invoice);
   if (!subscriptionId) return;
 
@@ -1882,11 +2184,14 @@ async function handleInvoicePaymentFailed(
   const subscription =
     resolved?.kind === "resolved" ? resolved.subscription : undefined;
   const price = subscription?.items?.data[0]?.price;
-  const failureProperties = subscriptionPaymentFailureProperties({
-    invoice: failureInvoice,
-    lifecycle: "invoice_payment_failed",
-    paymentIntent: failureContext?.paymentIntent,
-  });
+  const failureProperties = {
+    ...subscriptionPaymentFailureProperties({
+      invoice: failureInvoice,
+      lifecycle: "invoice_payment_failed",
+      paymentIntent: failureContext?.paymentIntent,
+    }),
+    attempt_count: occurredAt ? invoice.attempt_count : undefined,
+  };
 
   if (
     resolved?.kind === "resolved" &&
@@ -1943,7 +2248,7 @@ async function handleInvoicePaymentFailed(
     }
   }
 
-  await recordInvoluntaryChurnEvent({
+  const { firstFailureAt } = await recordInvoluntaryChurnEvent({
     stripeEventId,
     stripeEventType: "invoice.payment_failed",
     occurredAt: eventOccurredAtMs,
@@ -1961,13 +2266,14 @@ async function handleInvoicePaymentFailed(
     stripeEventId,
     stripeEventType: "invoice.payment_failed",
     invoice: failureInvoice,
-    paymentIntent: failureContext?.paymentIntent,
+    failureProperties,
+    occurredAt,
+    firstFailureAt,
     customerId,
     userIds,
     orgId: orgId ?? undefined,
     tier: resolved?.kind === "resolved" ? resolved.tier : undefined,
     price,
-    lifecycle: "invoice_payment_failed",
   });
 }
 
@@ -2335,7 +2641,6 @@ async function handleSubscriptionRefund(
         stripe_refund_id: refund.id,
         stripe_price_id: price?.id,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
-        ...proPlusEntryPropertiesFromMetadata(resolved.subscription.metadata),
         $insert_id: `${PAID_FUNNEL_EVENTS.subscriptionRefunded}:${refund.id}:${userId}`,
       }),
     );
@@ -2472,8 +2777,6 @@ async function handleCheckoutSessionCompleted(
         charged_amount_dollars: centsToDollars(session.amount_total),
         payment_status: session.payment_status,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
-        ...(proPlusEntryPropertiesFromMetadata(existingMetadata) ??
-          proPlusEntryPropertiesFromMetadata(session.metadata)),
         $insert_id: `${PAID_FUNNEL_EVENTS.checkoutSucceeded}:${session.id}`,
         $set: {
           last_checkout_succeeded_at: new Date().toISOString(),
@@ -2634,7 +2937,6 @@ async function handleSubscriptionUpdated(
 
     if (customerId) {
       const currentPrice = subscription.items?.data[0]?.price;
-      const lookupKey = currentPrice?.lookup_key ?? null;
       const tier = subscriptionTierFromPrice(currentPrice) ?? null;
       const { userIds, orgId } = await resolveUserIdsFromCustomer(customerId);
 
@@ -2769,7 +3071,7 @@ async function handleSubscriptionUpdated(
       latestInvoiceId ??
       `subscription:${subscription.id}:${currentTier}:${subscriptionCurrentPeriodEndSeconds(subscription) ?? "unknown"}`;
     const previousIncludedUsagePoints = includedUsagePointsForStripePrice(
-      typeof previousPriceId === "string" ? previousPriceId : undefined,
+      previousItems?.data?.[0]?.price,
     );
     await Promise.all(
       userIds.map((uid) =>
@@ -2790,9 +3092,7 @@ async function handleSubscriptionUpdated(
         userIds,
         tier: currentTier,
         subscription,
-        includedUsagePoints: includedUsagePointsForStripePrice(
-          currentPrice?.id,
-        ),
+        includedUsagePoints: includedUsagePointsForStripePrice(currentPrice),
         subscriptionId: subscription.id,
         transitionId: paidTierChangeInvoice.id,
         effectiveChangeAtMs: invoicePaidAtMs(paidTierChangeInvoice),
@@ -2894,7 +3194,6 @@ async function recordCancellationCompleted(args: {
         stripe_subscription_id: args.subscription.id,
         stripe_price_id: args.price?.id,
         ...proMonthlyPricingExperimentProperties(pricingExperiment),
-        ...proPlusEntryPropertiesFromMetadata(args.subscription.metadata),
         $insert_id: cancellationCompletionInsertId(
           args.subscription.id,
           cancellationReasonId,
@@ -3147,13 +3446,12 @@ async function handleSubscriptionDeleted(
     stripeEventId,
     stripeEventType: "customer.subscription.deleted",
     invoice: failureContext.invoice,
-    paymentIntent: failureContext.paymentIntent,
+    failureProperties,
     customerId,
     userIds,
     orgId: orgId ?? undefined,
     tier,
     price,
-    lifecycle: "subscription_deleted",
   });
 }
 
@@ -3226,13 +3524,70 @@ async function handleSubscriptionWebhook(
     );
   }
 
+  // Abandoned-checkout reminders are queued by Checkout Session ID, so this
+  // event never touches the shared fulfillment idempotency record. Queue
+  // before the analytics branch below, which also handles expired sessions
+  // and returns; a Stripe retry after either failure is deduplicated by
+  // session ID.
+  if (event.type === "checkout.session.expired") {
+    diagnostic.phase = "checkout_recovery";
+    const request = checkoutRecoveryRequest(
+      event.data.object as Stripe.Checkout.Session,
+    );
+    if (request) {
+      try {
+        const result = await getConvexClient().mutation(
+          api.checkoutRecovery.enqueue,
+          { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...request },
+        );
+        phLogger.info("checkout_recovery_email_queued", {
+          stripe_event_id: event.id,
+          requested_plan: request.requestedPlan,
+          queued: result.queued,
+          reason: result.reason,
+        });
+      } catch {
+        phLogger.warn("checkout_recovery_email_queue_failed", {
+          stripe_event_id: event.id,
+        });
+        after(() => phLogger.flush());
+        return NextResponse.json(
+          { error: "Failed to queue checkout recovery" },
+          { status: 500 },
+        );
+      }
+    }
+  }
+
   // Analytics-only events must not consume the shared fulfillment idempotency
   // record: other webhook endpoints may handle the same PaymentIntent event.
   if (isCheckoutPaymentAnalyticsEvent(event.type)) {
     diagnostic.phase = "checkout_payment_analytics";
     try {
-      await captureCheckoutPaymentAnalytics(stripe, event);
-      after(() => phLogger.flush());
+      const failedSession = await captureCheckoutPaymentAnalytics(
+        stripe,
+        event,
+      );
+      // Optional recovery must not delay Stripe's acknowledgement or retry billing.
+      after(async () => {
+        if (failedSession && event.type === "payment_intent.payment_failed") {
+          try {
+            await handleImmediateFailure(
+              stripe,
+              event,
+              failedSession,
+              (request) =>
+                getConvexClient().mutation(api.checkoutRecovery.enqueue, {
+                  serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+                  ...request,
+                }),
+            );
+          } catch {
+            phLogger.warn("checkout_auth_immediate_failed", {});
+          }
+        }
+        await phLogger.flush();
+      });
       return NextResponse.json({ received: true });
     } catch {
       // Avoid logging Stripe objects or raw errors containing payment details.
@@ -3311,11 +3666,7 @@ async function handleSubscriptionWebhook(
     }
     case "invoice.payment_failed": {
       diagnostic.phase = "invoice_payment_failed";
-      await handleInvoicePaymentFailed(
-        event.data.object as Stripe.Invoice,
-        event.id,
-        stripeEventOccurredAtMs(event),
-      );
+      await handleInvoicePaymentFailed(event);
       break;
     }
     case "customer.subscription.updated": {
@@ -3434,6 +3785,7 @@ type SubscriptionWebhookPhase =
   | "read_body"
   | "verify_signature"
   | "checkout_payment_analytics"
+  | "checkout_recovery"
   | "idempotency_check"
   | "ignored_event"
   | "checkout_session"

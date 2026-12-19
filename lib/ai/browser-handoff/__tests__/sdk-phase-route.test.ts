@@ -17,7 +17,13 @@ import {
 import {
   BrowserPreviewUnavailable,
   browserSandboxIdentityFailureContext,
+  browserSandboxLookupFailureContext,
+  BROWSER_DAEMON_SCRIPT_HASH,
+  captureBrowserFrame,
+  clearStagedBrowserScriptsForTesting,
 } from "@/lib/ai/browser-handoff/server";
+import { browserBridgeCommand } from "@/lib/ai/browser-handoff/bridge-program";
+import { BROWSER_DAEMON_SESSION_CLOSED } from "@/lib/ai/browser-handoff/daemon-program";
 import sharp from "sharp";
 
 jest.mock("server-only", () => ({}));
@@ -432,6 +438,331 @@ describe("sandbox identity guard diagnostic", () => {
   });
 });
 
+describe("sandbox lookup error diagnostic", () => {
+  const LOOKUP_WARNING = "[browser-preview] sandbox lookup unavailable";
+  const lookupFields = (fields: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(fields).filter(([key]) =>
+        key.startsWith("sandbox_lookup_"),
+      ),
+    );
+  const fetchFailed = (code: unknown) =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("PRIVATE cause"), { code }),
+    });
+
+  it.each<[string, () => unknown, Record<string, unknown>]>([
+    [
+      "a busy E2B API",
+      () =>
+        Object.assign(new Error("PRIVATE busy"), {
+          name: "ServiceBusyError",
+          statusCode: 503,
+        }),
+      {
+        sandbox_lookup_error_kind: "service_busy",
+        sandbox_lookup_http_status: 503,
+      },
+    ],
+    [
+      "an SDK timeout",
+      () =>
+        Object.assign(new TimeoutError("PRIVATE lookup"), {
+          name: "TimeoutError",
+        }),
+      {
+        sandbox_lookup_error_kind: "timeout",
+        sandbox_lookup_http_status: "none",
+      },
+    ],
+    [
+      "a missing sandbox",
+      () =>
+        Object.assign(new Error("PRIVATE_SANDBOX_ID"), {
+          name: "SandboxNotFoundError",
+          statusCode: 404,
+        }),
+      {
+        sandbox_lookup_error_kind: "sandbox_not_found",
+        sandbox_lookup_http_status: 404,
+      },
+    ],
+    [
+      "a fetch transport failure",
+      () => fetchFailed("ECONNRESET"),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "none",
+        sandbox_lookup_type_error_signal: "fetch_failed",
+        sandbox_lookup_transport_code: "ECONNRESET",
+      },
+    ],
+    [
+      "an unlisted transport code",
+      () => fetchFailed("PRIVATE_CODE"),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "none",
+        sandbox_lookup_type_error_signal: "fetch_failed",
+        sandbox_lookup_transport_code: "other",
+      },
+    ],
+    [
+      "an unknown name and out-of-range status",
+      () =>
+        Object.assign(new Error("PRIVATE"), {
+          name: "PRIVATE_NAME",
+          statusCode: 600,
+        }),
+      {
+        sandbox_lookup_error_kind: "other_error",
+        sandbox_lookup_http_status: "other",
+      },
+    ],
+    [
+      "a thrown value",
+      () => "PRIVATE thrown",
+      {
+        sandbox_lookup_error_kind: "thrown_value",
+        sandbox_lookup_http_status: "none",
+      },
+    ],
+  ])(
+    "GET labels %s at its existing connect event without connecting",
+    async (_case, thrown, expected) => {
+      jest.mocked(Sandbox.getInfo).mockRejectedValue(thrown());
+
+      const response = await get(getRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(Sandbox.getInfo).toHaveBeenCalledTimes(1);
+      expect(Sandbox.getInfo).toHaveBeenCalledWith("PRIVATE_SANDBOX_ID", {
+        requestTimeoutMs: 8_000,
+      });
+      expect(Sandbox.connect).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledTimes(1);
+      expect(console.warn).toHaveBeenCalledWith(LOOKUP_WARNING);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_get_unavailable");
+      expect(lookupFields(fields)).toEqual({
+        sandbox_lookup_error_diagnostic_version: 1,
+        ...expected,
+      });
+      expect(identityFields(fields)).toEqual({});
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("appends the whole group after every existing GET field", async () => {
+    jest.mocked(Sandbox.getInfo).mockRejectedValue(fetchFailed("ETIMEDOUT"));
+
+    await get(getRequest(), routeContext());
+
+    const { fields } = loggedEvent();
+    // The complete event: existing fields unchanged, then only the new group.
+    expect(Object.entries(fields)).toEqual([
+      ["diagnostic_version", 1],
+      ["failure_stage", "connect_sandbox"],
+      ["preview_state", "disconnected"],
+      ["failure_kind", "preview_unavailable"],
+      ["fresh_requested", false],
+      ["web_build_commit", "unknown"],
+      ["browser_session_id", SESSION_ID],
+      ["handoff_state", "recovery"],
+      ["run_active", true],
+      ["trigger_run_id", `run_${"a".repeat(26)}`],
+      ["sandbox_lookup_error_diagnostic_version", 1],
+      ["sandbox_lookup_error_kind", "other_error"],
+      ["sandbox_lookup_http_status", "none"],
+      ["sandbox_lookup_type_error_signal", "fetch_failed"],
+      ["sandbox_lookup_transport_code", "ETIMEDOUT"],
+    ]);
+  });
+
+  it.each([
+    [
+      "an identity mismatch",
+      () =>
+        jest.mocked(Sandbox.getInfo).mockResolvedValue({
+          state: "running",
+          metadata: { ...VALID, userID: "PRIVATE_USER" },
+        } as never),
+      0,
+      {
+        sandbox_identity_guard_version: 1,
+        sandbox_identity_guard_reason: "user_mismatch",
+      },
+    ],
+    [
+      "a connect failure",
+      () => {
+        jest
+          .mocked(Sandbox.getInfo)
+          .mockResolvedValue({ state: "running", metadata: VALID } as never);
+        jest
+          .mocked(Sandbox.connect)
+          .mockRejectedValue(fetchFailed("ECONNRESET"));
+      },
+      1,
+      {},
+    ],
+    [
+      "a forged preview error",
+      () => {
+        jest
+          .mocked(Sandbox.getInfo)
+          .mockResolvedValue({ state: "running", metadata: VALID } as never);
+        jest.mocked(Sandbox.connect).mockRejectedValue(
+          Object.assign(new BrowserPreviewUnavailable("disconnected"), {
+            sandbox_lookup_error_diagnostic_version: 1,
+            sandbox_lookup_error_kind: "PRIVATE",
+          }),
+        );
+      },
+      1,
+      {},
+    ],
+  ] as const)(
+    "omits the group for %s at the same stage",
+    async (_case, arrange, connects, identity) => {
+      arrange();
+
+      const response = await get(getRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(Sandbox.connect).toHaveBeenCalledTimes(connects);
+      expect(console.warn).not.toHaveBeenCalledWith(LOOKUP_WARNING);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({ failure_stage: "connect_sandbox" });
+      expect(lookupFields(fields)).toEqual({});
+      expect(identityFields(fields)).toEqual(identity);
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("connects once and logs nothing when the lookup succeeds", async () => {
+    jest
+      .mocked(Sandbox.getInfo)
+      .mockResolvedValue({ state: "running", metadata: VALID } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: jest.fn(async () => "PRIVATE_SELECTION/") },
+    } as never);
+
+    const response = await get(getRequest(), routeContext());
+
+    // The invalid selection fails later as closed; the connect itself succeeded.
+    expect(response.status).toBe(410);
+    expect(Sandbox.connect).toHaveBeenCalledTimes(1);
+    expect(Sandbox.connect).toHaveBeenCalledWith("PRIVATE_SANDBOX_ID", {
+      timeoutMs: 60_000,
+      requestTimeoutMs: 8_000,
+    });
+    expect(console.warn).not.toHaveBeenCalled();
+    expect(phLogger.info).not.toHaveBeenCalled();
+  });
+
+  /** A rejection that records every reflective read of it. */
+  const observedRejection = (reads: string[]) =>
+    new Proxy(Object.assign(new Error("PRIVATE"), { statusCode: 503 }), {
+      get(target, key, receiver) {
+        reads.push(`get:${String(key)}`);
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        reads.push(`own:${String(key)}`);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      getPrototypeOf(target) {
+        reads.push("prototype");
+        return Reflect.getPrototypeOf(target);
+      },
+    });
+
+  it("GET reads only through the existing bounded classifier", async () => {
+    const reads: string[] = [];
+    jest.mocked(Sandbox.getInfo).mockRejectedValue(observedRejection(reads));
+
+    await get(getRequest(), routeContext());
+
+    expect(reads).not.toEqual([]);
+    expect(reads.filter((read) => read.startsWith("get:"))).toEqual([]);
+    expect(lookupFields(loggedEvent().fields)).toEqual({
+      sandbox_lookup_error_diagnostic_version: 1,
+      sandbox_lookup_error_kind: "other_error",
+      sandbox_lookup_http_status: 503,
+    });
+  });
+
+  const grant = "g".repeat(32);
+  it.each([
+    ["take", { browserSessionName: "default" }, "disconnected"],
+    [
+      "resume",
+      { browserSessionName: "default", requestId: "a".repeat(36) },
+      "disconnected",
+    ],
+    ["release", { grant }, "recovery"],
+    ["heartbeat", { grant }, "recovery"],
+    [
+      "input",
+      { grant, input: { kind: "click", x: 10, y: 10 } },
+      "disconnected",
+    ],
+    ["viewport", { grant, width: 800, height: 600 }, "disconnected"],
+  ] as const)(
+    "POST %s keeps its connect event and never inspects the lookup error",
+    async (action, body, previewState) => {
+      const reads: string[] = [];
+      jest.mocked(Sandbox.getInfo).mockRejectedValue(observedRejection(reads));
+
+      const response = await post(
+        postRequest({ action, ...body }),
+        routeContext(),
+      );
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: previewState });
+      expect(Sandbox.connect).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledWith(LOOKUP_WARNING);
+      expect(reads).toEqual([]);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_post_unavailable");
+      expect(fields).toMatchObject({
+        action,
+        failure_stage: "connect_sandbox",
+        preview_state: previewState,
+      });
+      expect(lookupFields(fields)).toEqual({});
+      expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+    },
+  );
+
+  it("attests only an opted-in lookup rejection and never throws", () => {
+    const hostile = new Proxy(
+      {},
+      {
+        get: () => {
+          throw new Error("PRIVATE trap");
+        },
+        getPrototypeOf: () => {
+          throw new Error("PRIVATE trap");
+        },
+      },
+    );
+    for (const value of [
+      undefined,
+      null,
+      "service_busy",
+      { sandbox_lookup_error_kind: "service_busy" },
+      new BrowserPreviewUnavailable("disconnected"),
+      hostile,
+    ])
+      expect(browserSandboxLookupFailureContext(value)).toBeUndefined();
+  });
+});
+
 const handle = (error: unknown) => ({
   pid: 1,
   wait: jest.fn(async () => {
@@ -510,11 +841,18 @@ const connectFreshRead = ({
     capturedAt: 0,
   });
   const port = { exitCode: 0, stdout: JSON.stringify({ data: { port: 1 } }) };
-  // Stream status starts in the background; bridge and screenshot succeed.
+  // Stream status (and a nonfresh GET's frame bridge) start in the
+  // background; bridge and screenshot succeed.
   const run = jest.fn(
-    async (_command: string, options?: { background?: boolean }) =>
+    async (command: string, options?: { background?: boolean }) =>
       options?.background
-        ? { pid: 1, wait: async () => port }
+        ? {
+            pid: 1,
+            wait: async () =>
+              command.includes('"action":')
+                ? port
+                : { exitCode: 0, stdout: frame },
+          }
         : { exitCode: 0, stdout: frame },
   );
   const read = jest.fn(async (_path: string, options?: { format?: string }) =>
@@ -602,6 +940,172 @@ it.each([
   },
 );
 
+describe("fresh screenshot stat outcome", () => {
+  const freshStatFields = (fields: Record<string, unknown>) =>
+    Object.entries(fields).filter(([key]) =>
+      key.startsWith("capture_fresh_stat_"),
+    );
+  const sdkUnavailable = () =>
+    Object.assign(new Error("PRIVATE /dev/shm/preview.jpg 1234 bytes"), {
+      name: "SandboxError",
+      statusCode: 502,
+    });
+  const statFailure = () => {
+    throw new Error("unexpected bytes read");
+  };
+
+  it.each([
+    [
+      "an SDK stat rejection",
+      async () => {
+        throw sdkUnavailable();
+      },
+      undefined,
+      "other_error",
+      [
+        ["capture_fresh_stat_v1", "sdk_rejected"],
+        ["capture_fresh_stat_error_kind", "sandbox_error"],
+        ["capture_fresh_stat_http_status", 502],
+      ],
+    ],
+    [
+      "an out-of-range stat size",
+      async () => ({ size: 675_001 }),
+      undefined,
+      "preview_unavailable",
+      [["capture_fresh_stat_v1", "size_rejected"]],
+    ],
+    [
+      "a synchronous cleanup exception replacing an SDK stat rejection",
+      async () => {
+        throw sdkUnavailable();
+      },
+      jest.fn(() => {
+        throw new Error("PRIVATE cleanup");
+      }),
+      "other_error",
+      [["capture_fresh_stat_v1", "cleanup_replaced"]],
+    ],
+  ] as const)(
+    "appends the closed group last to the GET-unavailable event for %s",
+    async (_case, stat, remove, kind, group) => {
+      const sandbox = connectFreshRead({
+        stat,
+        bytes: statFailure,
+        ...(remove && { remove }),
+      });
+
+      const response = await get(freshRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "disconnected" });
+      expect(sandbox.bytesReads()).toBe(0);
+      expect(sandbox.remove).toHaveBeenCalledTimes(1);
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_get_unavailable");
+      expect(fields).toMatchObject({
+        failure_stage: "capture_frame",
+        fresh_requested: true,
+        capture_stage: "fresh_stat",
+        capture_error_kind: kind,
+        capture_command_exit_code: "none",
+      });
+      expect(freshStatFields(fields)).toEqual(group);
+      expect(Object.entries(fields).slice(-group.length)).toEqual(group);
+      expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+      expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm|1234|675/);
+    },
+  );
+
+  it("does not attribute a later fresh_read failure", async () => {
+    connectFreshRead({
+      bytes: () => {
+        throw sdkUnavailable();
+      },
+    });
+    const response = await get(freshRequest(), routeContext());
+    expect(response.status).toBe(503);
+    const { fields } = loggedEvent();
+    expect(fields).toMatchObject({
+      capture_stage: "fresh_read",
+      capture_fresh_read_error_kind: "sandbox_error",
+    });
+    expect(freshStatFields(fields)).toEqual([]);
+  });
+
+  it("serves a successful fresh frame without any event", async () => {
+    connectFreshRead({
+      bytes: () => Buffer.from([0xff, 0xd8, 1, 2, 0xff, 0xd9]),
+    });
+    const response = await get(freshRequest(), routeContext());
+    expect(response.status).toBe(200);
+    expect(phLogger.info).not.toHaveBeenCalled();
+  });
+
+  it("leaves a POST resume stat rejection's existing event unchanged", async () => {
+    const getInfo = jest.fn(async () => {
+      throw sdkUnavailable();
+    });
+    const remove = jest.fn(async () => undefined);
+    const port = { exitCode: 0, stdout: JSON.stringify({ data: { port: 1 } }) };
+    const input = {
+      pid: 2,
+      sendStdin: jest.fn(async () => undefined),
+      closeStdin: jest.fn(async () => undefined),
+      wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+    };
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: async () => "default\n", getInfo, remove },
+      commands: {
+        run: async (command: string, options?: Record<string, unknown>) => {
+          if (command.includes("stream_status"))
+            return options?.background
+              ? { pid: 1, wait: async () => port }
+              : port;
+          if (options?.background) return input;
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+              width: 800,
+              height: 600,
+              capturedAt: 0,
+            }),
+            stderr: "",
+          };
+        },
+      },
+    } as never);
+
+    const response = await post(
+      postRequest({
+        action: "resume",
+        browserSessionName: "default",
+        requestId: "a".repeat(36),
+      }),
+      routeContext(),
+    );
+
+    expect(response.status).toBe(503);
+    expect(getInfo).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_post_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      post_capture_context_status: "recorded",
+      capture_stage: "fresh_stat",
+      capture_error_kind: "other_error",
+    });
+    expect(freshStatFields(fields)).toEqual([]);
+    expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm/);
+  });
+});
+
 /** A real encoder's JPEG, sized differently from the bridge's 800x600. */
 const generatedJpeg = (width: number, height: number) =>
   sharp({ create: { width, height, channels: 3, background: "#336699" } })
@@ -646,7 +1150,11 @@ describe("passive fresh Agent GET screenshot", () => {
     );
     const run = jest.fn(
       async (command: string, options?: { background?: boolean }) => {
-        if (options?.background) return { pid: 1, wait: status };
+        if (options?.background)
+          return {
+            pid: 1,
+            wait: command.includes('"action":') ? status : bridge,
+          };
         if (command.includes('"action":"screenshot"'))
           return { exitCode: 0, stdout: "" };
         return bridge();
@@ -700,6 +1208,7 @@ describe("passive fresh Agent GET screenshot", () => {
         capturedAt: expect.any(Number),
         browserSessionName: "default",
       },
+      frameHash: expect.stringMatching(/^[a-f0-9]{64}$/),
       now: expect.any(Number),
     });
     expect(body.frame.capturedAt).toBeGreaterThanOrEqual(before);
@@ -786,7 +1295,7 @@ describe("passive fresh Agent GET screenshot", () => {
   );
 });
 
-describe("passive fresh FileNotFound close confirmation", () => {
+describe("Browser Preview FileNotFound close confirmation", () => {
   const fileNotFound = () => new FileNotFoundError("PRIVATE preview.jpg");
   const closedRow = (overrides = {}) =>
     sessionRow({ state: "closed", runActive: false, ...overrides });
@@ -861,45 +1370,53 @@ describe("passive fresh FileNotFound close confirmation", () => {
     throw new FileNotFoundError("PRIVATE active-session");
   };
 
-  it("returns 410 when an active-session read loses its file to confirmed closure", async () => {
-    const { response, confirm, screenshots, bytesReads } = await freshGet({
-      activeName: missingActiveName,
-    });
+  it.each([true, false])(
+    "returns 410 when the initial selection disappears during confirmed closure (fresh=%s)",
+    async (fresh) => {
+      const { response, confirm, screenshots, bytesReads } = await freshGet({
+        fresh,
+        activeName: missingActiveName,
+      });
 
-    expect(response.status).toBe(410);
-    expect(await response.json()).toEqual({ state: "closed" });
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm).toHaveBeenCalledWith(
-      "getForBackend",
-      {
-        serviceKey: "test-only-service-key",
-        userId: "owner",
-        sessionId: SESSION_ID,
-        allowEnded: true,
-      },
-      expect.any(AbortSignal),
-    );
-    expect(screenshots()).toBe(0);
-    expect(bytesReads()).toBe(0);
-    expect(phLogger.info).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(410);
+      expect(await response.json()).toEqual({ state: "closed" });
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm).toHaveBeenCalledWith(
+        "getForBackend",
+        {
+          serviceKey: "test-only-service-key",
+          userId: "owner",
+          sessionId: SESSION_ID,
+          allowEnded: true,
+        },
+        expect.any(AbortSignal),
+      );
+      expect(screenshots()).toBe(0);
+      expect(bytesReads()).toBe(0);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
 
-  it("keeps loading when the active-session file is gone before closure is visible", async () => {
-    const { response, confirm, screenshots } = await freshGet({
-      activeName: missingActiveName,
-      reread: async () => sessionRow({ state: "agent", runActive: true }),
-    });
+  it.each([true, false])(
+    "keeps loading when the selection is gone before closure is visible (fresh=%s)",
+    async (fresh) => {
+      const { response, confirm, screenshots } = await freshGet({
+        fresh,
+        activeName: missingActiveName,
+        reread: async () => sessionRow({ state: "agent", runActive: true }),
+      });
 
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ state: "loading" });
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(screenshots()).toBe(0);
-    expect(loggedEvent().fields).toMatchObject({
-      failure_stage: "read_active_session",
-      active_session_read_diagnostic_version: 1,
-      active_session_read_error_kind: "file_not_found",
-    });
-  });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ state: "loading" });
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(screenshots()).toBe(0);
+      expect(loggedEvent().fields).toMatchObject({
+        failure_stage: "read_active_session",
+        active_session_read_diagnostic_version: 1,
+        active_session_read_error_kind: "file_not_found",
+      });
+    },
+  );
 
   /**
    * The initial selection read succeeds and a genuine fresh frame is captured;
@@ -971,8 +1488,22 @@ describe("passive fresh FileNotFound close confirmation", () => {
     expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\/dev\/shm/);
   });
 
+  it("does not recheck closure during nonfresh post-capture verification", async () => {
+    const { activeName, activeNameReads } = missingAfterCapture();
+    const { response, confirm } = await freshGet({ fresh: false, activeName });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "loading" });
+    expect(activeNameReads()).toBe(2);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(loggedEvent().fields).toMatchObject({
+      failure_stage: "verify_active_session",
+      fresh_requested: false,
+      active_session_read_error_kind: "file_not_found",
+    });
+  });
+
   it.each<[string, Parameters<typeof freshGet>[0]]>([
-    ["a nonfresh request", { fresh: false, activeName: missingActiveName }],
     [
       "a human-controlled session",
       {
@@ -1250,54 +1781,117 @@ describe("passive fresh selected-CLOSE proof mismatch confirmation", () => {
     },
   );
 
-  it.each([
-    ["a missing or superseded row", async () => null],
+  it.each<[string, () => Promise<unknown>, string]>([
+    [
+      "the same owner's run still active",
+      async () => sessionRow({ state: "agent", runActive: true }),
+      "still_active",
+    ],
+    [
+      "the same owner's run still active in recovery",
+      async () => sessionRow({ state: "recovery", runActive: true }),
+      "still_active",
+    ],
+    ["a missing or superseded row", async () => null, "unconfirmed"],
     [
       "a closed row whose run is still active",
       async () => closedRow({ runActive: true }),
+      "unconfirmed",
     ],
     [
       "an inactive row still open",
       async () => sessionRow({ state: "agent", runActive: false }),
+      "unconfirmed",
     ],
-    ["another run", async () => closedRow({ runId: `run_${"b".repeat(26)}` })],
-    ["another owner", async () => closedRow({ userId: "different-owner" })],
+    [
+      "another run",
+      async () => closedRow({ runId: `run_${"b".repeat(26)}` }),
+      "unconfirmed",
+    ],
+    [
+      "another owner",
+      async () => closedRow({ userId: "different-owner" }),
+      "unconfirmed",
+    ],
+    [
+      "another owner's active run",
+      async () => sessionRow({ state: "agent", userId: "different-owner" }),
+      "unconfirmed",
+    ],
+    [
+      "an active run without a state",
+      async () => sessionRow({ state: undefined }),
+      "unconfirmed",
+    ],
     [
       "an unavailable lookup",
       async () => {
         throw new Error("PRIVATE database failure");
       },
+      "failed",
     ],
-  ] as const)(
+  ])(
     "retains the 503 and its diagnostic after %s",
-    async (_case, reread) => {
+    async (_case, reread, outcome) => {
       const { response, confirm } = await statusExitGet({ reread });
 
       expect(confirm).toHaveBeenCalledTimes(1);
-      expect(await expectExistingUnavailable(response)).toMatchObject({
+      const fields = await expectExistingUnavailable(response);
+      expect(fields).toMatchObject({
         handoff_state: "agent",
         run_active: true,
         capture_close_receipt_status: "recorded",
         capture_close_proof_failure_v1: "proof_mismatch",
       });
+      // Last, after every older diagnostic, with only its closed value.
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_selected_close_reread_v1",
+        outcome,
+      ]);
     },
   );
 
-  it("keeps the original 503 when the request aborts during confirmation", async () => {
-    const controller = new AbortController();
-    const { response, confirm } = await statusExitGet({
-      controller,
-      reread: async () => {
+  it.each([
+    [
+      "a closed row",
+      async (controller: AbortController) => {
         controller.abort();
         // Even a successful lookup can settle after the request ends.
         return closedRow();
       },
-    });
+    ],
+    [
+      "a still-active row",
+      async (controller: AbortController) => {
+        controller.abort();
+        return sessionRow({ state: "agent", runActive: true });
+      },
+    ],
+    [
+      "a rejected lookup",
+      async (controller: AbortController) => {
+        controller.abort();
+        throw new Error("PRIVATE aborted lookup");
+      },
+    ],
+  ])(
+    "keeps the original 503 when the request aborts during confirmation with %s",
+    async (_case, settle) => {
+      const controller = new AbortController();
+      const { response, confirm } = await statusExitGet({
+        controller,
+        reread: () => settle(controller),
+      });
 
-    await expectExistingUnavailable(response);
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm.mock.calls[0][2]?.aborted).toBe(true);
-  });
+      const fields = await expectExistingUnavailable(response);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm.mock.calls[0][2]?.aborted).toBe(true);
+      expect(fields).toHaveProperty(
+        "capture_selected_close_reread_v1",
+        "aborted",
+      );
+    },
+  );
 
   it("does not reread after the request has already aborted", async () => {
     const controller = new AbortController();
@@ -1306,8 +1900,41 @@ describe("passive fresh selected-CLOSE proof mismatch confirmation", () => {
       beforeExit: () => controller.abort(),
     });
 
-    await expectExistingUnavailable(response);
+    const fields = await expectExistingUnavailable(response);
     expect(confirm).not.toHaveBeenCalled();
+    expect(fields).toHaveProperty(
+      "capture_selected_close_reread_v1",
+      "skipped",
+    );
+  });
+
+  it("reads only the existing result checks and reports nothing when they throw", async () => {
+    const reads: string[] = [];
+    const row = sessionRow({ state: "agent", runActive: true });
+    const { response, confirm } = await statusExitGet({
+      reread: async () =>
+        new Proxy(row, {
+          get(target, key, receiver) {
+            if (key === "then") return undefined;
+            reads.push(String(key));
+            if (key === "userId") throw new Error("PRIVATE getter");
+            return Reflect.get(target, key, receiver);
+          },
+        }),
+    });
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    const fields = await expectExistingUnavailable(response);
+    expect(fields).toHaveProperty(
+      "capture_close_proof_failure_v1",
+      "proof_mismatch",
+    );
+    expect(fields).not.toHaveProperty("capture_selected_close_reread_v1");
+    expect(
+      reads.every((key) =>
+        ["state", "runActive", "sessionId", "runId", "userId"].includes(key),
+      ),
+    ).toBe(true);
   });
 
   it.each<[string, Parameters<typeof statusExitGet>[0]]>([
@@ -1351,14 +1978,31 @@ describe("passive fresh selected-CLOSE proof mismatch confirmation", () => {
       { stdout: packet({ close_receipt: [1, "not_observed"] }) },
     ],
     ["a nonfresh request", { fresh: false }],
-    ["a recovery session", { initial: { state: "recovery", runActive: true } }],
-    ["an inactive run", { initial: { state: "agent", runActive: false } }],
   ])("leaves %s on the original 503 without a reread", async (_case, input) => {
     const { response, confirm } = await statusExitGet(input);
 
     expect(confirm).not.toHaveBeenCalled();
-    await expectExistingUnavailable(response);
+    expect(await expectExistingUnavailable(response)).not.toHaveProperty(
+      "capture_selected_close_reread_v1",
+    );
   });
+
+  it.each<[string, Parameters<typeof statusExitGet>[0]]>([
+    ["a recovery session", { initial: { state: "recovery", runActive: true } }],
+    ["an inactive run", { initial: { state: "agent", runActive: false } }],
+  ])(
+    "reports a skipped reread for %s on the original 503",
+    async (_case, input) => {
+      const { response, confirm } = await statusExitGet(input);
+
+      expect(confirm).not.toHaveBeenCalled();
+      const fields = await expectExistingUnavailable(response);
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_selected_close_reread_v1",
+        "skipped",
+      ]);
+    },
+  );
 
   it.each<[string, Parameters<typeof statusExitGet>[0]]>([
     ["a deadline exit", { exitCode: 3 }],
@@ -1416,19 +2060,20 @@ describe("GET status wait progress", () => {
   };
   const connect = (
     run: (command: string, options?: Record<string, unknown>) => unknown,
+    write?: (path: string) => Promise<unknown>,
   ) => {
     jest.mocked(Sandbox.getInfo).mockResolvedValue({
       state: "running",
       metadata: VALID,
     } as never);
     jest.mocked(Sandbox.connect).mockResolvedValue({
-      files: { read: async () => "default\n" },
+      files: { read: async () => "default\n", ...(write && { write }) },
       commands: { run },
     } as never);
   };
   const timeout = () =>
     new TimeoutError("PRIVATE deadline https://private.invalid/?token=PRIVATE");
-  // Literal copies of the texts pinned e2b 2.52.1 appends after its private
+  // Literal copies of the texts pinned e2b 2.67.1 appends after its private
   // transport message as `${message}: ${text}` when it builds a TimeoutError.
   const SDK_TEXTS = {
     rpc_deadline:
@@ -1436,7 +2081,7 @@ describe("GET status wait progress", () => {
     rpc_canceled:
       "This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
     sandbox_unavailable:
-      "This error is likely due to sandbox timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+      "The sandbox was killed or reached its timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
     sandbox_gone:
       "The sandbox was killed or reached its end of life while the request was in flight.",
   } as const;
@@ -1504,6 +2149,13 @@ describe("GET status wait progress", () => {
       expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|\/dev\/shm/);
     },
   );
+
+  it("copies texts the installed SDK still produces", () => {
+    const { readFileSync } = require("node:fs") as typeof import("node:fs");
+    const sdk = readFileSync(require.resolve("e2b"), "utf8");
+    for (const text of Object.values(SDK_TEXTS))
+      expect(sdk).toContain(JSON.stringify(text).slice(1, -1));
+  });
 
   describe("SDK timeout origin", () => {
     const originOf = (fields: Record<string, unknown>) =>
@@ -1841,7 +2493,7 @@ describe("GET status wait progress", () => {
     },
   );
 
-  it("opts in only the GET status request, with the same start options", async () => {
+  it("opts in only the GET status request, with the same start options and its own stderr observer", async () => {
     const { run } = await rejectedGet(timeout(), () => "");
 
     const [command, options] = run.mock.calls[0];
@@ -1855,7 +2507,12 @@ describe("GET status wait progress", () => {
       user: "root",
       timeoutMs: 7_000,
       background: true,
+      onStderr: expect.any(Function),
     });
+    // The SDK awaits each callback; a synchronous undefined adds no new await.
+    expect((options!.onStderr as (data: unknown) => unknown)("x")).toBe(
+      undefined,
+    );
   });
 
   it("neither reads stderr nor logs when the status and frame succeed", async () => {
@@ -1873,8 +2530,16 @@ describe("GET status wait progress", () => {
       }),
       () => frames("ecws"),
     );
-    connect(async (_command: string, options?: Record<string, unknown>) =>
-      options?.background ? handle : { exitCode: 0, stdout: frame },
+    const bridge = {
+      pid: 2,
+      wait: async () => ({ exitCode: 0, stdout: frame }),
+    };
+    connect(async (command: string, options?: Record<string, unknown>) =>
+      options?.background
+        ? command.includes('"action":')
+          ? handle
+          : bridge
+        : { exitCode: 0, stdout: frame },
     );
 
     const response = await get(getRequest(), routeContext());
@@ -1903,8 +2568,10 @@ describe("GET status wait progress", () => {
       closeStdin: jest.fn(async () => undefined),
       wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
     };
+    const statusOptions: Array<Record<string, unknown> | undefined> = [];
     connect(async (command: string, options?: Record<string, unknown>) => {
       commands.push(command);
+      if (command.includes("stream_status")) statusOptions.push(options);
       if (options?.background) return options.stdin ? input : handle;
       return {
         exitCode: 0,
@@ -1934,6 +2601,10 @@ describe("GET status wait progress", () => {
       { action: "stream_status" },
       { action: "stream_status" },
     ]);
+    // No stderr observer on any unopted status run.
+    expect(statusOptions).toHaveLength(2);
+    for (const options of statusOptions)
+      expect(options).not.toHaveProperty("onStderr");
     const { event, fields } = loggedEvent();
     expect(event).toBe("agent_browser_preview_post_unavailable");
     expect(fields).toMatchObject({
@@ -1944,6 +2615,1612 @@ describe("GET status wait progress", () => {
     expect(fields).not.toHaveProperty("capture_sdk_wait_progress_v1");
     expect(fields).not.toHaveProperty("capture_sdk_wait_timeout_origin_v1");
     expect(fields).not.toHaveProperty("capture_sdk_delivered_exit_progress_v1");
+    expect(fields).not.toHaveProperty("capture_sdk_write_progress_delivery_v1");
     expect(JSON.stringify(fields)).not.toMatch(LEAKED);
   });
+
+  describe("write-progress first delivery", () => {
+    const WRITE_PREFIX = frames("ecw");
+    type Chunk = { at: number; data: unknown; clock?: () => number };
+    /**
+     * A synthetic pinned-SDK transport on a deterministic monotonic clock. Like
+     * e2b 2.52.1's CommandHandle, each decoded stderr chunk is appended to the
+     * handle's buffer and then passed to this run's own onStderr, possibly
+     * before the start call resolves to its caller. `early` chunks arrive
+     * before acknowledgement, `late` ones during wait, then wait rejects.
+     */
+    async function deliveringGet({
+      early = [],
+      late = [],
+      error = () => sdkTimeout("rpc_deadline"),
+      finalStderr,
+      request = getRequest,
+      startAt = 1_000,
+      ackAt = 1_200,
+      rejectAt = 8_100,
+      start,
+      write,
+      stagedMiss = false,
+    }: {
+      early?: Chunk[];
+      late?: Chunk[];
+      error?: () => unknown;
+      finalStderr?: () => unknown;
+      request?: () => NextRequest;
+      startAt?: number;
+      ackAt?: number;
+      rejectAt?: number;
+      start?: () => unknown;
+      // Staging writes; omitted, the sandbox has none and runs inline.
+      write?: (path: string) => Promise<unknown>;
+      // The first attempt's wait settles with the staged-script-missing exit.
+      stagedMiss?: boolean;
+    }) {
+      let now = startAt;
+      const clockReads = jest
+        .spyOn(performance, "now")
+        .mockImplementation(() => now);
+      let buffered = "";
+      const callbackResults: unknown[] = [];
+      let deliver = (_chunk: Chunk) => {};
+      let misses = stagedMiss ? 1 : 0;
+      const handle = {
+        pid: 1,
+        wait: jest.fn(async () => {
+          if (misses-- > 0) {
+            // The retry starts on the same clock.
+            now = startAt;
+            return { exitCode: 86, stdout: "", stderr: "" };
+          }
+          for (const chunk of late) deliver(chunk);
+          now = rejectAt;
+          throw error();
+        }),
+        get stderr() {
+          return finalStderr ? finalStderr() : buffered;
+        },
+        kill: jest.fn(),
+        disconnect: jest.fn(),
+      };
+      const run = jest.fn(
+        async (_command: string, options?: Record<string, unknown>) => {
+          const onStderr = options?.onStderr as
+            ((data: unknown) => unknown) | undefined;
+          deliver = (chunk) => {
+            now = chunk.at;
+            if (chunk.clock) clockReads.mockImplementationOnce(chunk.clock);
+            if (typeof chunk.data === "string") buffered += chunk.data;
+            if (onStderr) callbackResults.push(onStderr(chunk.data));
+          };
+          for (const chunk of early) deliver(chunk);
+          if (start) start();
+          now = ackAt;
+          return handle;
+        },
+      );
+      connect(run, write);
+      const response = await get(request(), routeContext());
+      return { response, run, wait: handle.wait, clockReads, callbackResults };
+    }
+
+    it.each<[string, number, string]>([
+      ["well before the helper's own 6s deadline", 1_400, "lt1s"],
+      ["under three seconds", 3_999, "lt3s"],
+      ["just before the helper's own 6s deadline", 6_999, "lt6s"],
+      ["at the helper's own 6s deadline", 7_000, "lt7s"],
+      ["just inside the SDK's 7s cutoff", 7_999, "lt7s"],
+      ["at the SDK's 7s cutoff", 8_000, "gte7s"],
+    ])(
+      "buckets the first full write prefix delivered %s, last after the unchanged marker",
+      async (_case, at, bucket) => {
+        // Frame boundaries split across chunks; only the final byte completes it.
+        const { response, run, wait, callbackResults } = await deliveringGet({
+          late: [
+            { at: 1_300, data: "hp1:e\nhp" },
+            { at: 1_350, data: "1:c\nhp1:w" },
+            { at, data: "\n" },
+          ],
+        });
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ state: "disconnected" });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(wait).toHaveBeenCalledTimes(1);
+        expect(callbackResults).toEqual([undefined, undefined, undefined]);
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(progressFields(fields)).toEqual({
+          capture_sdk_command_diagnostic_version: 1,
+          capture_sdk_command_phase: "wait",
+          capture_sdk_start_ack_latency: "lt1s",
+          // The existing marker, still sampled at rejection.
+          capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+          capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+          capture_sdk_write_progress_delivery_v1: bucket,
+        });
+        // Appended after every existing field, so it displaces none; only
+        // the script selection follows it.
+        expect(Object.entries(fields).slice(-2)).toEqual([
+          ["capture_sdk_write_progress_delivery_v1", bucket],
+          ["capture_status_script_v1", "inline"],
+        ]);
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it("times a prefix delivered before the start acknowledgement", async () => {
+      const { clockReads } = await deliveringGet({
+        early: [
+          { at: 1_100, data: "hp1:e\n" },
+          { at: 1_150, data: "hp1:c\nhp1:w\n" },
+        ],
+        ackAt: 1_900,
+      });
+
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        capture_sdk_start_ack_latency: "lt1s",
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_write_progress_delivery_v1: "lt1s",
+      });
+      // Start, the one completing callback, acknowledgement and rejection.
+      expect(clockReads).toHaveBeenCalledTimes(4);
+    });
+
+    it("keeps the first delivery when a disposition frame follows", async () => {
+      await deliveringGet({
+        late: [
+          { at: 2_500, data: WRITE_PREFIX },
+          { at: 7_900, data: "hp1:d\n" },
+        ],
+      });
+
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        capture_sdk_wait_progress_v1: "write_deadline:gte7s",
+        capture_sdk_write_progress_delivery_v1: "lt3s",
+      });
+    });
+
+    it("observes the fresh own-port status lookup the same way", async () => {
+      const { run } = await deliveringGet({
+        request: () => freshRequest(),
+        late: [{ at: 7_050, data: WRITE_PREFIX }],
+      });
+
+      expect(requestOf(run.mock.calls[0][0])).toEqual({
+        action: "stream_status",
+        recognize_closed: true,
+        observe_progress: true,
+      });
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        fresh_requested: true,
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        capture_sdk_write_progress_delivery_v1: "lt7s",
+      });
+    });
+
+    it.each<[string, () => unknown]>([
+      ["a canceled request", () => sdkTimeout("rpc_canceled")],
+      ["an unavailable sandbox", () => sdkTimeout("sandbox_unavailable")],
+      ["a gone sandbox", () => sdkTimeout("sandbox_gone")],
+      ["an unclassified TimeoutError", () => timeout()],
+      [
+        "another error carrying the deadline text",
+        () => new Error(`${PRIVATE_PREFIX}: ${SDK_TEXTS.rpc_deadline}`),
+      ],
+    ])(
+      "omits the delivery for %s and keeps the existing group",
+      async (_case, error) => {
+        await deliveringGet({
+          error,
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+        });
+
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_sdk_command_phase: "wait",
+          capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        });
+        expect(fields).not.toHaveProperty(
+          "capture_sdk_write_progress_delivery_v1",
+        );
+        expect(fields).not.toHaveProperty("capture_status_script_v1");
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, Partial<Parameters<typeof deliveringGet>[0]>, string]>([
+      [
+        "an incomplete prefix",
+        { late: [{ at: 2_000, data: "hp1:e\nhp1:c\n" }] },
+        "connecting:gte7s",
+      ],
+      ["no delivered frames", { late: [] }, "none_delivered:gte7s"],
+      [
+        "a foreign chunk the buffer also holds",
+        {
+          late: [
+            { at: 1_500, data: "PRIVATE\n" },
+            { at: 2_000, data: WRITE_PREFIX },
+          ],
+        },
+        "unrecognized:gte7s",
+      ],
+      [
+        "an invalid frame after the prefix",
+        {
+          late: [
+            { at: 2_000, data: WRITE_PREFIX },
+            { at: 2_100, data: "hp1:x\n" },
+          ],
+        },
+        "unrecognized:gte7s",
+      ],
+      [
+        "a foreign callback chunk the final buffer lacks",
+        {
+          late: [
+            { at: 1_500, data: "PRIVATE" },
+            { at: 2_000, data: WRITE_PREFIX },
+          ],
+          finalStderr: () => WRITE_PREFIX,
+        },
+        "write_attempted:gte7s",
+      ],
+      [
+        "a non-string callback chunk",
+        {
+          late: [
+            { at: 1_500, data: new TextEncoder().encode("hp1:e\n") },
+            { at: 2_000, data: "hp1:c\nhp1:w\n" },
+          ],
+          finalStderr: () => WRITE_PREFIX,
+        },
+        "write_attempted:gte7s",
+      ],
+      [
+        "an oversized callback chunk",
+        {
+          late: [{ at: 2_000, data: WRITE_PREFIX + "x".repeat(100_000) }],
+          finalStderr: () => WRITE_PREFIX,
+        },
+        "write_attempted:gte7s",
+      ],
+      [
+        "a final buffer without the write frame",
+        {
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+          finalStderr: () => frames("ec"),
+        },
+        "connecting:gte7s",
+      ],
+      [
+        "an unreadable final buffer",
+        {
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+          finalStderr: () => {
+            throw new Error("PRIVATE getter");
+          },
+        },
+        "unreadable:gte7s",
+      ],
+    ])(
+      "omits the delivery for %s and keeps the existing marker",
+      async (_case, input, marker) => {
+        const { response } = await deliveringGet(input);
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ state: "disconnected" });
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_sdk_wait_progress_v1: marker,
+          capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        });
+        expect(fields).not.toHaveProperty(
+          "capture_sdk_write_progress_delivery_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, () => number]>([
+      [
+        "throws",
+        () => {
+          throw new Error("PRIVATE clock");
+        },
+      ],
+      ["runs backwards", () => 999],
+      ["is not finite", () => Number.NaN],
+    ])(
+      "omits the delivery when the completing callback's clock %s",
+      async (_case, clockAt) => {
+        const { response, callbackResults } = await deliveringGet({
+          late: [
+            { at: 1_500, data: "hp1:e\nhp1:c\nhp1:w" },
+            // Only the completing callback reads the clock during delivery.
+            { at: 2_000, data: "\n", clock: clockAt },
+            // A later frame with a working clock must not re-time the prefix.
+            { at: 3_000, data: "hp1:d\n" },
+          ],
+        });
+
+        expect(response.status).toBe(503);
+        expect(callbackResults).toEqual([undefined, undefined, undefined]);
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_sdk_start_ack_latency: "lt1s",
+          capture_sdk_wait_progress_v1: "write_deadline:gte7s",
+          capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        });
+        expect(fields).not.toHaveProperty(
+          "capture_sdk_write_progress_delivery_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it("keeps hostile callback input from changing the rejection", async () => {
+      const hostile = {
+        get length() {
+          throw new Error("PRIVATE length");
+        },
+        toString() {
+          throw new Error("PRIVATE string");
+        },
+      };
+      const { response, callbackResults } = await deliveringGet({
+        late: [
+          { at: 1_500, data: hostile },
+          { at: 1_600, data: null },
+          { at: 2_000, data: WRITE_PREFIX },
+        ],
+      });
+
+      expect(response.status).toBe(503);
+      expect(callbackResults).toEqual([undefined, undefined, undefined]);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        capture_error_kind: "timeout",
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+      });
+      expect(fields).not.toHaveProperty(
+        "capture_sdk_write_progress_delivery_v1",
+      );
+      expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+    });
+
+    it("omits the delivery when the start request rejects after delivering it", async () => {
+      await deliveringGet({
+        early: [{ at: 1_100, data: WRITE_PREFIX }],
+        start: () => {
+          throw sdkTimeout("rpc_deadline");
+        },
+      });
+
+      const { fields } = loggedEvent();
+      expect(progressFields(fields)).toEqual({
+        capture_sdk_command_diagnostic_version: 1,
+        capture_sdk_command_phase: "start",
+      });
+      expect(fields).not.toHaveProperty("capture_status_script_v1");
+    });
+
+    it("omits the delivery for a delivered helper exit", async () => {
+      const Exit = CommandExitError as unknown as new (
+        message: string,
+      ) => Error;
+      await deliveringGet({
+        late: [{ at: 2_000, data: frames("ecwd") }],
+        error: () =>
+          Object.assign(new Exit("PRIVATE exit"), {
+            result: { exitCode: 3, stdout: "", stderr: frames("ecwd") },
+          }),
+      });
+
+      const { fields } = loggedEvent();
+      expect(progressFields(fields)).toEqual({
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      });
+      expect(fields).not.toHaveProperty("capture_status_script_v1");
+    });
+
+    describe("status script selection", () => {
+      const SHM = `/dev/shm/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`;
+      const TMP = `/tmp/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`;
+      // The staging cache is per process; each case stages from scratch.
+      beforeEach(() => clearStagedBrowserScriptsForTesting());
+      afterAll(() => clearStagedBrowserScriptsForTesting());
+      /** Staging writes that succeed only for the given paths, in order of calls. */
+      const writes = (...accepted: Array<string | null>) => {
+        const results = [...accepted];
+        return jest.fn(async (path: string) => {
+          if (results.shift() !== path) throw new Error(`PRIVATE ${path}`);
+        });
+      };
+
+      it.each<[string, Parameters<typeof deliveringGet>[0], string, string]>([
+        ["the /dev/shm helper", { write: writes(SHM) }, "staged_shm", SHM],
+        ["the /tmp fallback", { write: writes(null, TMP) }, "staged_tmp", TMP],
+        ["no staging writer", {}, "inline", "node -e"],
+        ["failed staging", { write: writes(null, null) }, "inline", "node -e"],
+        [
+          "a staged miss whose rewrite falls back to /tmp",
+          { write: writes(SHM, null, TMP), stagedMiss: true },
+          "staged_tmp",
+          TMP,
+        ],
+        [
+          "a staged miss whose rewrite fails",
+          { write: writes(SHM, null, null), stagedMiss: true },
+          "inline",
+          "node -e",
+        ],
+      ])(
+        "appends the final attempt's selection for %s last",
+        async (_case, input, selection, command) => {
+          const { response, run, wait } = await deliveringGet({
+            ...input,
+            late: [{ at: 2_000, data: WRITE_PREFIX }],
+          });
+
+          expect(response.status).toBe(503);
+          expect(await response.json()).toEqual({ state: "disconnected" });
+          const attempts = input.stagedMiss ? 2 : 1;
+          expect(run).toHaveBeenCalledTimes(attempts);
+          expect(wait).toHaveBeenCalledTimes(attempts);
+          // The selection the reported command was built from.
+          expect(run.mock.calls.at(-1)![0]).toContain(command);
+          const { fields } = loggedEvent();
+          expect(progressFields(fields)).toEqual({
+            capture_sdk_command_diagnostic_version: 1,
+            capture_sdk_command_phase: "wait",
+            capture_sdk_start_ack_latency: "lt1s",
+            capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+            capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+            capture_sdk_write_progress_delivery_v1: "lt3s",
+          });
+          expect(Object.entries(fields).at(-1)).toEqual([
+            "capture_status_script_v1",
+            selection,
+          ]);
+          expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+          expect(JSON.stringify(fields)).not.toMatch(
+            /PRIVATE|hp1|likely due|timeoutMs|\/dev\/shm|\/tmp|hackerai-bh/,
+          );
+        },
+      );
+
+      it.each<[string, () => unknown]>([
+        ["a canceled request", () => sdkTimeout("rpc_canceled")],
+        ["an unclassified TimeoutError", () => timeout()],
+      ])("omits the selection for %s", async (_case, error) => {
+        await deliveringGet({
+          error,
+          write: writes(SHM),
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+        });
+
+        const { fields } = loggedEvent();
+        expect(fields).toHaveProperty("capture_sdk_wait_progress_v1");
+        expect(fields).not.toHaveProperty("capture_status_script_v1");
+      });
+    });
+  });
+
+  describe("sampled fresh status success control", () => {
+    // A valid platform request ID whose final digit selects the sample.
+    const SAMPLED_ID = "iad1::qa123-1794060000000-abcdef123450";
+    const EVENT = "agent_browser_status_success_sampled";
+    const PORT = JSON.stringify({ data: { port: 1 } });
+    type Chunk = { at: number; data: unknown; clock?: () => number };
+    const sampledRequest = () => {
+      const request = freshRequest();
+      request.headers.set("x-vercel-id", SAMPLED_ID);
+      return request;
+    };
+    const OWNED_EVENT = "agent_browser_owned_status_success_sampled";
+    const successEvents = () =>
+      jest
+        .mocked(phLogger.info)
+        .mock.calls.filter(([event]) => event === EVENT)
+        .map(([, fields]) => fields as Record<string, unknown>);
+    const ownedSuccessEvents = () =>
+      jest
+        .mocked(phLogger.info)
+        .mock.calls.filter(([event]) => event === OWNED_EVENT)
+        .map(([, fields]) => fields as Record<string, unknown>);
+
+    /**
+     * A fresh GET on a deterministic monotonic clock whose status run delivers
+     * pinned-SDK-shaped stderr chunks to its own onStderr (early: before the
+     * start call resolves; late: during wait) and then settles with the given
+     * result, whose stderr defaults to the buffered chunks. The frame bridge,
+     * screenshot, stat, read and cleanup succeed.
+     */
+    function prepareStatus({
+      early = [],
+      late = [],
+      result = {},
+      returnedStderr,
+      request = sampledRequest,
+      startAt = 1_000,
+      ackAt = 1_200,
+      settleAt = 2_600,
+      write,
+      stagedMiss = false,
+      settle,
+    }: {
+      early?: Chunk[];
+      late?: Chunk[];
+      result?: { exitCode?: number; stdout?: string };
+      returnedStderr?: () => unknown;
+      request?: () => NextRequest;
+      startAt?: number;
+      ackAt?: number;
+      settleAt?: number;
+      write?: (path: string) => Promise<unknown>;
+      stagedMiss?: boolean;
+      settle?: () => never;
+    } = {}) {
+      let now = startAt;
+      const clockReads = jest
+        .spyOn(performance, "now")
+        .mockImplementation(() => now);
+      let buffered = "";
+      const stderrReads = jest.fn(() =>
+        returnedStderr ? returnedStderr() : buffered,
+      );
+      const statusRuns: Array<[string, Record<string, unknown> | undefined]> =
+        [];
+      let misses = stagedMiss ? 1 : 0;
+      const frame = JSON.stringify({
+        data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+        width: 800,
+        height: 600,
+        capturedAt: 0,
+      });
+      const run = jest.fn(
+        async (command: string, options?: Record<string, unknown>) => {
+          if (!command.includes('"action":"stream_status"')) {
+            const done = { exitCode: 0, stdout: frame, stderr: "" };
+            // A non-fresh GET's frame bridge starts in the background.
+            return options?.background
+              ? { pid: 2, wait: async () => done }
+              : done;
+          }
+          statusRuns.push([command, options]);
+          const onStderr = options?.onStderr as
+            ((data: unknown) => unknown) | undefined;
+          const deliver = (chunk: Chunk) => {
+            now = chunk.at;
+            if (chunk.clock) clockReads.mockImplementationOnce(chunk.clock);
+            if (typeof chunk.data === "string") buffered += chunk.data;
+            onStderr?.(chunk.data);
+          };
+          for (const chunk of early) deliver(chunk);
+          now = ackAt;
+          const wait = async () => {
+            if (misses-- > 0) {
+              now = startAt;
+              return { exitCode: 86, stdout: "", stderr: "" };
+            }
+            for (const chunk of late) deliver(chunk);
+            now = settleAt;
+            if (settle) settle();
+            return {
+              exitCode: 0,
+              stdout: PORT,
+              ...result,
+              get stderr() {
+                return stderrReads();
+              },
+            };
+          };
+          // An unobserved status run is the SDK's foreground run.
+          if (!options?.background) return wait();
+          return {
+            pid: 1,
+            wait,
+            get stderr() {
+              return stderrReads();
+            },
+            kill: jest.fn(),
+            disconnect: jest.fn(),
+          };
+        },
+      );
+      jest.mocked(Sandbox.getInfo).mockResolvedValue({
+        state: "running",
+        metadata: VALID,
+      } as never);
+      const sandbox = {
+        files: {
+          read: async (_path: string, options?: { format?: string }) =>
+            options?.format === "bytes"
+              ? new Uint8Array([0xff, 0xd8, 0xff, 0xd9, 0, 0])
+              : "default\n",
+          getInfo: async () => ({ size: 6 }),
+          remove: async () => undefined,
+          ...(write && { write }),
+        },
+        commands: { run },
+      } as unknown as Sandbox;
+      jest.mocked(Sandbox.connect).mockResolvedValue(sandbox);
+      return { sandbox, request, statusRuns, clockReads, stderrReads };
+    }
+
+    async function statusGet(
+      input: NonNullable<Parameters<typeof prepareStatus>[0]>,
+    ) {
+      const { request, ...fixture } = prepareStatus(input);
+      const response = await get(request(), routeContext());
+      return { response, ...fixture };
+    }
+
+    it("reports one closed control for a sampled first-attempt success without changing the status run or frame", async () => {
+      const sampled = await statusGet({
+        // The entry frame splits and completes before the start resolves.
+        early: [
+          { at: 1_050, data: "hp1:" },
+          { at: 1_100, data: "e\nhp1:c\nhp" },
+        ],
+        late: [
+          { at: 4_500, data: "1:w\n" },
+          { at: 4_600, data: "hp1:s\n" },
+        ],
+        settleAt: 7_500,
+      });
+
+      expect(sampled.response.status).toBe(200);
+      const body = await sampled.response.json();
+      expect(body).toMatchObject({ state: "recovery", frame: { width: 800 } });
+      expect(successEvents()).toEqual([
+        {
+          diagnostic_version: 1,
+          script: "inline",
+          progress: "write_success",
+          ack: "lt1s",
+          elapsed: "lt7s",
+          entry_delivery: "lt1s",
+          write_delivery: "lt6s",
+        },
+      ]);
+      expect(phLogger.info).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(successEvents())).not.toMatch(
+        /PRIVATE|hp1|qa123|port|\/dev\/shm/,
+      );
+      // The returned stderr is read once, only for the marker.
+      expect(sampled.stderrReads).toHaveBeenCalledTimes(1);
+      // Start, entry completion, acknowledgement, prefix completion, settlement.
+      expect(sampled.clockReads).toHaveBeenCalledTimes(5);
+
+      // An unsampled fresh GET sends the same single status run and frame.
+      jest.mocked(phLogger.info).mockClear();
+      sampled.clockReads.mockClear();
+      const unsampled = await statusGet({
+        request: () => freshRequest(),
+        early: [{ at: 1_100, data: "hp1:e\nhp1:c\n" }],
+        late: [{ at: 4_500, data: "hp1:w\nhp1:s\n" }],
+      });
+      expect(unsampled.response.status).toBe(200);
+      // The same frame and state; only the wall-clock stamps differ.
+      const stable = ({
+        now: _now,
+        frame,
+        ...rest
+      }: Record<string, unknown>) => ({
+        ...rest,
+        frame: { ...(frame as object), capturedAt: undefined },
+      });
+      expect(stable(await unsampled.response.json())).toEqual(stable(body));
+      expect(unsampled.statusRuns).toHaveLength(1);
+      expect(sampled.statusRuns).toHaveLength(1);
+      const [[sampledCommand, sampledOptions]] = sampled.statusRuns;
+      const [[unsampledCommand, unsampledOptions]] = unsampled.statusRuns;
+      expect(sampledCommand).toBe(unsampledCommand);
+      expect(requestOf(sampledCommand)).toEqual({
+        action: "stream_status",
+        recognize_closed: true,
+        observe_progress: true,
+      });
+      expect(Object.keys(sampledOptions!)).toEqual(
+        Object.keys(unsampledOptions!),
+      );
+      expect(phLogger.info).not.toHaveBeenCalled();
+      // Unsampled: only the existing start, prefix and acknowledgement reads.
+      expect(unsampled.clockReads).toHaveBeenCalledTimes(3);
+      expect(unsampled.stderrReads).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Parameters<typeof statusGet>[0], Record<string, unknown>]>(
+      [
+        ["no delivered frames", { late: [] }, { progress: "none_delivered" }],
+        [
+          "an entry-only success",
+          { late: [{ at: 1_400, data: frames("es") }] },
+          { progress: "entered_success", entry_delivery: "lt1s" },
+        ],
+        [
+          "a foreign chunk the returned stderr also holds",
+          {
+            late: [
+              { at: 1_300, data: "PRIVATE\n" },
+              { at: 1_400, data: frames("ecws") },
+            ],
+          },
+          { progress: "unrecognized" },
+        ],
+        [
+          "returned stderr lacking the disposition the callback received",
+          {
+            late: [{ at: 1_400, data: frames("ecws") }],
+            returnedStderr: () => frames("ecw"),
+          },
+          { progress: "write_attempted" },
+        ],
+        [
+          "a disposition frame the callback received only in part",
+          {
+            late: [{ at: 1_400, data: frames("ecw") + "hp1:s" }],
+            returnedStderr: () => frames("ecws"),
+          },
+          { progress: "write_success" },
+        ],
+        [
+          "a non-string callback chunk",
+          {
+            late: [
+              { at: 1_300, data: new TextEncoder().encode("hp1:e\n") },
+              { at: 1_400, data: frames("cws") },
+            ],
+            returnedStderr: () => frames("ecws"),
+          },
+          { progress: "write_success" },
+        ],
+        [
+          "an unreadable returned stderr",
+          {
+            late: [{ at: 1_400, data: frames("ecws") }],
+            returnedStderr: () => {
+              throw new Error("PRIVATE getter");
+            },
+          },
+          { progress: "unreadable" },
+        ],
+      ],
+    )(
+      "counts %s and times only frames matching the returned marker",
+      async (_case, input, expected) => {
+        const { response } = await statusGet(input);
+
+        expect(response.status).toBe(200);
+        expect(successEvents()).toEqual([
+          {
+            diagnostic_version: 1,
+            script: "inline",
+            ack: "lt1s",
+            elapsed: "lt3s",
+            ...expected,
+          },
+        ]);
+        expect(JSON.stringify(successEvents())).not.toMatch(/PRIVATE|hp1/);
+      },
+    );
+
+    it("omits only the entry time when its clock read fails", async () => {
+      await statusGet({
+        late: [
+          {
+            at: 1_300,
+            data: "hp1:e\n",
+            clock: () => {
+              throw new Error("PRIVATE clock");
+            },
+          },
+          { at: 4_100, data: frames("cws") },
+        ],
+      });
+
+      expect(successEvents()).toEqual([
+        {
+          diagnostic_version: 1,
+          script: "inline",
+          progress: "write_success",
+          ack: "lt1s",
+          elapsed: "lt3s",
+          write_delivery: "lt6s",
+        },
+      ]);
+    });
+
+    it("reports the staged script the first attempt ran", async () => {
+      clearStagedBrowserScriptsForTesting();
+      try {
+        const shm = `/dev/shm/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`;
+        const { statusRuns } = await statusGet({
+          write: async (path) => {
+            if (path !== shm) throw new Error("PRIVATE");
+          },
+          late: [{ at: 1_400, data: frames("ecws") }],
+        });
+
+        expect(statusRuns[0][0]).toContain(shm);
+        expect(successEvents()).toEqual([
+          expect.objectContaining({ script: "staged_shm" }),
+        ]);
+        expect(JSON.stringify(successEvents())).not.toMatch(/\/dev\/shm/);
+      } finally {
+        clearStagedBrowserScriptsForTesting();
+      }
+    });
+
+    it.each<[string, Parameters<typeof statusGet>[0]]>([
+      [
+        "an unsampled request ID",
+        {
+          request: () => {
+            const request = freshRequest();
+            request.headers.set("x-vercel-id", SAMPLED_ID.replace(/0$/, "1"));
+            return request;
+          },
+        },
+      ],
+      [
+        "an unsampled non-fresh GET",
+        {
+          request: () => {
+            const request = getRequest();
+            request.headers.set("x-vercel-id", SAMPLED_ID.replace(/0$/, "1"));
+            return request;
+          },
+        },
+      ],
+    ])("reports nothing for %s", async (_case, input) => {
+      const { response, stderrReads } = await statusGet({
+        ...input,
+        late: [{ at: 1_400, data: frames("ecws") }],
+      });
+
+      expect(response.status).toBe(200);
+      expect(successEvents()).toEqual([]);
+      expect(ownedSuccessEvents()).toEqual([]);
+      expect(stderrReads).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Parameters<typeof statusGet>[0], number]>([
+      ["a staged-miss retry", { stagedMiss: true }, 200],
+      ["a nonzero exit", { result: { exitCode: 1 } }, 410],
+      [
+        "the verified closed literal",
+        { result: { stdout: BROWSER_DAEMON_SESSION_CLOSED } },
+        410,
+      ],
+      ["unparsable stdout", { result: { stdout: "PRIVATE" } }, 503],
+      [
+        "a disconnected reply",
+        {
+          result: {
+            stdout: JSON.stringify({ data: { connected: false, port: 1 } }),
+          },
+        },
+        410,
+      ],
+      [
+        "an invalid port",
+        { result: { stdout: JSON.stringify({ data: { port: 0 } }) } },
+        503,
+      ],
+    ])("reports nothing after %s", async (_case, input, status) => {
+      const { response } = await statusGet({
+        ...input,
+        write: input.stagedMiss ? async () => undefined : undefined,
+        late: [{ at: 1_400, data: frames("ecws") }],
+      });
+
+      expect(response.status).toBe(status);
+      expect(successEvents()).toEqual([]);
+    });
+
+    it("returns the fresh frame when the control callback throws", async () => {
+      // Drive the server helper directly: the route's own callback never throws.
+      const onStatusSuccess = jest.fn(() => {
+        throw new Error("PRIVATE telemetry");
+      });
+      const onFailure = jest.fn();
+
+      const { sandbox } = prepareStatus({
+        late: [{ at: 1400, data: frames("ecws") }],
+      });
+      const value = await captureBrowserFrame(
+        sandbox,
+        sessionRow(),
+        "default",
+        true,
+        undefined,
+        onFailure,
+        { observeStatusProgress: true, onStatusSuccess },
+      );
+      expect(value).toMatchObject({ width: 800, height: 600 });
+      expect(onStatusSuccess).toHaveBeenCalledTimes(1);
+      expect(onStatusSuccess).toHaveBeenCalledWith({
+        script: "inline",
+        progress: "write_success",
+        ack: "lt1s",
+        elapsed: "lt3s",
+        entry_delivery: "lt1s",
+        write_delivery: "lt1s",
+      });
+      expect(onFailure).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, boolean, boolean, Record<string, boolean>]>([
+      ["a non-fresh owned-port lookup", false, true, {}],
+      ["a lookup without onFailure", true, false, {}],
+      ["an unobserved lookup", true, true, { observeStatusProgress: false }],
+    ])(
+      "never calls the server control for %s",
+      async (_case, fresh, withFailure, overrides) => {
+        const onStatusSuccess = jest.fn();
+
+        const { sandbox, stderrReads } = prepareStatus({
+          late: [{ at: 1400, data: frames("ecws") }],
+        });
+        const value = await captureBrowserFrame(
+          sandbox,
+          sessionRow(),
+          "default",
+          fresh,
+          undefined,
+          withFailure ? jest.fn() : undefined,
+          {
+            observeStatusProgress: true,
+            onStatusSuccess,
+            ...overrides,
+          },
+        );
+        expect(value).toMatchObject({ width: 800, height: 600 });
+        expect(onStatusSuccess).not.toHaveBeenCalled();
+        expect(stderrReads).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps the unchanged failure group for a sampled wait rejection", async () => {
+      const prefix = [
+        { at: 1_100, data: "hp1:e\n" },
+        { at: 2_000, data: frames("cw") },
+      ];
+      const failed = async (request: () => NextRequest) => {
+        jest.mocked(phLogger.info).mockClear();
+        const { response } = await statusGet({
+          request,
+          late: prefix,
+          settleAt: 8_100,
+          settle: () => {
+            throw sdkTimeout("rpc_deadline");
+          },
+        });
+        expect(response.status).toBe(503);
+        expect(successEvents()).toEqual([]);
+        return loggedEvent();
+      };
+
+      const unsampled = await failed(() => freshRequest());
+      const sampled = await failed(sampledRequest);
+
+      expect(sampled.event).toBe("agent_browser_preview_get_unavailable");
+      expect(progressFields(sampled.fields)).toEqual(
+        progressFields(unsampled.fields),
+      );
+      expect(sampled.fields).toMatchObject({
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        capture_sdk_write_progress_delivery_v1: "lt3s",
+      });
+    });
+
+    describe("sampled non-fresh owned status", () => {
+      const nonFreshRequest = (id: string) => () => {
+        const request = getRequest();
+        request.headers.set("x-vercel-id", id);
+        return request;
+      };
+      const sampledNonFresh = nonFreshRequest(SAMPLED_ID);
+      const unsampledNonFresh = nonFreshRequest(SAMPLED_ID.replace(/0$/, "1"));
+      const runCalls = (sandbox: Sandbox) =>
+        jest
+          .mocked(sandbox.commands.run)
+          .mock.calls.map(([command, options]) => [
+            command,
+            Object.keys(options ?? {}),
+          ]);
+
+      it("reports one owned control with the fresh fields without changing the status run or frame", async () => {
+        const chunks = {
+          // The entry frame splits and completes before the start resolves.
+          early: [
+            { at: 1_050, data: "hp1:" },
+            { at: 1_100, data: "e\nhp1:c\nhp" },
+          ],
+          late: [
+            { at: 4_500, data: "1:w\n" },
+            { at: 4_600, data: "hp1:s\n" },
+          ],
+          settleAt: 7_500,
+        };
+        const sampled = await statusGet({
+          request: sampledNonFresh,
+          ...chunks,
+        });
+
+        expect(sampled.response.status).toBe(200);
+        const body = await sampled.response.json();
+        expect(body).toMatchObject({
+          state: "recovery",
+          frame: { width: 800 },
+        });
+        expect(ownedSuccessEvents()).toEqual([
+          {
+            diagnostic_version: 1,
+            script: "inline",
+            progress: "write_success",
+            ack: "lt1s",
+            elapsed: "lt7s",
+            entry_delivery: "lt1s",
+            write_delivery: "lt6s",
+          },
+        ]);
+        // The fresh control stays fresh only.
+        expect(successEvents()).toEqual([]);
+        expect(phLogger.info).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(ownedSuccessEvents())).not.toMatch(
+          /PRIVATE|hp1|qa123|port|\/dev\/shm/,
+        );
+        // The returned stderr is read once, only for the marker.
+        expect(sampled.stderrReads).toHaveBeenCalledTimes(1);
+        // Start, entry completion, acknowledgement, prefix completion, settlement.
+        expect(sampled.clockReads).toHaveBeenCalledTimes(5);
+        const sampledCalls = runCalls(sampled.sandbox);
+
+        // An unsampled non-fresh GET sends the same status run, bridge and frame.
+        jest.mocked(phLogger.info).mockClear();
+        sampled.clockReads.mockClear();
+        const unsampled = await statusGet({
+          request: unsampledNonFresh,
+          ...chunks,
+        });
+        expect(unsampled.response.status).toBe(200);
+        const stable = ({
+          now: _now,
+          frame,
+          ...rest
+        }: Record<string, unknown>) => ({
+          ...rest,
+          frame: { ...(frame as object), capturedAt: undefined },
+        });
+        expect(stable(await unsampled.response.json())).toEqual(stable(body));
+        expect(sampled.statusRuns).toHaveLength(1);
+        expect(unsampled.statusRuns).toHaveLength(1);
+        const [[sampledCommand]] = sampled.statusRuns;
+        expect(sampledCommand).toBe(unsampled.statusRuns[0][0]);
+        expect(requestOf(sampledCommand)).toEqual({
+          action: "stream_status",
+          owned_port: true,
+          recognize_closed: true,
+          observe_progress: true,
+        });
+        // No extra SDK call: identical commands and option keys, in order.
+        expect(runCalls(unsampled.sandbox)).toEqual(sampledCalls);
+        expect(sampledCalls).toHaveLength(2);
+        expect(phLogger.info).not.toHaveBeenCalled();
+        // Unsampled: only the existing start, prefix and acknowledgement reads.
+        expect(unsampled.clockReads).toHaveBeenCalledTimes(3);
+        expect(unsampled.stderrReads).not.toHaveBeenCalled();
+      });
+
+      it.each<
+        [string, Parameters<typeof statusGet>[0], Record<string, unknown>]
+      >([
+        [
+          "the owned-port shortcut's entry and success",
+          { late: [{ at: 1_400, data: frames("es") }] },
+          {
+            progress: "entered_success",
+            elapsed: "lt3s",
+            entry_delivery: "lt1s",
+          },
+        ],
+        [
+          "a slow entry-only frame",
+          {
+            late: [{ at: 4_200, data: frames("e") }],
+            settleAt: 4_400,
+          },
+          { progress: "entered", elapsed: "lt6s", entry_delivery: "lt6s" },
+        ],
+        [
+          "a daemon fallback's write prefix and success",
+          {
+            late: [
+              { at: 1_300, data: frames("e") },
+              { at: 3_500, data: frames("cws") },
+            ],
+            settleAt: 3_700,
+          },
+          {
+            progress: "write_success",
+            elapsed: "lt3s",
+            entry_delivery: "lt1s",
+            write_delivery: "lt3s",
+          },
+        ],
+      ])(
+        "counts %s with the fresh field set",
+        async (_case, input, expected) => {
+          const { response } = await statusGet({
+            request: sampledNonFresh,
+            ...input,
+          });
+
+          expect(response.status).toBe(200);
+          expect(ownedSuccessEvents()).toEqual([
+            {
+              diagnostic_version: 1,
+              script: "inline",
+              ack: "lt1s",
+              ...expected,
+            },
+          ]);
+          expect(successEvents()).toEqual([]);
+          expect(JSON.stringify(ownedSuccessEvents())).not.toMatch(
+            /PRIVATE|hp1|qa123|port|\/dev\/shm/,
+          );
+        },
+      );
+
+      it.each<[string, Parameters<typeof statusGet>[0], number, number]>([
+        [
+          "an invalid port",
+          { result: { stdout: JSON.stringify({ data: { port: 0 } }) } },
+          503,
+          1,
+        ],
+        [
+          "a staged-miss retry",
+          { stagedMiss: true, write: async () => undefined },
+          200,
+          2,
+        ],
+      ])(
+        "reports nothing after %s",
+        async (_case, input, status, statusRunCount) => {
+          const { response, statusRuns, stderrReads } = await statusGet({
+            request: sampledNonFresh,
+            ...input,
+            late: [{ at: 1_400, data: frames("ecws") }],
+          });
+
+          expect(response.status).toBe(status);
+          expect(statusRuns).toHaveLength(statusRunCount);
+          expect(ownedSuccessEvents()).toEqual([]);
+          expect(successEvents()).toEqual([]);
+          expect(stderrReads).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each<[string, boolean, boolean, boolean, "owned" | "fresh" | null]>([
+        ["a non-fresh owned-port lookup", false, true, true, "owned"],
+        ["a fresh lookup", true, true, true, "fresh"],
+        ["a non-fresh lookup without onFailure", false, false, true, null],
+        ["an unobserved non-fresh lookup", false, true, false, null],
+      ])(
+        "routes the server control by lookup for %s",
+        async (_case, fresh, withFailure, observe, called) => {
+          const onStatusSuccess = jest.fn();
+          const onOwnedStatusSuccess = jest.fn();
+
+          const { sandbox } = prepareStatus({
+            late: [{ at: 1_400, data: frames("ecws") }],
+          });
+          const value = await captureBrowserFrame(
+            sandbox,
+            sessionRow(),
+            "default",
+            fresh,
+            undefined,
+            withFailure ? jest.fn() : undefined,
+            {
+              observeStatusProgress: observe,
+              onStatusSuccess,
+              onOwnedStatusSuccess,
+            },
+          );
+          expect(value).toMatchObject({ width: 800, height: 600 });
+          const control = {
+            script: "inline",
+            progress: "write_success",
+            ack: "lt1s",
+            elapsed: "lt3s",
+            entry_delivery: "lt1s",
+            write_delivery: "lt1s",
+          };
+          expect(onOwnedStatusSuccess.mock.calls).toEqual(
+            called === "owned" ? [[control]] : [],
+          );
+          expect(onStatusSuccess.mock.calls).toEqual(
+            called === "fresh" ? [[control]] : [],
+          );
+        },
+      );
+    });
+  });
+
+  describe("frame-bridge SDK timeout phase", () => {
+    const BridgeExit = CommandExitError as unknown as new (
+      message: string,
+    ) => Error;
+    const isBridge = (command: string) =>
+      command === browserBridgeCommand(1, "frame");
+    const BRIDGE_KEYS = /^capture_frame_bridge_(sdk_phase|timeout_origin)_v1$/;
+    const bridgePair = (fields: Record<string, unknown>) =>
+      Object.entries(fields).filter(([key]) => BRIDGE_KEYS.test(key));
+
+    /** A nonfresh GET whose status answers and whose bridge start or wait rejects. */
+    async function bridgeGet(phase: "start" | "wait", error: unknown) {
+      const bridge = {
+        pid: 2,
+        wait: jest.fn(async () => {
+          throw error;
+        }),
+      };
+      const status = {
+        pid: 1,
+        wait: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ data: { port: 1 } }),
+          stderr: "",
+        }),
+      };
+      const run = jest.fn(
+        async (command: string, _options?: Record<string, unknown>) => {
+          if (!isBridge(command)) return status;
+          if (phase === "start") throw error;
+          return bridge;
+        },
+      );
+      connect(run);
+      const response = await get(getRequest(), routeContext());
+      return {
+        response,
+        bridgeCalls: run.mock.calls.filter(([command]) => isBridge(command)),
+        wait: bridge.wait,
+      };
+    }
+
+    it.each(
+      (["start", "wait"] as const).flatMap((phase) =>
+        [...Object.keys(SDK_TEXTS), "unclassified"].map(
+          (origin) => [phase, origin] as const,
+        ),
+      ),
+    )(
+      "appends the %s phase and %s origin last to the GET-unavailable event",
+      async (phase, origin) => {
+        const error =
+          origin === "unclassified"
+            ? timeout()
+            : sdkTimeout(origin as keyof typeof SDK_TEXTS);
+        const { response, bridgeCalls, wait } = await bridgeGet(phase, error);
+
+        expect(response.status).toBe(503);
+        expect(bridgeCalls).toEqual([
+          [
+            expect.any(String),
+            { user: "root", timeoutMs: 8_000, background: true },
+          ],
+        ]);
+        expect(wait).toHaveBeenCalledTimes(phase === "wait" ? 1 : 0);
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(fields).toMatchObject({
+          failure_stage: "capture_frame",
+          capture_stage: "frame_bridge",
+          capture_error_kind: "timeout",
+        });
+        expect(Object.entries(fields).slice(-2)).toEqual([
+          ["capture_frame_bridge_sdk_phase_v1", phase],
+          ["capture_frame_bridge_timeout_origin_v1", origin],
+        ]);
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, () => unknown, string]>([
+      ["another error", () => new Error("PRIVATE bridge"), "other_error"],
+      ["a bridge exit", () => new BridgeExit("PRIVATE exit"), "command_exit"],
+    ])("records no pair for %s at either phase", async (_case, make, kind) => {
+      for (const phase of ["start", "wait"] as const) {
+        jest.mocked(phLogger.info).mockClear();
+        const { response } = await bridgeGet(phase, make());
+        expect(response.status).toBe(503);
+        const { fields } = loggedEvent();
+        expect(fields).toMatchObject({
+          capture_stage: "frame_bridge",
+          capture_error_kind: kind,
+        });
+        expect(bridgePair(fields)).toEqual([]);
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      }
+    });
+
+    it("keeps the fresh GET bridge run in the foreground without the pair", async () => {
+      const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
+      connect(async (command: string, options?: Record<string, unknown>) => {
+        if (!isBridge(command))
+          return {
+            pid: 1,
+            wait: async () => ({
+              exitCode: 0,
+              stdout: JSON.stringify({ data: { port: 1 } }),
+              stderr: "",
+            }),
+          };
+        bridgeOptions.push(options);
+        throw sdkTimeout("rpc_deadline");
+      });
+
+      const response = await get(freshRequest(), routeContext());
+
+      expect(response.status).toBe(503);
+      expect(bridgeOptions).toEqual([{ user: "root", timeoutMs: 8_000 }]);
+      const { fields } = loggedEvent();
+      expect(fields).toMatchObject({
+        fresh_requested: true,
+        capture_stage: "frame_bridge",
+        capture_error_kind: "timeout",
+      });
+      expect(bridgePair(fields)).toEqual([]);
+    });
+
+    it("skips the frame bridge on POST resume and leaves POST viewport bridge timeouts unopted", async () => {
+      const bridgeOptions: Array<Record<string, unknown> | undefined> = [];
+      const input = {
+        pid: 2,
+        sendStdin: jest.fn(async () => undefined),
+        closeStdin: jest.fn(async () => undefined),
+        wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+      };
+      const status = {
+        pid: 1,
+        wait: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ data: { port: 1 } }),
+          stderr: "",
+        }),
+      };
+      connect(async (command: string, options?: Record<string, unknown>) => {
+        if (isBridge(command)) {
+          bridgeOptions.push(options);
+          throw sdkTimeout("rpc_deadline");
+        }
+        if (options?.background) return options.stdin ? input : status;
+        return {
+          exitCode: 0,
+          stdout: command.includes("stream_status")
+            ? JSON.stringify({ data: { port: 1 } })
+            : "",
+          stderr: "",
+        };
+      });
+
+      // POST resume passes freshScreenshotOnly: true, so it never calls frame_bridge.
+      const resumeResponse = await post(
+        postRequest({
+          action: "resume",
+          browserSessionName: "default",
+          requestId: "a".repeat(36),
+        }),
+        routeContext(),
+      );
+      expect(resumeResponse.status).toBe(503);
+      expect(bridgeOptions).toHaveLength(0);
+
+      // POST viewport still uses frame_bridge unopted without emitting the GET-only pair.
+      jest.mocked(phLogger.info).mockClear();
+      const viewportResponse = await post(
+        postRequest({
+          action: "viewport",
+          grant: "g".repeat(32),
+          width: 800,
+          height: 600,
+        }),
+        routeContext(),
+      );
+      expect(viewportResponse.status).toBe(503);
+      expect(bridgeOptions.length).toBeGreaterThan(0);
+      for (const options of bridgeOptions)
+        expect(options).toEqual({ user: "root", timeoutMs: 8_000 });
+      const { event, fields } = loggedEvent();
+      expect(event).toBe("agent_browser_preview_post_unavailable");
+      expect(fields).toMatchObject({
+        action: "viewport",
+        failure_stage: "resize_viewport",
+        viewport_failure_phase: "capture_frame",
+        viewport_error_kind: "timeout",
+      });
+      expect(bridgePair(fields)).toEqual([]);
+      expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+    });
+  });
+});
+
+describe("failed-OPEN listener queue at a delivered status deadline", () => {
+  const frames = (letters: string) =>
+    [...letters].map((letter) => `hp1:${letter}\n`).join("");
+  // The helper's production-shaped exit3 packet for the regime (daemon-program.test.ts):
+  // a sticky OPEN completed with exit 1 beside a live STARTED other wrapper.
+  const legacyPacket =
+    '{"deadline":[1,"awaiting_response"],"wrapper_receipt_version":1,"wrapper_action":"other","wrapper_phase":"started","wrapper_exit":"none","wrapper_session_matches":true,"wrapper_age":"lt10s","open_receipt_version":1,"open_receipt_status":"recorded","w1":3,"k1":6,"l1":[1,1,1],"h1":1,"open_phase":"completed","open_exit":1,"open_session_matches":true,"open_age":"lt60s","close_receipt":[1,"recorded","completed",0,"other_session","older","unavailable"],"open_idle":[1,"15m"],"cv":[1,1,39003]}';
+  const packet = legacyPacket.slice(0, -1) + ',"fq1":3}';
+  const Exit = CommandExitError as unknown as new (message: string) => Error;
+  const deadline = (stdout = packet) =>
+    Object.assign(new Exit("PRIVATE exit"), {
+      result: { exitCode: 3, stdout, stderr: frames("ecwd") },
+    });
+  /** One passive GET whose status wait rejects with this error; nothing else runs. */
+  async function deadlineGet({
+    query = "fresh=1&deferOpen=1&deferWait=1",
+    error = deadline(),
+  }: { query?: string; error?: unknown } = {}) {
+    jest.mocked(getConvexClient).mockImplementation(
+      () =>
+        ({
+          query: async () => sessionRow({ state: "agent" }),
+          mutation: async () => true,
+        }) as never,
+    );
+    const handle = {
+      pid: 1,
+      wait: jest.fn(async () => {
+        throw error;
+      }),
+      get stderr() {
+        return frames("ecwd");
+      },
+      kill: jest.fn(),
+      disconnect: jest.fn(),
+    };
+    const run = jest.fn(
+      async (_command: string, options?: Record<string, unknown>) =>
+        options?.background ? handle : { exitCode: 0, stdout: "" },
+    );
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: async () => "default\n" },
+      commands: { run },
+    } as never);
+    const request = getRequest();
+    for (const [name, value] of new URLSearchParams(query))
+      request.nextUrl.searchParams.append(name, value);
+    const response = await get(request, routeContext());
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ state: "disconnected" });
+    return { run, fields: loggedEvent().fields };
+  }
+
+  it.each([
+    ["both deferrals", "fresh=1&deferOpen=1&deferWait=1", "both"],
+    ["only the OPEN deferral", "fresh=1&deferOpen=1", "open"],
+  ])(
+    "logs the closed queue state last for %s, after every unchanged field",
+    async (_case, query, negotiated) => {
+      const { run, fields } = await deadlineGet({ query });
+      const { fields: legacy } = await (async () => {
+        jest.mocked(phLogger.info).mockClear();
+        return deadlineGet({ query, error: deadline(legacyPacket) });
+      })();
+
+      // Only the one opted-in status run; no bridge, screenshot or retry.
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_failed_open_listener_queue_v1",
+        "mixed",
+      ]);
+      const { capture_failed_open_listener_queue_v1: _queue, ...rest } = fields;
+      expect(rest).toEqual(legacy);
+      expect(rest).toMatchObject({
+        failure_stage: "capture_frame",
+        capture_stage: "stream_status",
+        capture_error_kind: "command_exit",
+        capture_command_exit_code: 3,
+        capture_deadline_phase: "awaiting_response",
+        capture_open_exit_code: 1,
+        capture_wrapper_action: "other",
+        capture_negotiated_deferrals_v1: negotiated,
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      });
+      expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|fq1|\/dev\/shm/);
+    },
+  );
+
+  it.each([
+    ["a WAIT-only negotiation", { query: "fresh=1&deferWait=1" }],
+    ["no negotiation", { query: "fresh=1" }],
+    ["a nonfresh GET", { query: "deferOpen=1&deferWait=1" }],
+    [
+      "an SDK wait deadline",
+      { error: new TimeoutError("PRIVATE deadline_exceeded") },
+    ],
+  ])("omits the queue state for %s", async (_case, options) => {
+    const { fields } = await deadlineGet(options);
+    expect(fields).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+    expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|hp1|fq1/);
+  });
+
+  it("leaves a POST status failure carrying the code unchanged", async () => {
+    const waitForStatus = connectPostStatus(deadline());
+    const response = await post(
+      postRequest({
+        action: "resume",
+        browserSessionName: "default",
+        requestId: "a".repeat(36),
+      }),
+      routeContext(),
+    );
+
+    expect(response.status).toBe(503);
+    expect(waitForStatus).toHaveBeenCalledTimes(1);
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_post_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+      capture_command_exit_code: 3,
+      capture_open_exit_code: 1,
+    });
+    expect(fields).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+  });
+
+  /** POST resume's input port lookup answers; its unopted capture status rejects. */
+  function connectPostStatus(error: unknown) {
+    let statusRuns = 0;
+    const waitForStatus = jest.fn(async () => {
+      throw error;
+    });
+    const input = {
+      pid: 2,
+      sendStdin: jest.fn(async () => undefined),
+      closeStdin: jest.fn(async () => undefined),
+      wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+    };
+    jest.mocked(Sandbox.getInfo).mockResolvedValue({
+      state: "running",
+      metadata: VALID,
+    } as never);
+    jest.mocked(Sandbox.connect).mockResolvedValue({
+      files: { read: async () => "default\n" },
+      commands: {
+        run: async (command: string, options?: Record<string, unknown>) => {
+          if (command.includes("stream_status")) {
+            if (statusRuns++ > 0 && options?.background)
+              return { pid: 1, wait: waitForStatus };
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ data: { port: 1 } }),
+            };
+          }
+          if (options?.background) return input;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      },
+    } as never);
+    return waitForStatus;
+  }
 });

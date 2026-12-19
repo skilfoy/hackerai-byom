@@ -3,6 +3,7 @@ jest.mock("../_generated/api", () => ({
     findingRetests: { deleteForFinding: "deleteFindingRetests" },
     findingAgentRetests: { deleteForFinding: "deleteFindingAgentRetests" },
     findingHunts: { deleteForFinding: "deleteFindingHunts" },
+    findingBountyReports: { deleteForFinding: "deleteFindingBountyReports" },
     findings: {
       backfillFindingProjects: "backfillFindingProjects",
       backfillFindingSeverityRank: "backfillFindingSeverityRank",
@@ -11,6 +12,7 @@ jest.mock("../_generated/api", () => ({
   },
 }));
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { ConvexError } from "convex/values";
 
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
@@ -380,6 +382,11 @@ describe("findings Convex lifecycle", () => {
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
       0,
       "deleteFindingHunts",
+      { findingId: result.finding_id, userId: expect.any(String) },
+    );
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "deleteFindingBountyReports",
       { findingId: result.finding_id, userId: expect.any(String) },
     );
   });
@@ -2013,6 +2020,14 @@ describe("Agent report cursor validation", () => {
   beforeEach(() => jest.clearAllMocks());
   const scope = { serviceKey: "service", userId: "user-1", chatId: "chat-1" };
   const paginationOpts = { numItems: 1, cursor: "private-invalid-cursor" };
+  const invalidCursorError = (
+    data: { isConvexSystemError?: string; paginationError?: string } = {},
+  ) =>
+    new ConvexError({
+      isConvexSystemError: true,
+      paginationError: "InvalidCursor",
+      ...data,
+    });
 
   it("preserves valid first-page and continuation results", async () => {
     const api = await import("../findings");
@@ -2051,15 +2066,16 @@ describe("Agent report cursor validation", () => {
     expect(second.reports[0].finding_id).not.toBe(first.reports[0].finding_id);
   });
 
-  it.each([undefined, "invoice"])(
-    "returns actionable validation for a malformed cursor with search %s without restarting",
-    async (search) => {
+  it.each([
+    ["a malformed cursor", undefined, new Error("Failed to parse cursor")],
+    ["a malformed cursor", "invoice", new Error("Failed to parse cursor")],
+    ["an InvalidCursor system error", undefined, invalidCursorError()],
+    ["an InvalidCursor system error", "invoice", invalidCursorError()],
+  ])(
+    "returns actionable validation for %s with search %s without restarting",
+    async (_kind, search, failure) => {
       const api = await import("../findings");
-      const mock = createMockCtx(
-        seedTables(),
-        "user-1",
-        new Error("Failed to parse cursor"),
-      );
+      const mock = createMockCtx(seedTables(), "user-1", failure);
       const result = await api.listReportsForBackend.handler(mock.ctx, {
         ...scope,
         paginationOpts,
@@ -2085,6 +2101,9 @@ describe("Agent report cursor validation", () => {
   it.each([
     new Error("Too many concurrent requests"),
     new Error("InvalidCursor: cursor used with a different query"),
+    Object.assign(new Error("unrelated"), { data: invalidCursorError().data }),
+    invalidCursorError({ isConvexSystemError: "true" }),
+    invalidCursorError({ paginationError: "InvalidCursorFormat" }),
     new Error("Failed to parse cursor elsewhere"),
     "Failed to parse cursor",
   ])("keeps an unrelated pagination failure visible: %s", async (failure) => {
@@ -2098,17 +2117,19 @@ describe("Agent report cursor validation", () => {
     ).rejects.toBe(failure);
   });
 
-  it("keeps parser failures without a supplied cursor visible", async () => {
-    const api = await import("../findings");
-    const failure = new Error("Failed to parse cursor");
-    const mock = createMockCtx(seedTables(), "user-1", failure);
-    await expect(
-      api.listReportsForBackend.handler(mock.ctx, {
-        ...scope,
-        paginationOpts: { numItems: 1, cursor: null },
-      }),
-    ).rejects.toBe(failure);
-  });
+  it.each([new Error("Failed to parse cursor"), invalidCursorError()])(
+    "keeps cursor failures without a supplied cursor visible: %s",
+    async (failure) => {
+      const api = await import("../findings");
+      const mock = createMockCtx(seedTables(), "user-1", failure);
+      await expect(
+        api.listReportsForBackend.handler(mock.ctx, {
+          ...scope,
+          paginationOpts: { numItems: 1, cursor: null },
+        }),
+      ).rejects.toBe(failure);
+    },
+  );
 
   it("does not treat an authorization or history failure as cursor validation", async () => {
     const api = await import("../findings");
@@ -2440,6 +2461,28 @@ describe("finding totals, severity sort and rank backfill", () => {
   });
   const noSeverity = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   const ids = (result: any) => result.page.map((item: any) => item.finding_id);
+
+  it.each(["a".repeat(199), "b".repeat(198) + "😀", "c".repeat(200)])(
+    "uses the same whole-character search prefix for rows and counts (%#)",
+    async (prefix) => {
+      const { getFindingCounts, listFindings } = await import("../findings");
+      const tables = seedTables();
+      tables.findings = [
+        finding("match", { search_text: prefix }),
+        finding("short", { search_text: prefix.slice(0, -1) }),
+      ];
+      const { ctx } = createMockCtx(tables, "user-1");
+      const search = "  " + prefix + "😀tail";
+      const result = await (listFindings as any).handler(ctx, {
+        search,
+        paginationOpts: { cursor: null, numItems: 25 },
+      });
+      expect(ids(result)).toEqual(["match"]);
+      expect(
+        await (getFindingCounts as any).handler(ctx, { search }),
+      ).toMatchObject({ active: 1 });
+    },
+  );
 
   it("counts every matching finding for the filters, not one loaded page", async () => {
     const { getFindingCounts, listFindings } = await import("../findings");
@@ -2801,5 +2844,50 @@ describe("finding totals, severity sort and rank backfill", () => {
     await run(null);
     await run("20");
     expect(patch).toHaveBeenCalledTimes(22);
+  });
+
+  it("reads chat titles from finding_sources without querying chats when projectId is unset", async () => {
+    const { listFindings } = await import("../findings");
+    const tables = seedTables();
+    tables.findings = [
+      finding("f-1", { chat_id: "chat-1", created_at: 30 }),
+      finding("f-2", { chat_id: "chat-1", created_at: 20 }),
+      finding("f-deleted", { chat_id: "chat-deleted", created_at: 10 }),
+    ];
+    tables.finding_sources = [
+      {
+        _id: "source-1",
+        user_id: "user-1",
+        chat_id: "chat-1",
+        chat_title: "Synced Invoice Audit",
+        finding_count: 2,
+        latest_finding_at: 30,
+      },
+    ];
+    const { ctx } = createMockCtx(tables);
+    const queriedTables: string[] = [];
+    const originalQuery = ctx.db.query;
+    ctx.db.query = jest.fn((table: string) => {
+      queriedTables.push(table);
+      return originalQuery(table);
+    });
+
+    const result = await (listFindings as any).handler(ctx, {
+      paginationOpts: { cursor: null, numItems: 25 },
+    });
+
+    expect(
+      result.page.map((row: any) => [row.finding_id, row.chat_title]),
+    ).toEqual([
+      ["f-1", "Synced Invoice Audit"],
+      ["f-2", "Synced Invoice Audit"],
+      ["f-deleted", "Deleted chat"],
+    ]);
+    // Zero chats documents read (no reactive read-set fanout on unrelated chat mutations).
+    expect(queriedTables).not.toContain("chats");
+    // Deduplicated per unique chat_id on the page (chat-1 once + chat-deleted once).
+    expect(queriedTables.filter((t) => t === "finding_sources")).toHaveLength(
+      2,
+    );
   });
 });

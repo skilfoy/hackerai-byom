@@ -3,6 +3,8 @@
 import { useConvexAuth, useMutation, usePaginatedQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
+import { PROJECT_CREATE_AUTH_DIAGNOSTIC } from "@/lib/analytics/project-create-auth-diagnostics";
 
 export const useProjects = (initialNumItems = 10, shouldFetch = true) => {
   const { isLoading, isAuthenticated } = useConvexAuth();
@@ -34,7 +36,11 @@ export const useProjectThreads = (
   );
 };
 
-export const useCreateProject = () => useMutation(api.projects.createProject);
+export const useCreateProject = () =>
+  useMutationAuthDiagnostic(
+    useMutation(api.projects.createProject),
+    PROJECT_CREATE_AUTH_DIAGNOSTIC,
+  );
 
 export const useUpdateProject = () => useMutation(api.projects.updateProject);
 

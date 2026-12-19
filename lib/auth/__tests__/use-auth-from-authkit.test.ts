@@ -14,6 +14,7 @@ import * as sharedToken from "../shared-token";
 import {
   readClosedConvexAuthTokenDecision,
   readConvexAuthProviderState,
+  readConvexAuthRecoveryStep,
   readConvexAuthTokenDecision,
 } from "../convex-auth-diagnostics";
 
@@ -601,6 +602,100 @@ describe("useAuthFromAuthKit", () => {
       }
     });
 
+    it("drops the pending step when an offline rerender retires the recovery effect", async () => {
+      const getter = deferred<string | undefined>();
+      mockGetAccessToken.mockRejectedValueOnce(new Error("Network error"));
+      const view = renderHook(() => useAuthFromAuthKit(mockDeps));
+      try {
+        await act(async () => {
+          await view.result.current.fetchAccessToken();
+        });
+        mockGetAccessToken.mockReturnValueOnce(getter.promise);
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        const attempt = readConvexAuthTokenDecision()?.attempt ?? null;
+        expect(readConvexAuthRecoveryStep(attempt)).toBe("get_access_token");
+
+        // Same account and unresolved SDK request, but the replacement
+        // effect cannot start another attempt until connectivity returns.
+        jest.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+        mockRefresh = jest.fn<() => Promise<string | undefined>>();
+        view.rerender();
+        expect(readConvexAuthTokenDecision()?.attempt).toBe(attempt);
+        expect(readConvexAuthRecoveryStep(attempt)).toBeUndefined();
+        await act(async () => getter.resolve("late-token"));
+        expect(view.result.current.isLoading).toBe(true);
+        expect(readConvexAuthRecoveryStep(attempt)).toBeUndefined();
+      } finally {
+        view.unmount();
+      }
+    });
+
+    it("reports which AuthKit await a pending recovery attempt is in", async () => {
+      const step = () =>
+        readConvexAuthRecoveryStep(
+          readConvexAuthTokenDecision()?.attempt ?? null,
+        );
+      mockDeps.matchesToken = (token) => token !== "other-session-token";
+      const ordinary = deferred<string | undefined>();
+      mockGetAccessToken.mockReturnValueOnce(ordinary.promise);
+      const view = renderHook(() => useAuthFromAuthKit(mockDeps));
+      try {
+        let first!: Promise<string | null>;
+        act(() => {
+          first = view.result.current.fetchAccessToken();
+        });
+        // An ordinary pending attempt never reports a recovery step.
+        expect(tokenDecision()).toMatchObject({ outcome: "pending" });
+        expect(step()).toBeUndefined();
+        await act(async () => {
+          ordinary.resolve(undefined);
+          await first;
+        });
+        mockGetAccessToken.mockRejectedValueOnce(new Error("Network error"));
+        await act(async () => {
+          await view.result.current.fetchAccessToken({});
+        });
+        expect(readConvexAuthProviderState()).toBe("token_recovery");
+
+        // Attempt 1: the getter returns nothing, so it checks the session.
+        const getter = deferred<string | undefined>();
+        const session = deferred<void>();
+        mockGetAccessToken.mockReturnValueOnce(getter.promise);
+        mockRefreshAuth.mockReturnValueOnce(session.promise);
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        expect(tokenDecision()).toMatchObject({
+          mode: "recovery",
+          outcome: "pending",
+        });
+        expect(step()).toBe("get_access_token");
+        await act(async () => getter.resolve(undefined));
+        expect(step()).toBe("reconcile_session");
+        await act(async () => session.resolve(undefined));
+        expect(tokenDecision()).toMatchObject({ outcome: "null" });
+        expect(step()).toBeUndefined();
+
+        // Attempt 2 gets another session's token; attempt 3 bypasses the
+        // SDK cache with refresh.
+        mockGetAccessToken.mockResolvedValueOnce("other-session-token");
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        expect(tokenDecision()).toMatchObject({ outcome: "null" });
+        expect(step()).toBeUndefined();
+        const refreshed = deferred<string | undefined>();
+        mockRefresh.mockReturnValueOnce(refreshed.promise);
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        expect(step()).toBe("refresh");
+        await act(async () => refreshed.resolve("fresh-token"));
+        expect(view.result.current.isLoading).toBe(false);
+        expect(tokenDecision()).toMatchObject({
+          mode: "recovery",
+          outcome: "token",
+        });
+        expect(step()).toBeUndefined();
+      } finally {
+        view.unmount();
+      }
+    });
+
     it("stops reporting an unmounted provider, even after its late completion", async () => {
       const older = deferred<string | undefined>();
       mockGetAccessToken.mockReturnValueOnce(older.promise);
@@ -1010,6 +1105,31 @@ describe("useAuthFromAuthKit", () => {
       expect(mockRefresh).toHaveBeenCalledTimes(1);
       expect(token).toBe("new-refreshed-token");
     });
+
+    it("does not echo back the exact same rejected token from shared storage on forceRefreshToken", async () => {
+      // Initial fetch caches the current token and writes it to shared storage.
+      mockGetAccessToken.mockResolvedValue("rejected-token");
+      mockRefresh.mockResolvedValue("fresh-replacement-token");
+
+      const { result } = renderHook(() => useAuthFromAuthKit(mockDeps));
+
+      const initial = await result.current.fetchAccessToken({
+        forceRefreshToken: false,
+      });
+      expect(initial).toBe("rejected-token");
+
+      // Simulate the same rejected token still sitting fresh in localStorage.
+      mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
+        token: "rejected-token",
+        refreshedAt: Date.now() - 1000,
+      });
+
+      const refreshed = await result.current.fetchAccessToken({
+        forceRefreshToken: true,
+      });
+      expect(refreshed).toBe("fresh-replacement-token");
+      expect(mockRefresh).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("fetchAccessToken with forceRefresh - path 2: post-lock fresh shared token check", () => {
@@ -1271,6 +1391,68 @@ describe("useAuthFromAuthKit", () => {
       expect(mockRefreshAuth).not.toHaveBeenCalled();
     });
 
+    it("should skip refreshAuth on mount when organizationId and entitlements are already resolved", async () => {
+      mockDeps.useAuth = () => ({
+        user: { id: "user-123" },
+        loading: false,
+        organizationId: "org-456",
+        entitlements: ["pro-plus-plan"],
+        refreshAuth: mockRefreshAuth,
+      });
+
+      await act(async () => {
+        renderHook(() => useAuthFromAuthKit(mockDeps));
+      });
+
+      expect(mockRefreshAuth).not.toHaveBeenCalled();
+    });
+
+    it("should call refreshAuth when organizationId changes after an initial resolved token", async () => {
+      let currentOrg = "org-456";
+      mockDeps.useAuth = () => ({
+        user: { id: "user-123" },
+        loading: false,
+        organizationId: currentOrg,
+        entitlements: ["pro-plan"],
+        refreshAuth: mockRefreshAuth,
+      });
+
+      const { rerender } = renderHook(() => useAuthFromAuthKit(mockDeps));
+      await act(async () => {
+        jest.advanceTimersByTime(0);
+      });
+      expect(mockRefreshAuth).not.toHaveBeenCalled();
+
+      currentOrg = "org-789";
+      rerender();
+      await act(async () => {
+        jest.advanceTimersByTime(0);
+      });
+
+      expect(mockRefreshAuth).toHaveBeenCalledTimes(1);
+      expect(mockRefreshAuth).toHaveBeenCalledWith({
+        organizationId: "org-789",
+      });
+    });
+
+    it("should still call refreshAuth on mount when entitlements are empty", async () => {
+      mockDeps.useAuth = () => ({
+        user: { id: "user-123" },
+        loading: false,
+        organizationId: "org-456",
+        entitlements: [],
+        refreshAuth: mockRefreshAuth,
+      });
+
+      await act(async () => {
+        renderHook(() => useAuthFromAuthKit(mockDeps));
+      });
+
+      expect(mockRefreshAuth).toHaveBeenCalledWith({
+        organizationId: "org-456",
+      });
+    });
+
     it("should not break auth flow if refreshAuth fails", async () => {
       mockRefreshAuth.mockRejectedValue(new Error("refresh failed"));
       mockRefresh.mockResolvedValue("refreshed-token");
@@ -1448,8 +1630,7 @@ describe("useAuthFromAuthKit", () => {
   });
 
   describe("useSharedTokenCleanup", () => {
-    it("should set up interval to clear expired tokens when feature enabled", () => {
-      // Set an expired token
+    it("clears an expired token once on mount when enabled without starting an interval", () => {
       mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
         token: "expired-token",
         refreshedAt: Date.now() - sharedToken.TOKEN_FRESHNESS_MS - 1000,
@@ -1457,40 +1638,31 @@ describe("useAuthFromAuthKit", () => {
 
       renderHook(() => useAuthFromAuthKit(mockDeps));
 
-      // Token should still exist before interval fires
-      expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
-
-      act(() => {
-        jest.advanceTimersByTime(sharedToken.TOKEN_FRESHNESS_MS);
-      });
-
-      // Token should be cleared by the interval
       expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
     });
 
-    it("should clear interval on unmount", () => {
-      // Set an expired token
+    it("leaves a fresh token intact on mount without polling", () => {
       mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
-        token: "expired-token",
-        refreshedAt: Date.now() - sharedToken.TOKEN_FRESHNESS_MS - 1000,
+        token: "fresh-token",
+        refreshedAt: Date.now() - 1000,
       });
 
-      const { unmount } = renderHook(() => useAuthFromAuthKit(mockDeps));
+      renderHook(() => useAuthFromAuthKit(mockDeps));
 
-      unmount();
+      expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
 
+      // No background interval polls localStorage for tokens written elsewhere.
       act(() => {
         jest.advanceTimersByTime(sharedToken.TOKEN_FRESHNESS_MS * 3);
       });
-
-      // Token should still exist because interval was cleared
       expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
     });
 
-    it("should NOT set up interval when feature disabled", () => {
+    it("does not clear expired tokens when feature disabled", () => {
       mockDeps.isCrossTabEnabled = () => false;
 
-      // Set an expired token
       mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
         token: "expired-token",
         refreshedAt: Date.now() - sharedToken.TOKEN_FRESHNESS_MS - 1000,
@@ -1502,8 +1674,8 @@ describe("useAuthFromAuthKit", () => {
         jest.advanceTimersByTime(sharedToken.TOKEN_FRESHNESS_MS * 3);
       });
 
-      // Token should still exist because cleanup is disabled
       expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 

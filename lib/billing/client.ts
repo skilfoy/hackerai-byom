@@ -8,6 +8,7 @@ import type {
   GetRetentionOffersInput,
   KeepSubscriptionResult,
   PauseSubscriptionInput,
+  PendingUltraUpgrade,
   PauseSubscriptionResult,
   ResumeSubscriptionResult,
   RetentionOffers,
@@ -27,6 +28,59 @@ export class BillingRequestError extends Error {
 const BILLING_REQUEST_TIMEOUT_MS = 15_000;
 const BILLING_REQUEST_TIMEOUT_MESSAGE =
   "Billing request timed out. Please try again.";
+/** Matches `Cache-Control: private, max-age=180` on `/api/billing/subscription-status`. */
+export const SUBSCRIPTION_STATUS_CACHE_TTL_MS = 180_000;
+
+let subscriptionStatusCacheBypassUntil = 0;
+
+/**
+ * Forces subsequent `getSubscriptionCancellationStatus()` reads to bypass the
+ * browser's private HTTP cache for the route's cache window so recent billing
+ * mutations are not shadowed by a pre-mutation cached response.
+ */
+export function invalidateSubscriptionStatusCache(
+  ttlMs = SUBSCRIPTION_STATUS_CACHE_TTL_MS,
+): void {
+  subscriptionStatusCacheBypassUntil =
+    ttlMs > 0
+      ? Math.max(subscriptionStatusCacheBypassUntil, Date.now() + ttlMs)
+      : 0;
+}
+
+/** Holds only an expiry time: no account, invoice, or URL is ever stored. */
+const STATUS_DIRTY_KEY = "hackerai:billing-status-dirty";
+const STATUS_DIRTY_TTL_MS = 10 * 60_000;
+/** Mounted billing hooks drop their focus throttle for the next return. */
+export const BILLING_STATUS_DIRTY_EVENT = "hackerai:billing-status-dirty";
+
+/**
+ * Call before leaving for Stripe or opening it in the system browser, so a
+ * return by Back, reload, or Desktop focus re-reads status past the HTTP cache.
+ */
+export function markSubscriptionStatusDirty(): void {
+  invalidateSubscriptionStatusCache();
+  try {
+    window.sessionStorage.setItem(
+      STATUS_DIRTY_KEY,
+      String(Date.now() + STATUS_DIRTY_TTL_MS),
+    );
+  } catch {}
+  window.dispatchEvent(new Event(BILLING_STATUS_DIRTY_EVENT));
+}
+
+/** One-shot: a reload after the handoff reads fresh status once, then caches. */
+function consumeSubscriptionStatusDirtyHint(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const until = Number(window.sessionStorage.getItem(STATUS_DIRTY_KEY));
+    window.sessionStorage.removeItem(STATUS_DIRTY_KEY);
+    if (!(until > Date.now())) return false;
+  } catch {
+    return false;
+  }
+  invalidateSubscriptionStatusCache();
+  return true;
+}
 
 function billingRequestSignal(
   signal: RequestInit["signal"],
@@ -75,8 +129,8 @@ async function billingFetchJson<T>(
 
   try {
     response = await fetch(path, {
-      ...init,
       cache: "no-store",
+      ...init,
       signal: billingRequestSignal(init.signal),
       headers: {
         ...(init.body ? { "content-type": "application/json" } : {}),
@@ -101,10 +155,30 @@ async function billingFetchJson<T>(
   return (await response.json()) as T;
 }
 
-export async function getSubscriptionCancellationStatus(): Promise<SubscriptionCancellationStatus> {
-  return billingFetchJson<SubscriptionCancellationStatus>(
-    "/api/billing/subscription-status",
-  );
+async function billingMutationJson<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  try {
+    return await billingFetchJson<T>(path, init);
+  } finally {
+    invalidateSubscriptionStatusCache();
+  }
+}
+
+export async function getSubscriptionCancellationStatus(options?: {
+  fresh?: boolean;
+}): Promise<SubscriptionCancellationStatus> {
+  const forceFresh =
+    consumeSubscriptionStatusDirtyHint() ||
+    Boolean(options?.fresh) ||
+    Date.now() < subscriptionStatusCacheBypassUntil;
+  const path = forceFresh
+    ? "/api/billing/subscription-status?fresh=1"
+    : "/api/billing/subscription-status";
+  return billingFetchJson<SubscriptionCancellationStatus>(path, {
+    cache: forceFresh ? "no-store" : "default",
+  });
 }
 
 export async function redirectToBillingPortal(
@@ -136,8 +210,31 @@ export async function openRenewalInvoice(): Promise<string> {
   return url;
 }
 
+/**
+ * Reopens the existing Ultra upgrade invoice; never creates or confirms a new
+ * upgrade. A 409 means the offer is stale and must not be retried as-is.
+ */
+export async function resumePendingUltraUpgrade(
+  offer: PendingUltraUpgrade,
+): Promise<string> {
+  const result = await billingFetchJson<{
+    requiresPayment?: unknown;
+    invoiceUrl?: unknown;
+  }>("/api/subscription-details", {
+    method: "POST",
+    body: JSON.stringify({ plan: offer.plan, resumeUltra: offer }),
+  });
+  if (
+    result.requiresPayment !== true ||
+    typeof result.invoiceUrl !== "string" ||
+    !result.invoiceUrl
+  )
+    throw new Error("Failed to open the upgrade invoice");
+  return result.invoiceUrl;
+}
+
 export async function keepSubscription(): Promise<KeepSubscriptionResult> {
-  return billingFetchJson<KeepSubscriptionResult>("/api/billing/keep", {
+  return billingMutationJson<KeepSubscriptionResult>("/api/billing/keep", {
     method: "POST",
   });
 }
@@ -145,7 +242,7 @@ export async function keepSubscription(): Promise<KeepSubscriptionResult> {
 export async function cancelSubscription(
   input: CancelSubscriptionInput,
 ): Promise<CancelSubscriptionResult> {
-  return billingFetchJson<CancelSubscriptionResult>("/api/billing/cancel", {
+  return billingMutationJson<CancelSubscriptionResult>("/api/billing/cancel", {
     method: "POST",
     body: JSON.stringify(input),
   });
@@ -163,7 +260,7 @@ export async function getRetentionOffers(
 export async function pauseSubscription(
   input: PauseSubscriptionInput,
 ): Promise<PauseSubscriptionResult> {
-  return billingFetchJson<PauseSubscriptionResult>("/api/billing/pause", {
+  return billingMutationJson<PauseSubscriptionResult>("/api/billing/pause", {
     method: "POST",
     body: JSON.stringify(input),
   });
@@ -172,7 +269,7 @@ export async function pauseSubscription(
 export async function downgradeSubscription(
   input: DowngradeSubscriptionInput,
 ): Promise<DowngradeSubscriptionResult> {
-  return billingFetchJson<DowngradeSubscriptionResult>(
+  return billingMutationJson<DowngradeSubscriptionResult>(
     "/api/billing/downgrade",
     {
       method: "POST",
@@ -182,7 +279,7 @@ export async function downgradeSubscription(
 }
 
 export async function resumeSubscription(): Promise<ResumeSubscriptionResult> {
-  return billingFetchJson<ResumeSubscriptionResult>("/api/billing/resume", {
+  return billingMutationJson<ResumeSubscriptionResult>("/api/billing/resume", {
     method: "POST",
   });
 }

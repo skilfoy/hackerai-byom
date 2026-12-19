@@ -6,6 +6,8 @@ import {
 } from "@/lib/provider-usage-cost";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit";
 import { isByomBillingModel } from "@/lib/ai/byom";
+import { usesCanonicalTokenBilling } from "@/lib/rate-limit/usage-pricing";
+import type { ModelBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { UsageDeductionFailureReason } from "@/lib/rate-limit";
 import type { ChatApiEndpoint } from "@/lib/api/agent-endpoints";
@@ -203,6 +205,8 @@ export class UsageTracker {
   private retryResets = 0;
   /** First model step of the current leg, set by beginModelLeg(). */
   private modelLegStartStep?: number;
+  /** Billing only: measurement and provider cost keep the actual spend. */
+  private modelBillingRateCap?: ModelBillingRateCap;
 
   // Jina Reader requests actually sent by this run's own tools. Measurement
   // only: no rate is known, so these never enter cost or deductions, and model
@@ -235,10 +239,27 @@ export class UsageTracker {
   /** Costs from sandbox sessions and tool usage (always accurate, even on non-clean streams) */
   nonModelCost = 0;
   /**
+   * Parallel chat-title generation cost already included in nonModelCost.
+   * Excluded from `hasUsage` so a new chat canceled or failed before any
+   * model/tool work still refunds preflight and releases its rescue lease.
+   */
+  titleGenerationCostDollars = 0;
+  /**
    * Trigger.dev compute already included in nonModelCost. Measurement replaces
    * this settlement snapshot with a later one instead of adding both.
    */
   triggerRunCostDollars = 0;
+
+  /**
+   * Adds parallel title-generation cost to billable non-model cost without
+   * marking an otherwise empty run as having observed billable work.
+   */
+  addTitleGenerationCost(costDollars: number): void {
+    if (!isPositiveFiniteNumber(costDollars)) return;
+    this.providerCost += costDollars;
+    this.nonModelCost += costDollars;
+    this.titleGenerationCostDollars += costDollars;
+  }
 
   /** Adds Trigger compute to billable non-model cost; billing is unchanged. */
   addTriggerRunCost(costDollars: number): void {
@@ -287,6 +308,14 @@ export class UsageTracker {
     this.cacheWriteTokens = this.summarizationCacheWriteTokens;
     this.modelCacheTelemetryObserved = false;
     this.modelStepCosts = [];
+  }
+
+  /**
+   * Bills each model step served by a capped model at no more than the same
+   * tokens at the cap's rates. Summarization and non-model costs are unchanged.
+   */
+  setModelBillingRateCap(cap: ModelBillingRateCap | undefined): void {
+    this.modelBillingRateCap = cap;
   }
 
   /** Starts a model leg whose usage discardModelLeg() can remove on its own. */
@@ -490,9 +519,19 @@ export class UsageTracker {
     return Math.min(1, Math.max(0, this.cacheReadTokens / this.inputTokens));
   }
 
+  /** Isolate cancellation from late model callbacks while retaining the settlement ID. */
+  snapshotForSettlement(): UsageTracker {
+    return Object.assign(
+      Object.create(UsageTracker.prototype),
+      structuredClone(this),
+    );
+  }
+
   get hasUsage(): boolean {
     return (
-      this.inputTokens > 0 || this.outputTokens > 0 || this.providerCost > 0
+      this.inputTokens > 0 ||
+      this.outputTokens > 0 ||
+      this.providerCost - this.titleGenerationCostDollars > 1e-12
     );
   }
 
@@ -617,24 +656,36 @@ export class UsageTracker {
       });
     }
 
+    const cap = this.modelBillingRateCap;
+    const tokenCost = (stepCost: ModelStepCost, modelName: string) =>
+      calculateRawModelUsageCostDollars({
+        inputTokens: stepCost.inputTokens,
+        outputTokens: stepCost.outputTokens,
+        cacheReadTokens: stepCost.cacheReadTokens,
+        cacheWriteTokens: stepCost.cacheWriteTokens,
+        modelName,
+      });
+    const cappedModelSteps = new Set(this.modelStepCosts);
     return modelSteps.reduce((totalCost, stepCost) => {
       const stepModel = stepCost.modelName ?? accountingModel ?? selectedModel;
       // The caller's endpoint is not a HackerAI-priced model, even when the
       // provider reports a dollar cost on the usage object.
       if (isByomBillingModel(stepModel)) return totalCost;
       const authoritativeCost = stepCost.authoritativeCost ?? stepCost.rawCost;
-      if (isPositiveFiniteNumber(authoritativeCost)) {
-        return totalCost + authoritativeCost;
-      }
+      const hasBillableTokens =
+        stepCost.inputReported &&
+        (stepCost.inputTokens > 0 || stepCost.outputTokens > 0);
+      const cost =
+        usesCanonicalTokenBilling(stepModel) && hasBillableTokens
+          ? tokenCost(stepCost, stepModel)
+          : isPositiveFiniteNumber(authoritativeCost)
+            ? authoritativeCost
+            : tokenCost(stepCost, stepModel);
       return (
         totalCost +
-        calculateRawModelUsageCostDollars({
-          inputTokens: stepCost.inputTokens,
-          outputTokens: stepCost.outputTokens,
-          cacheReadTokens: stepCost.cacheReadTokens,
-          cacheWriteTokens: stepCost.cacheWriteTokens,
-          modelName: stepModel,
-        })
+        (cap && cappedModelSteps.has(stepCost) && cap.appliesTo.has(stepModel)
+          ? Math.min(cost, tokenCost(stepCost, cap.rateModel))
+          : cost)
       );
     }, 0);
   }

@@ -57,3 +57,35 @@ export function entitlementForTier(tier: SubscriptionTier): string | null {
 export function hasPaidEntitlement(entitlements: readonly string[]): boolean {
   return resolveSubscriptionTier(entitlements) !== "free";
 }
+
+/**
+ * Whether this deployment can sell plans. Server and Convex only, for the same
+ * reason as selfHostedPlan; the root layout passes the result to the client.
+ */
+export function isBillingConfigured(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return Boolean(env.STRIPE_SECRET_KEY?.trim());
+}
+
+/** Plans SELF_HOSTED_PLAN may choose. Team needs a billed organization. */
+const SELF_HOSTED_TIERS: readonly SubscriptionTier[] = [
+  "free",
+  "pro",
+  "pro-plus",
+  "ultra",
+];
+
+/**
+ * Only an explicitly self-hosted deployment can grant an unbilled tier.
+ * A leftover plan alone must never become active on loss of Stripe config.
+ * Call only from server and Convex code.
+ */
+export function selfHostedPlan(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): SubscriptionTier | null {
+  if (env.SELF_HOSTED_MODE !== "true" || isBillingConfigured(env)) return null;
+  const requested = env.SELF_HOSTED_PLAN?.trim();
+  if (!requested) return null;
+  return SELF_HOSTED_TIERS.find((tier) => tier === requested) ?? "free";
+}

@@ -1,8 +1,10 @@
-import { recordWalletDebit } from "./lib/settlementReceipts";
 import {
-  extraUsageBundlesEnabled,
-  getExtraUsageBundle,
-} from "../lib/billing/extra-usage-bundles";
+  getWalletUsageMonth,
+  recordWalletDebit,
+  recordWalletRefund,
+  walletRefundAllocations,
+} from "./lib/settlementReceipts";
+import { getExtraUsageBundle } from "../lib/billing/extra-usage-bundles";
 import {
   internalMutation,
   mutation,
@@ -42,15 +44,10 @@ const sanitizePurchaseError = (error: string): string =>
     .trim()
     .slice(0, MAX_PURCHASE_ERROR_LENGTH);
 
-const currentMonthString = (): string => {
-  const now = new Date();
-  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-};
-
 const getMonthlySpentPointsForCurrentMonth = (
   settings: Doc<"extra_usage"> | null,
 ): number => {
-  if (!settings || settings.monthly_reset_date !== currentMonthString()) {
+  if (!settings || settings.monthly_reset_date !== getWalletUsageMonth()) {
     return 0;
   }
   return settings.monthly_spent_points ?? 0;
@@ -1024,7 +1021,7 @@ export const deductPoints = mutation({
           }
         : undefined,
       args.settlementDebitSequence,
-      async () => {
+      async (currentMonth) => {
         // Get current settings
         const settings = await ctx.db
           .query("extra_usage")
@@ -1068,10 +1065,6 @@ export const deductPoints = mutation({
             monthlyCapExceeded: false,
           };
         }
-
-        // Calculate current month for tracking
-        const now = new Date();
-        const currentMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 
         // Reset monthly spending if month changed
         let monthlySpentPoints = settings.monthly_spent_points ?? 0;
@@ -1392,15 +1385,15 @@ export const completeAutoReloadOperation = internalMutation({
 });
 
 /**
- * Refund points to user balance (for failed requests).
- * This is the reverse of deductPoints - adds points back to the balance.
- * Does NOT affect monthly spending tracking (refunds don't reduce spent amount).
+ * Refund points to user balance (for failed requests or preflight over-reservations).
+ * Only proven debits from the current month restore space under its cap.
  */
 export const refundPoints = mutation({
   args: {
     serviceKey: v.string(),
     userId: v.string(),
     amountPoints: v.number(),
+    debits: v.optional(walletRefundAllocations),
   },
   returns: v.object({
     success: v.boolean(),
@@ -1421,48 +1414,75 @@ export const refundPoints = mutation({
       };
     }
 
+    const currentMonth = getWalletUsageMonth();
+    const { balancePoints, currentMonthPoints } = await recordWalletRefund(
+      ctx,
+      args,
+      currentMonth,
+    );
+
     // Get current settings
     const settings = await ctx.db
       .query("extra_usage")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
       .first();
 
+    if (balancePoints === 0) {
+      const balance = settings?.balance_points ?? 0;
+      return {
+        success: true,
+        newBalancePoints: balance,
+        newBalanceDollars: pointsToDollars(balance),
+        noOp: true,
+      };
+    }
+
     if (!settings) {
       // No settings record means no balance to refund to - create one
       await ctx.db.insert("extra_usage", {
         user_id: args.userId,
-        balance_points: args.amountPoints,
+        balance_points: balancePoints,
         updated_at: Date.now(),
       });
 
       convexLogger.info("points_refunded", {
         user_id: args.userId,
-        amount_points: args.amountPoints,
+        amount_points: balancePoints,
         previous_balance_points: 0,
-        new_balance_points: args.amountPoints,
+        new_balance_points: balancePoints,
         created_new_record: true,
       });
 
       return {
         success: true,
-        newBalancePoints: args.amountPoints,
-        newBalanceDollars: pointsToDollars(args.amountPoints),
+        newBalancePoints: balancePoints,
+        newBalanceDollars: pointsToDollars(balancePoints),
       };
     }
 
     const currentBalancePoints = settings.balance_points ?? 0;
-    const newBalancePoints = currentBalancePoints + args.amountPoints;
+    const newBalancePoints = currentBalancePoints + balancePoints;
+    const newMonthlySpentPoints =
+      currentMonthPoints > 0 && settings.monthly_reset_date === currentMonth
+        ? Math.max(0, (settings.monthly_spent_points ?? 0) - currentMonthPoints)
+        : undefined;
 
     await ctx.db.patch(settings._id, {
       balance_points: newBalancePoints,
+      ...(newMonthlySpentPoints !== undefined && {
+        monthly_spent_points: newMonthlySpentPoints,
+      }),
       updated_at: Date.now(),
     });
 
     convexLogger.info("points_refunded", {
       user_id: args.userId,
-      amount_points: args.amountPoints,
+      amount_points: balancePoints,
       previous_balance_points: currentBalancePoints,
       new_balance_points: newBalancePoints,
+      ...(newMonthlySpentPoints !== undefined && {
+        monthly_spent_points: newMonthlySpentPoints,
+      }),
     });
 
     return {
@@ -1502,17 +1522,16 @@ export const getExtraUsageBalanceForBackend = query({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
 
-    // Get enabled flag from user_customization
-    const customization = await ctx.db
-      .query("user_customization")
-      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
-      .first();
-
-    // Get balance and settings from extra_usage
-    const settings = await ctx.db
-      .query("extra_usage")
-      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
-      .first();
+    const [customization, settings] = await Promise.all([
+      ctx.db
+        .query("user_customization")
+        .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+        .first(),
+      ctx.db
+        .query("extra_usage")
+        .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+        .first(),
+    ]);
 
     const balancePoints = settings?.balance_points ?? 0;
     const thresholdPoints = settings?.auto_reload_threshold_points;
@@ -1847,15 +1866,5 @@ export const recordAutoReloadOutcome = internalMutation({
     });
 
     return { autoReloadDisabled: shouldDisable, consecutiveFailures: next };
-  },
-});
-
-/** Same server gate used for displaying offers and creating checkout sessions. */
-export const areBundlesAvailable = query({
-  args: {},
-  returns: v.boolean(),
-  handler: async (ctx) => {
-    const identity = await ctx.auth.getUserIdentity();
-    return !!identity && extraUsageBundlesEnabled(identity.subject);
   },
 });

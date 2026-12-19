@@ -3,9 +3,10 @@ import {
   registerDesktopCommand,
   wasDesktopRunStopped,
 } from "./desktop-command-cancellation";
-import { AcknowledgedCommandOutput } from "@/lib/centrifugo/acknowledged-command-output";
+import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import {
   DESKTOP_SESSION_CHALLENGE,
+  DESKTOP_PAGE_UNLOADED,
   DESKTOP_SESSION_ENDED,
   answerDesktopSessionChallenge,
   parseDesktopSessionChallenge,
@@ -14,7 +15,13 @@ import {
   type DesktopSessionIdentity,
 } from "@/lib/centrifugo/desktop-session";
 import { OperationChannelRouter } from "@/packages/local/src/operation-channels";
-import { Centrifuge, errorCodes, type Subscription } from "centrifuge";
+import {
+  Centrifuge,
+  State,
+  SubscriptionState,
+  errorCodes,
+  type Subscription,
+} from "centrifuge";
 import {
   captureAuthenticatedEvent,
   captureQueuedAuthenticatedEvent,
@@ -26,10 +33,12 @@ import {
   DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS,
   DesktopFileBridgeError,
   getDesktopFileFailure,
+  readAuthorizedFileStatRejection,
   type DesktopFileFailure,
   type DesktopFileReceiverAdapter,
   type DesktopFileReceiverDiagnostic,
   type DesktopFileReceiverStage,
+  type DesktopNativeStatErrorKind,
   type DesktopNativeVersionLateLookup,
   type DesktopNativeVersionLookup,
 } from "@/lib/centrifugo/desktop-file-errors";
@@ -79,6 +88,7 @@ import {
   desktopInvocationSpawnHintDiagnostic,
   desktopInvocationUnknownDiagnostic,
   desktopStreamFenceDiagnostic,
+  desktopStreamFenceProcessErrorSourceDiagnostic,
   desktopStreamFenceRendererCancelDiagnostic,
   desktopStreamFenceWindowsLeaderWaitDiagnostic,
   parseNativeStreamFenceRejection,
@@ -89,6 +99,9 @@ import {
   type DesktopStreamFenceCancelWaitOwnerPhase,
   type DesktopStreamFenceCleanupFailure,
   type DesktopStreamFenceOrigin,
+  type DesktopStreamFenceProcessErrorSource,
+  type DesktopStreamFenceUnprovenLaunchPath,
+  type DesktopStreamFenceResumeCount,
   type DesktopStreamFenceStopRequestSource,
   type DesktopStreamFenceWindowsLeaderState,
   type NativeStreamFenceDarwinStop,
@@ -105,6 +118,7 @@ import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
 import {
   readClosedConvexAuthProviderState,
   readClosedConvexAuthTokenDecision,
+  readConvexAuthRecoveryStep,
   readConvexAuthTokenDecision,
   type ClosedConvexAuthTokenDecision,
   type ConvexAuthProviderState,
@@ -140,8 +154,9 @@ import {
 } from "@/packages/local/src/centrifugo-transport";
 import { buildCentrifugoTransportConfig } from "@/packages/local/src/centrifugo-endpoints";
 import {
-  LOCAL_RUN_HOST_RECOVERY_MS,
+  LOCAL_RUN_HOST_HOLD_MS,
   LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+  LOCAL_SANDBOX_RETIRE_AFTER_MS,
 } from "@/lib/centrifugo/presence";
 import { normalizeSandboxPlatform } from "@/lib/ai/tools/utils/platform-utils";
 
@@ -196,10 +211,73 @@ const DESKTOP_STREAM_PENDING_MAX_BYTES = 256 * 1024;
 const DESKTOP_STREAM_PENDING_MAX_CHUNKS = 256;
 const DESKTOP_BRIDGE_READY_TIMEOUT_MS = 15_000;
 const DESKTOP_BRIDGE_RECONNECT_TIMEOUT_MS = 30_000;
+const DESKTOP_RELAY_MAX_RECONNECT_DELAY_MS = 5_000;
+const DESKTOP_WAKE_PROBE_TIMEOUT_MS = 5_000;
+const MAX_KILLED_PTY_TOMBSTONES = 512;
+const textEncoder = new TextEncoder();
 // An Agent run on this connection is evidenced by its session challenge or a
 // dispatched operation. Model steps between operations rarely run this long.
 const DESKTOP_RUN_ACTIVITY_WINDOW_MS = 15 * 60_000;
+// Centrifugo closes a socket whose connect handshake ran late, typically right
+// after waking from sleep. The registration itself is still valid.
+const CENTRIFUGO_STALE_DISCONNECT_CODE = 3502;
+// Reconnects after stale closes before a ready subscription; then fall back
+// to a fresh bridge, which also renegotiates the transport.
+const DESKTOP_STALE_RECONNECT_LIMIT = 3;
 const DESKTOP_FILE_PROBE_TIMEOUT_MS = 3_000;
+// Matches convex/localSandbox.ts generateCentrifugoToken() 1h expiration when
+// tokens omit `iat`; refreshed slightly early using local monotonic wall-clock
+// elapsed time so reconnects/sleep wake never send an expired JWT.
+const DEFAULT_CENTRIFUGO_TOKEN_TTL_MS = 3_600_000;
+const CENTRIFUGO_TOKEN_REFRESH_BUFFER_MS = 60_000;
+
+function extractTokenTtlMs(token: string): number {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return DEFAULT_CENTRIFUGO_TOKEN_TTL_MS;
+    let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    const payload = JSON.parse(atob(b64)) as { iat?: unknown; exp?: unknown };
+    if (
+      typeof payload.iat === "number" &&
+      typeof payload.exp === "number" &&
+      Number.isFinite(payload.iat) &&
+      Number.isFinite(payload.exp) &&
+      payload.exp > payload.iat
+    ) {
+      return (payload.exp - payload.iat) * 1_000;
+    }
+  } catch {
+    // Fall back to the server's 1h TTL when the token payload cannot be decoded.
+  }
+  return DEFAULT_CENTRIFUGO_TOKEN_TTL_MS;
+}
+
+function describeCentrifugeError(error: unknown): {
+  code?: number;
+  message: string;
+} {
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    return {
+      ...(typeof code === "number" && Number.isFinite(code) ? { code } : {}),
+      message: error.message || "unknown",
+    };
+  }
+  if (typeof error === "object" && error !== null) {
+    const record = error as { code?: unknown; message?: unknown };
+    const code =
+      typeof record.code === "number" && Number.isFinite(record.code)
+        ? record.code
+        : undefined;
+    const message =
+      typeof record.message === "string" && record.message.length > 0
+        ? record.message
+        : String(error);
+    return { ...(code !== undefined ? { code } : {}), message };
+  }
+  return { message: String(error ?? "unknown") };
+}
 
 /** An ACL denial does not establish that a command registration is missing. */
 function nativeCommandMissing(error: unknown, command: string): boolean {
@@ -381,16 +459,19 @@ interface FileStatReceiverTrace {
   nativeVersionLookup?: DesktopNativeVersionLookup;
   /** Captured with nativeVersionLookup from the same start. */
   nativeVersionLate?: NativeVersionLateObservation;
+  /** Only from the opted-in authorized invoke's own metadata error. */
+  nativeStatErrorKind?: DesktopNativeStatErrorKind;
 }
 
 function fileStatReceiverDiagnostic(
   trace: FileStatReceiverTrace,
 ): DesktopFileReceiverDiagnostic | undefined {
   if (!trace.stage || !trace.adapter) return undefined;
+  const authorizedInvoke =
+    trace.stage === "native_invoke" && trace.adapter === "authorized_native";
   // Read once, at the failure; only the timed-out authorized invoke reports it.
   const late =
-    trace.stage === "native_invoke" &&
-    trace.adapter === "authorized_native" &&
+    authorizedInvoke &&
     trace.nativeVersionLookup === "timeout" &&
     trace.nativeVersionLate
       ? nativeVersionLateLookup(trace.nativeVersionLate)
@@ -403,6 +484,10 @@ function fileStatReceiverDiagnostic(
       nativeVersionLookup: trace.nativeVersionLookup,
     }),
     ...(late && { nativeVersionLateLookup: late }),
+    ...(authorizedInvoke &&
+      trace.nativeStatErrorKind && {
+        nativeStatErrorKind: trace.nativeStatErrorKind,
+      }),
   };
 }
 
@@ -717,6 +802,19 @@ function nativeAuthDiagnostics(
   return diagnostics;
 }
 
+// A closed boolean only while the reader's own fence holds; anything else,
+// including a throwing reader, is unavailable.
+function readRegistrationAuthRefreshing(
+  read: (() => unknown) | undefined,
+): boolean | undefined {
+  try {
+    const refreshing = read?.();
+    return typeof refreshing === "boolean" ? refreshing : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 interface DesktopBridgeConfig {
   // The recovery owner keeps one telemetry window across replacement bridges.
   relayTelemetry?: DesktopRelayTelemetry;
@@ -804,6 +902,13 @@ interface DesktopBridgeConfig {
    */
   readHeartbeatAuthHoldFrontendState?: () =>
     NativeAuthFrontendState | undefined;
+  /**
+   * Diagnostics only. Read synchronously immediately before registration and
+   * again at its authentication rejection: the committed Convex `isRefreshing`
+   * flag while it still belongs to the gate's bridge generation and session
+   * owner, otherwise undefined. Must not start, wake or stop anything.
+   */
+  readRegistrationAuthRefreshing?: () => boolean | undefined;
 }
 
 type HeartbeatAuthGate = NonNullable<DesktopBridgeConfig["heartbeatAuthGate"]>;
@@ -844,6 +949,7 @@ export class DesktopSandboxBridge {
   private commandDeliveryCleanupTimers = new Set<
     ReturnType<typeof setTimeout>
   >();
+  private activeCommandChannelCleanups = new Set<() => void>();
   private isStoppingOrStopped = true;
   private commandOutputStopSource: DesktopAckStopSource = "command_cleanup";
   private startupGeneration = 0;
@@ -851,6 +957,9 @@ export class DesktopSandboxBridge {
   private publishQueue: CentrifugoPublishQueue | null = null;
   private operationRouter: OperationChannelRouter<Subscription> | null = null;
   private ptyControlQueues = new Map<string, Promise<void>>();
+  private activePtySessions = new Set<string>();
+  private activePtyChannels = new Map<string, () => void>();
+  private killedPtySessions = new Set<string>();
   private nativeFileIpcAvailable: boolean | null = null;
   private nativeFileIpcFailure: DesktopFileFailure | undefined;
   private nativeAppVersion = "unknown";
@@ -870,6 +979,8 @@ export class DesktopSandboxBridge {
   private registrationAuthWait: AbortController | null = null;
   /** The current heartbeat's pending auth hold, aborted at stop/restart. */
   private heartbeatAuthHold: AbortController | null = null;
+  /** Pending Centrifugo token-refresh auth holds, aborted at stop/restart. */
+  private tokenAuthHolds = new Set<AbortController>();
   /** A server auth rejection fences relay work until a successful heartbeat. */
   private relayAwaitingAuthenticatedHeartbeat = false;
 
@@ -880,10 +991,21 @@ export class DesktopSandboxBridge {
   private successfulRelayConnections = 0;
   private relayStarted = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectOnlineListener: ((force?: boolean) => void) | null = null;
+  private reconnectResumeCleanup: (() => void) | null = null;
+  private clientOnlineTokenListener: (() => void) | null = null;
+  private offlinePaused = false;
+  private wakeReconnectInProgress = false;
+  private wakeProbeInFlight = false;
+  private tokenIssuedAtMs: number | null = null;
+  private tokenTtlMs = DEFAULT_CENTRIFUGO_TOKEN_TTL_MS;
+  private tokenClearedForRefresh = false;
+  private tokenRefreshSeq = 0;
   /** When the current wait for a ready subscription began. */
   private reconnectWaitStartedAt: number | null = null;
   /** Last session challenge or dispatched operation for this connection. */
   private lastRunActivityAt: number | null = null;
+  private staleReconnects = 0;
   private readonly relayTelemetry: DesktopRelayTelemetry;
   private readonly ackTelemetry = new DesktopAckTelemetry();
   constructor(config: DesktopBridgeConfig) {
@@ -908,6 +1030,187 @@ export class DesktopSandboxBridge {
 
   getConnectionId(): string | null {
     return this.connectionId;
+  }
+
+  isRelayConnected(): boolean {
+    return (
+      !this.isStoppingOrStopped &&
+      this.relayStarted &&
+      this.client?.state === State.Connected &&
+      this.subscription?.state === SubscriptionState.Subscribed
+    );
+  }
+
+  private recordTokenIssued(token: string, issuedAtMs: number): void {
+    this.tokenIssuedAtMs = issuedAtMs;
+    this.tokenTtlMs = extractTokenTtlMs(token);
+    this.tokenClearedForRefresh = false;
+  }
+
+  private isTokenNearExpiry(now = Date.now()): boolean {
+    if (this.tokenIssuedAtMs === null) return false;
+    const refreshAfterMs = Math.max(
+      0,
+      this.tokenTtlMs - CENTRIFUGO_TOKEN_REFRESH_BUFFER_MS,
+    );
+    return now - this.tokenIssuedAtMs >= refreshAfterMs;
+  }
+
+  /**
+   * Clear Centrifuge's cached JWT before a reconnect/wake handshake when local
+   * elapsed wall-clock time shows the token has expired (e.g., across OS sleep
+   * or a long disconnect). Immune to client/server clock skew.
+   */
+  private clearExpiredTokenIfNeeded(
+    client: Centrifuge,
+    { ignoreOffline = false }: { ignoreOffline?: boolean } = {},
+  ): boolean {
+    if (this.tokenClearedForRefresh || !this.isTokenNearExpiry()) {
+      return false;
+    }
+    if (
+      !ignoreOffline &&
+      typeof navigator !== "undefined" &&
+      navigator.onLine === false
+    ) {
+      return false;
+    }
+    this.tokenClearedForRefresh = true;
+    (client as { setToken?: (token: string) => void }).setToken?.("");
+    return true;
+  }
+
+  /**
+   * Resume a Centrifuge client paused during an offline wait. When `force` is
+   * true (explicit user Retry), bypass `navigator.onLine === false` so a stale
+   * WKWebView offline flag cannot strand the bridge.
+   */
+  resumeIfOfflinePaused(force = false): boolean {
+    if (
+      this.isStoppingOrStopped ||
+      !this.relayStarted ||
+      !this.reconnectOnlineListener
+    ) {
+      return false;
+    }
+    if (
+      !force &&
+      typeof navigator !== "undefined" &&
+      navigator.onLine === false
+    ) {
+      return false;
+    }
+    const resume = this.reconnectOnlineListener;
+    resume(force);
+    return true;
+  }
+
+  /**
+   * Nudge an active bridge immediately after OS wake so half-open WebSockets
+   * and stale presence recover without waiting for server ping timeout.
+   */
+  handleSystemWake(): void {
+    if (
+      this.isStoppingOrStopped ||
+      !this.relayStarted ||
+      !this.connectionId ||
+      (typeof navigator !== "undefined" && navigator.onLine === false)
+    ) {
+      return;
+    }
+    void this.sendHeartbeat();
+    const client = this.client;
+    const subscription = this.subscription;
+    if (!client || !subscription) return;
+
+    if (this.resumeIfOfflinePaused(false)) {
+      return;
+    }
+
+    if (client.state === State.Disconnected) {
+      this.clearExpiredTokenIfNeeded(client);
+      this.watchRelayReconnect();
+      this.config.onConnectionState?.("connecting");
+      client.connect();
+      return;
+    }
+
+    if (
+      client.state !== State.Connected ||
+      subscription.state !== SubscriptionState.Subscribed
+    ) {
+      this.clearExpiredTokenIfNeeded(client);
+      this.watchRelayReconnect();
+      return;
+    }
+
+    if (this.isTokenNearExpiry()) {
+      this.clearExpiredTokenIfNeeded(client);
+      this.tokenRefreshSeq += 1;
+      this.wakeReconnectInProgress = true;
+      try {
+        client.disconnect();
+      } catch {
+        this.wakeReconnectInProgress = false;
+        return;
+      }
+      if (this.wakeReconnectInProgress) {
+        this.wakeReconnectInProgress = false;
+        this.watchRelayReconnect();
+        this.config.onConnectionState?.("connecting");
+        client.connect();
+      }
+      return;
+    }
+
+    if (this.wakeProbeInFlight) return;
+    this.wakeProbeInFlight = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const probeTimedOut = Symbol("wake_probe_timeout");
+    void Promise.race([
+      subscription.presence().then(
+        () => "ok" as const,
+        () => "failed" as const,
+      ),
+      new Promise<typeof probeTimedOut>((resolve) => {
+        timer = setTimeout(
+          () => resolve(probeTimedOut),
+          DESKTOP_WAKE_PROBE_TIMEOUT_MS,
+        );
+      }),
+    ])
+      .then((outcome) => {
+        if (
+          outcome === "ok" ||
+          this.isStoppingOrStopped ||
+          this.client !== client ||
+          this.subscription !== subscription ||
+          (typeof navigator !== "undefined" && navigator.onLine === false)
+        ) {
+          return;
+        }
+        if (client.state === State.Connected) {
+          this.clearExpiredTokenIfNeeded(client);
+          this.tokenRefreshSeq += 1;
+          this.wakeReconnectInProgress = true;
+          try {
+            client.disconnect();
+          } catch {
+            this.wakeReconnectInProgress = false;
+            return;
+          }
+          if (this.wakeReconnectInProgress) {
+            this.wakeReconnectInProgress = false;
+            this.watchRelayReconnect();
+            this.config.onConnectionState?.("connecting");
+            client.connect();
+          }
+        }
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        this.wakeProbeInFlight = false;
+      });
   }
 
   private logRelayState(
@@ -960,17 +1263,17 @@ export class DesktopSandboxBridge {
   }
 
   /**
-   * Frontend context read at a held heartbeat's deadline stop, for the same
-   * owner and generation the hold began under. The hold only begins while our
-   * token recovery holds that owner's Convex session in loading, so this is
-   * the state near the deadline to compare with that entry. It is not backend
-   * state and does not attribute the stop: no request was sent, so it carries
-   * no Convex function or request ID. Closed values only; omitted when the
-   * owner or generation changed or the fenced read failed. Relay telemetry
-   * still samples per signature: a repeated stop's summary carries the last
-   * stop's snapshot.
+   * Sample the same owner's frontend state when a hold expires. For a
+   * rejected heartbeat, the original request and rejection fields stay
+   * separate from this snapshot. No new request runs during the hold.
+   * Omit the snapshot if the owner or generation changed or the read failed.
+   * Sampled relay summaries retain the last stop's snapshot.
+   * `recoveryStep` (a rejected heartbeat's hold only) adds which AuthKit await
+   * the same-context pending recovery attempt is still in, if it is in one.
    */
-  private heartbeatAuthHoldDeadlineSnapshot(): Record<string, string | number> {
+  private heartbeatAuthHoldDeadlineSnapshot(
+    recoveryStep = false,
+  ): Record<string, string | number> {
     let fenced: NativeAuthFrontendState | undefined;
     try {
       fenced = this.config.readHeartbeatAuthHoldFrontendState?.();
@@ -981,6 +1284,13 @@ export class DesktopSandboxBridge {
     const tokenDecision = readNativeAuthTokenDecision(
       this.config.readNativeAuthTokenDecision,
     );
+    const step =
+      recoveryStep &&
+      tokenDecision.mode === "recovery" &&
+      tokenDecision.outcome === "pending" &&
+      tokenDecision.context === "same"
+        ? readConvexAuthRecoveryStep(tokenDecision.attempt)
+        : undefined;
     return {
       hold_deadline_snapshot_version: 1,
       hold_deadline_frontend_state: readNativeAuthFrontendState(() => fenced),
@@ -992,6 +1302,7 @@ export class DesktopSandboxBridge {
       hold_deadline_token_result: tokenDecision.result,
       hold_deadline_token_age: tokenDecision.age,
       hold_deadline_token_context: tokenDecision.context,
+      ...(step && { hold_deadline_recovery_step_v1: step }),
     };
   }
 
@@ -1004,6 +1315,12 @@ export class DesktopSandboxBridge {
       this.heartbeatInFlightGeneration === generation
     )
       return;
+
+    // Auto-resume if WKWebView dropped the DOM `online` event while the relay
+    // was paused offline and connectivity is back on the heartbeat tick.
+    if (this.offlinePaused) {
+      this.resumeIfOfflinePaused(false);
+    }
 
     // Convex queues unresolved mutations across disconnects. Keep the timer from
     // building a heartbeat backlog while the current request is still pending
@@ -1177,7 +1494,7 @@ export class DesktopSandboxBridge {
     return { gate, hold, wake: answer };
   }
 
-  /** A deferred rejection that never recovered stops as it would have. */
+  /** Preserve the original rejection when a deferred heartbeat cannot resume. */
   private stopRejectedHeartbeat(
     diagnostics: Record<string, string | number>,
     holdEnd: HeartbeatAuthHoldEnd,
@@ -1187,6 +1504,8 @@ export class DesktopSandboxBridge {
       ...diagnostics,
       source: "heartbeat_auth_retry",
       holdEnd,
+      ...(holdEnd === "deadline" &&
+        this.heartbeatAuthHoldDeadlineSnapshot(true)),
     });
     this.terminateClient("unauthenticated");
   }
@@ -1396,17 +1715,224 @@ export class DesktopSandboxBridge {
     }
   }
 
+  private abortTokenAuthHolds(): void {
+    for (const hold of this.tokenAuthHolds) hold.abort();
+    this.tokenAuthHolds.clear();
+  }
+
+  private async holdTokenRefreshForAuth<T>(
+    gate: HeartbeatAuthGate,
+    hold: AbortController,
+    connectionId: string,
+    generation: number,
+    initialWake: Promise<void> | undefined,
+    send: (held: boolean) => Promise<T>,
+    stopUnsent: (holdEnd: HeartbeatAuthHoldEnd) => never,
+  ): Promise<T> {
+    this.tokenAuthHolds.add(hold);
+    let wake = initialWake;
+    let held = Boolean(initialWake);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timerExpired = false;
+    let deadline: number | undefined;
+    const armDeadline = () => {
+      if (deadline !== undefined) return;
+      deadline = Date.now() + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
+      timer = setTimeout(() => {
+        timerExpired = true;
+        hold.abort();
+      }, LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+    };
+    hold.signal.addEventListener("abort", () => clearTimeout(timer), {
+      once: true,
+    });
+    if (wake) armDeadline();
+    try {
+      for (;;) {
+        if (
+          this.isStoppingOrStopped ||
+          this.connectionId !== connectionId ||
+          this.startupGeneration !== generation
+        ) {
+          throw new Error(
+            "[DesktopSandboxBridge] Cannot refresh token: bridge stopped",
+          );
+        }
+        if (deadline !== undefined && !(Date.now() < deadline)) {
+          stopUnsent("deadline");
+        }
+        let answer: boolean | Promise<void>;
+        if (wake) {
+          answer = wake;
+          wake = undefined;
+        } else {
+          try {
+            answer = gate(hold.signal, held);
+          } catch {
+            answer = !held;
+          }
+        }
+        if (answer === true) break;
+        if (answer === false) {
+          stopUnsent("auth_ended");
+        }
+        held = true;
+        armDeadline();
+        const result = await waitForHeartbeatAuth(answer, hold.signal);
+        if (
+          this.isStoppingOrStopped ||
+          this.connectionId !== connectionId ||
+          this.startupGeneration !== generation
+        ) {
+          throw new Error(
+            "[DesktopSandboxBridge] Cannot refresh token: bridge stopped",
+          );
+        }
+        if (timerExpired) {
+          stopUnsent("deadline");
+        }
+        if (result === "aborted" || hold.signal.aborted) {
+          throw new Error(
+            "[DesktopSandboxBridge] Cannot refresh token: bridge stopped",
+          );
+        }
+        if (result === "auth_ended") {
+          stopUnsent(result);
+        }
+      }
+    } finally {
+      hold.abort();
+      this.tokenAuthHolds.delete(hold);
+    }
+    // Reached synchronously from the gate's permitting answer.
+    return await send(held);
+  }
+
+  private stopHeldTokenRefresh(holdEnd: HeartbeatAuthHoldEnd): void {
+    this.logRelayState("disconnected", {
+      source: "token_refresh_auth_hold",
+      reason: "token_refresh_auth_hold_exhausted",
+      holdEnd,
+      ...(holdEnd === "deadline" && this.heartbeatAuthHoldDeadlineSnapshot()),
+    });
+    this.terminateClient("unauthenticated");
+  }
+
+  private rejectedTokenRefreshRecovery(
+    diagnostics: Record<string, string | number>,
+  ):
+    | { gate: HeartbeatAuthGate; hold: AbortController; wake: Promise<void> }
+    | undefined {
+    const gate = this.config.heartbeatAuthGate;
+    if (
+      !gate ||
+      diagnostics.native_auth_frontend_state !==
+        "owner_present_convex_loading" ||
+      !HEARTBEAT_AUTH_RECOVERY_PROVIDER_STATES.has(
+        diagnostics.native_auth_provider_state as ConvexAuthProviderState,
+      )
+    )
+      return undefined;
+    const hold = new AbortController();
+    let answer: boolean | Promise<void>;
+    try {
+      answer = gate(hold.signal, false);
+    } catch {
+      answer = true;
+    }
+    if (typeof answer === "boolean") {
+      hold.abort();
+      return undefined;
+    }
+    return { gate, hold, wake: answer };
+  }
+
+  private stopRejectedTokenRefresh(
+    connectionId: string,
+    diagnostics: Record<string, string | number>,
+    holdEnd: HeartbeatAuthHoldEnd,
+  ): void {
+    const eventProps = {
+      connectionId,
+      clientSurface: "desktop_bridge",
+      reason: "unauthenticated" as const,
+      ...diagnostics,
+      source: "token_refresh_auth_retry",
+      holdEnd,
+    };
+    console.warn(
+      "[DesktopSandboxBridge] Centrifugo refresh aborted — user not authenticated; stopping client to break retry loop",
+      eventProps,
+    );
+    captureAuthenticatedEvent("sandbox_connection_terminated", eventProps);
+    this.terminateClient("unauthenticated");
+  }
+
+  private recordPendingPtyKillTombstone(sessionId: string): void {
+    this.killedPtySessions.delete(sessionId);
+    this.killedPtySessions.add(sessionId);
+    if (this.killedPtySessions.size > MAX_KILLED_PTY_TOMBSTONES) {
+      const oldest = this.killedPtySessions.values().next().value;
+      if (oldest !== undefined) this.killedPtySessions.delete(oldest);
+    }
+  }
+
+  private cleanupActiveCommandChannels(): void {
+    const cleanups = [...this.activeCommandChannelCleanups];
+    this.activeCommandChannelCleanups.clear();
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  }
+
+  private killTrackedPtySessions(): void {
+    const sessionIds = [...this.activePtySessions];
+    this.activePtySessions.clear();
+    const channelCleanups = [...this.activePtyChannels.values()];
+    this.activePtyChannels.clear();
+    this.killedPtySessions.clear();
+    for (const cleanup of channelCleanups) {
+      cleanup();
+    }
+    if (sessionIds.length === 0) return;
+    void import("@tauri-apps/api/core")
+      .then(({ invoke }) =>
+        Promise.allSettled(
+          sessionIds.map((sessionId) =>
+            invoke("execute_pty_kill", { sessionId }),
+          ),
+        ),
+      )
+      .catch(() => {});
+  }
+
+  private clearClientOnlineTokenListener(): void {
+    if (this.clientOnlineTokenListener) {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", this.clientOnlineTokenListener);
+      }
+      this.clientOnlineTokenListener = null;
+    }
+  }
+
   private clearReconnectTimer(): void {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    if (this.reconnectResumeCleanup) {
+      this.reconnectResumeCleanup();
+      this.reconnectResumeCleanup = null;
+    }
+    this.reconnectOnlineListener = null;
+    this.offlinePaused = false;
     this.reconnectWaitStartedAt = null;
   }
 
   /**
-   * A run whose watcher proved this native session waits up to
-   * LOCAL_RUN_HOST_RECOVERY_MS for this same connection to return; a new
-   * registration can never satisfy it. Only recent run activity counts, so an
-   * idle bridge still renegotiates its transport after the shorter timeout.
+   * A run whose watcher proved this native session waits for this same
+   * connection to return; a new registration can never satisfy it. Its window
+   * starts when it notices the outage, so hold for LOCAL_RUN_HOST_HOLD_MS.
+   * Only recent run activity counts, so an idle bridge still renegotiates its
+   * transport after the shorter timeout.
    */
   private runMayAwaitConnection(now: number): boolean {
     const outageStartedAt = this.reconnectWaitStartedAt;
@@ -1415,12 +1941,17 @@ export class DesktopSandboxBridge {
       outageStartedAt !== null &&
       activityAt !== null &&
       outageStartedAt - activityAt <= DESKTOP_RUN_ACTIVITY_WINDOW_MS &&
-      now - outageStartedAt < LOCAL_RUN_HOST_RECOVERY_MS
+      now - outageStartedAt < LOCAL_RUN_HOST_HOLD_MS
     );
   }
 
   private watchRelayReconnect(): void {
-    if (!this.relayStarted || this.reconnectTimer || this.isStoppingOrStopped)
+    if (
+      !this.relayStarted ||
+      this.reconnectTimer ||
+      this.reconnectOnlineListener ||
+      this.isStoppingOrStopped
+    )
       return;
     this.reconnectWaitStartedAt ??= Date.now();
     // Centrifuge pins its first working transport. A fresh bridge lets its
@@ -1433,16 +1964,123 @@ export class DesktopSandboxBridge {
       // Re-registering while the worker still awaits it abandons that output.
       // Keep the SDK reconnecting until the bounded command delivery window ends.
       const now = Date.now();
-      if (
+      const heldForRunOrCommand =
         [...this.commandDeliveryDeadlines.values()].some(
           (deadline) => deadline > now,
-        ) ||
-        this.runMayAwaitConnection(now)
+        ) || this.runMayAwaitConnection(now);
+
+      if (
+        typeof navigator !== "undefined" &&
+        navigator.onLine === false &&
+        typeof window !== "undefined"
       ) {
+        // Do not tear down the bridge while still offline. Always wait for
+        // connectivity to return, then apply the retirement bound (preserving
+        // active run/command holds) once online.
+        const onOnline = (force = false) => {
+          if (this.reconnectOnlineListener !== onOnline) return;
+          this.reconnectOnlineListener = null;
+          this.reconnectResumeCleanup?.();
+          this.reconnectResumeCleanup = null;
+          const wasOfflinePaused = this.offlinePaused;
+          this.offlinePaused = false;
+          if (this.isStoppingOrStopped || !this.relayStarted) return;
+          const returnedAt = Date.now();
+          const offlineElapsedMs =
+            this.reconnectWaitStartedAt !== null
+              ? returnedAt - this.reconnectWaitStartedAt
+              : 0;
+          const stillHeld =
+            [...this.commandDeliveryDeadlines.values()].some(
+              (deadline) => deadline > returnedAt,
+            ) || this.runMayAwaitConnection(returnedAt);
+          if (!stillHeld && offlineElapsedMs >= LOCAL_SANDBOX_RETIRE_AFTER_MS) {
+            this.logRelayState("error", {
+              errorType: "reconnect_readiness",
+              reason: "offline_retired",
+            });
+            this.terminateClient("transport_disconnected");
+            return;
+          }
+          if (this.client) {
+            this.clearExpiredTokenIfNeeded(this.client, {
+              ignoreOffline: force,
+            });
+            if (wasOfflinePaused) {
+              this.config.onConnectionState?.("connecting");
+              this.client.connect();
+            }
+          }
+          this.watchRelayReconnect();
+        };
+        const handleWindowOnline = () => onOnline(false);
+        const handleWindowFocus = () => {
+          if (navigator.onLine !== false) onOnline(false);
+        };
+        const handleVisibilityChange = () => {
+          if (
+            typeof document !== "undefined" &&
+            document.visibilityState === "visible" &&
+            navigator.onLine !== false
+          ) {
+            onOnline(false);
+          }
+        };
+        this.reconnectOnlineListener = onOnline;
+        this.reconnectResumeCleanup = () => {
+          window.removeEventListener("online", handleWindowOnline);
+          window.removeEventListener("focus", handleWindowFocus);
+          if (typeof document !== "undefined") {
+            document.removeEventListener(
+              "visibilitychange",
+              handleVisibilityChange,
+            );
+          }
+        };
+        window.addEventListener("online", handleWindowOnline, { once: true });
+        window.addEventListener("focus", handleWindowFocus);
+        if (typeof document !== "undefined") {
+          document.addEventListener("visibilitychange", handleVisibilityChange);
+        }
+        // Pause Centrifuge's 5s reconnect loop while offline so it does not
+        // spin sockets/timers/error telemetry indefinitely. Only pause when no
+        // legacy (non-ack-v1) command is running or draining retained output,
+        // since legacy publish retries do not treat clientDisconnected as transient.
+        const hasLegacyCommand =
+          [...this.activeCommands].some(
+            (id) => !this.acknowledgedOutputs.has(id),
+          ) ||
+          [...this.commandDeliveryDeadlines.keys()].some(
+            (id) => !this.acknowledgedOutputs.has(id),
+          );
+        const canPauseClient = this.client !== null && !hasLegacyCommand;
+        if (canPauseClient && this.client) {
+          this.tokenRefreshSeq += 1;
+          this.offlinePaused = true;
+          try {
+            this.client.disconnect();
+          } catch {
+            this.offlinePaused = false;
+          }
+        }
+        // Close the race where connectivity returned before listener setup.
+        if (
+          this.reconnectOnlineListener === onOnline &&
+          navigator.onLine !== false
+        ) {
+          onOnline(false);
+        }
+        return;
+      }
+
+      if (heldForRunOrCommand) {
         this.watchRelayReconnect();
         return;
       }
-      this.logRelayState("error", { errorType: "reconnect_readiness" });
+      this.logRelayState("error", {
+        errorType: "reconnect_readiness",
+        reason: "reconnect_timeout",
+      });
       this.terminateClient("transport_disconnected");
     }, DESKTOP_BRIDGE_RECONNECT_TIMEOUT_MS);
   }
@@ -1451,6 +2089,15 @@ export class DesktopSandboxBridge {
     if (this.isStoppingOrStopped) return;
     this.commandOutputStopSource = reason;
     this.isStoppingOrStopped = true;
+    this.offlinePaused = false;
+    this.wakeReconnectInProgress = false;
+    this.tokenIssuedAtMs = null;
+    this.tokenClearedForRefresh = false;
+    this.tokenRefreshSeq = 0;
+    this.clearClientOnlineTokenListener();
+    this.abortTokenAuthHolds();
+    this.killTrackedPtySessions();
+    this.cleanupActiveCommandChannels();
     for (const stream of this.acknowledgedOutputs.values()) stream.stop();
     this.ackTelemetry.dispose();
     this.acknowledgedOutputs.clear();
@@ -1473,6 +2120,7 @@ export class DesktopSandboxBridge {
     this.publishQueue = null;
     this.operationRouter?.stop();
     this.operationRouter = null;
+    this.ptyControlQueues.clear();
     this.connectionId = null;
     try {
       subscription?.unsubscribe();
@@ -1485,7 +2133,17 @@ export class DesktopSandboxBridge {
       // already in a terminal state
     }
     try {
+      if (subscription) client?.removeSubscription(subscription);
+    } catch {
+      // already in a terminal state
+    }
+    try {
       client?.disconnect();
+    } catch {
+      // already in a terminal state
+    }
+    try {
+      client?.removeAllListeners();
     } catch {
       // already in a terminal state
     }
@@ -1499,6 +2157,16 @@ export class DesktopSandboxBridge {
     this.registrationAuthWait?.abort();
     this.heartbeatAuthHold?.abort();
     this.heartbeatAuthHold = null;
+    this.abortTokenAuthHolds();
+    this.offlinePaused = false;
+    this.wakeReconnectInProgress = false;
+    this.wakeProbeInFlight = false;
+    this.tokenIssuedAtMs = null;
+    this.tokenTtlMs = DEFAULT_CENTRIFUGO_TOKEN_TTL_MS;
+    this.tokenClearedForRefresh = false;
+    this.tokenRefreshSeq = 0;
+    this.clearClientOnlineTokenListener();
+    this.killedPtySessions.clear();
     this.relayAwaitingAuthenticatedHeartbeat = false;
     this.isStoppingOrStopped = false;
     this.commandOutputStopSource = "command_cleanup";
@@ -1602,7 +2270,11 @@ export class DesktopSandboxBridge {
     const registration = this.nativeAuthInvocation(
       "localSandbox:connectDesktop",
     );
+    const registrationRefreshing = readRegistrationAuthRefreshing(
+      this.config.readRegistrationAuthRefreshing,
+    );
     let registered: Awaited<ReturnType<DesktopBridgeConfig["connectDesktop"]>>;
+    const registrationStartedAt = Date.now();
     try {
       registered = await this.config.connectDesktop({
         ...(environmentId ? { environmentId } : {}),
@@ -1629,6 +2301,16 @@ export class DesktopSandboxBridge {
             native_app_version: this.nativeAppVersion,
             native_platform: this.nativePlatform,
             ...nativeAuthDiagnostics(error, registration, this.config),
+            // The invocation's flag, only if the same owner and generation
+            // still hold at the rejection.
+            ...(registrationRefreshing !== undefined &&
+              readRegistrationAuthRefreshing(
+                this.config.readRegistrationAuthRefreshing,
+              ) !== undefined && {
+                native_auth_request_refreshing_v1: registrationRefreshing
+                  ? "yes"
+                  : "no",
+              }),
           });
         }
       } catch {
@@ -1650,6 +2332,7 @@ export class DesktopSandboxBridge {
     }
 
     this.connectionId = connectionId;
+    this.recordTokenIssued(centrifugoToken, registrationStartedAt);
     // Diagnostics only: an analytics identity switch across registration
     // forfeits this connection's optional late-version follow-up.
     if (
@@ -1659,69 +2342,141 @@ export class DesktopSandboxBridge {
       this.nativeVersionLate.owner = undefined;
 
     const transportConfig = buildCentrifugoTransportConfig(centrifugoWsUrl);
-    this.client = new Centrifuge(transportConfig.endpoints, {
-      token: centrifugoToken,
-      emulationEndpoint: transportConfig.emulationEndpoint,
-      getToken: async () => {
-        if (!this.connectionId) {
+    this.staleReconnects = 0;
+    const isCurrentTokenConnection = () =>
+      !this.isStoppingOrStopped &&
+      this.connectionId === connectionId &&
+      this.startupGeneration === generation;
+    const invokeTokenRefresh = async (
+      alreadyHeld: boolean,
+      refreshSeq: number,
+    ): Promise<string> => {
+      if (!isCurrentTokenConnection()) {
+        throw new Error(
+          "[DesktopSandboxBridge] Cannot refresh token: connectionId is null",
+        );
+      }
+      let result: RefreshTokenResult;
+      const invocation = this.nativeAuthInvocation(
+        "localSandbox:refreshCentrifugoTokenDesktop",
+      );
+      const refreshStartedAt = Date.now();
+      try {
+        result = await this.config.refreshCentrifugoTokenDesktop({
+          connectionId,
+        });
+      } catch (error) {
+        if (!isCurrentTokenConnection()) throw error;
+        if (isUnauthenticatedConvexError(error)) {
+          const diagnostics = nativeAuthDiagnostics(
+            error,
+            invocation,
+            this.config,
+          );
+          const recovery = !alreadyHeld
+            ? this.rejectedTokenRefreshRecovery(diagnostics)
+            : undefined;
+          if (recovery) {
+            return await this.holdTokenRefreshForAuth(
+              recovery.gate,
+              recovery.hold,
+              connectionId,
+              generation,
+              recovery.wake,
+              () => invokeTokenRefresh(true, ++this.tokenRefreshSeq),
+              (holdEnd) => {
+                this.stopRejectedTokenRefresh(
+                  connectionId,
+                  diagnostics,
+                  holdEnd,
+                );
+                throw error;
+              },
+            );
+          }
+          const eventProps = {
+            connectionId,
+            clientSurface: "desktop_bridge",
+            reason: "unauthenticated" as const,
+            ...diagnostics,
+          };
+          console.warn(
+            "[DesktopSandboxBridge] Centrifugo refresh aborted — user not authenticated; stopping client to break retry loop",
+            eventProps,
+          );
+          captureAuthenticatedEvent(
+            "sandbox_connection_terminated",
+            eventProps,
+          );
+          this.terminateClient("unauthenticated");
+        } else {
+          console.error(
+            "[DesktopSandboxBridge] Failed to refresh Centrifugo token:",
+            error,
+          );
+        }
+        throw error;
+      }
+      if (result.ok) {
+        if (alreadyHeld && !isCurrentTokenConnection()) {
           throw new Error(
             "[DesktopSandboxBridge] Cannot refresh token: connectionId is null",
           );
         }
-        let result: RefreshTokenResult;
-        const invocation = this.nativeAuthInvocation(
-          "localSandbox:refreshCentrifugoTokenDesktop",
-        );
-        try {
-          result = await this.config.refreshCentrifugoTokenDesktop({
-            connectionId: this.connectionId,
-          });
-        } catch (error) {
-          if (isUnauthenticatedConvexError(error)) {
-            const eventProps = {
-              connectionId: this.connectionId,
-              clientSurface: "desktop_bridge",
-              reason: "unauthenticated" as const,
-              ...nativeAuthDiagnostics(error, invocation, this.config),
-            };
-            console.warn(
-              "[DesktopSandboxBridge] Centrifugo refresh aborted — user not authenticated; stopping client to break retry loop",
-              eventProps,
-            );
-            captureAuthenticatedEvent(
-              "sandbox_connection_terminated",
-              eventProps,
-            );
-            this.terminateClient("unauthenticated");
-          } else {
-            console.error(
-              "[DesktopSandboxBridge] Failed to refresh Centrifugo token:",
-              error,
-            );
-          }
-          throw error;
+        if (isCurrentTokenConnection() && refreshSeq === this.tokenRefreshSeq) {
+          this.recordTokenIssued(result.centrifugoToken, refreshStartedAt);
         }
-        if (result.ok) return result.centrifugoToken;
-
-        const eventProps = {
-          connectionId: this.connectionId,
-          clientSurface: "desktop_bridge",
-          reason: result.reason,
-          serverConnectionId: result.connectionId,
-          serverClientVersion: result.clientVersion,
-          serverStatus: result.status,
-          disconnectReason: result.disconnectReason,
-          msSinceDisconnected: result.msSinceDisconnected,
-          msSinceLastHeartbeat: result.msSinceLastHeartbeat,
-          msSinceCreated: result.msSinceCreated,
-        };
-        console.warn(
-          "[DesktopSandboxBridge] Centrifugo refresh aborted — server reports connection terminated; stopping client to break retry loop",
-          eventProps,
-        );
-        captureAuthenticatedEvent("sandbox_connection_terminated", eventProps);
-        this.terminateClient(terminationReason(result));
+        return result.centrifugoToken;
+      }
+      if (!isCurrentTokenConnection()) {
         throw new Error(`Centrifugo refresh aborted: ${result.reason}`);
+      }
+
+      const eventProps = {
+        connectionId,
+        clientSurface: "desktop_bridge",
+        reason: result.reason,
+        serverConnectionId: result.connectionId,
+        serverClientVersion: result.clientVersion,
+        serverStatus: result.status,
+        disconnectReason: result.disconnectReason,
+        msSinceDisconnected: result.msSinceDisconnected,
+        msSinceLastHeartbeat: result.msSinceLastHeartbeat,
+        msSinceCreated: result.msSinceCreated,
+      };
+      console.warn(
+        "[DesktopSandboxBridge] Centrifugo refresh aborted — server reports connection terminated; stopping client to break retry loop",
+        eventProps,
+      );
+      captureAuthenticatedEvent("sandbox_connection_terminated", eventProps);
+      this.terminateClient(terminationReason(result));
+      throw new Error(`Centrifugo refresh aborted: ${result.reason}`);
+    };
+    this.client = new Centrifuge(transportConfig.endpoints, {
+      token: centrifugoToken,
+      emulationEndpoint: transportConfig.emulationEndpoint,
+      maxReconnectDelay: DESKTOP_RELAY_MAX_RECONNECT_DELAY_MS,
+      getToken: async () => {
+        if (!isCurrentTokenConnection()) {
+          throw new Error(
+            "[DesktopSandboxBridge] Cannot refresh token: connectionId is null",
+          );
+        }
+        const refreshSeq = ++this.tokenRefreshSeq;
+        const gate = this.config.heartbeatAuthGate;
+        if (!gate) return invokeTokenRefresh(false, refreshSeq);
+        return this.holdTokenRefreshForAuth(
+          gate,
+          new AbortController(),
+          connectionId,
+          generation,
+          undefined,
+          (held) => invokeTokenRefresh(held, refreshSeq),
+          (holdEnd) => {
+            this.stopHeldTokenRefresh(holdEnd);
+            throw new Error(`Centrifugo refresh aborted: ${holdEnd}`);
+          },
+        );
       },
     });
     const client = this.client;
@@ -1740,6 +2495,7 @@ export class DesktopSandboxBridge {
 
     client.on("connecting", (ctx) => {
       if (this.isStoppingOrStopped) return;
+      this.clearExpiredTokenIfNeeded(client);
       if (this.relayUnavailableAt === null) {
         this.relayUnavailableAt = Date.now();
       }
@@ -1765,10 +2521,32 @@ export class DesktopSandboxBridge {
     client.on("disconnected", (ctx) => {
       // A client replaced by a restart must not tear down its successor.
       if (this.isStoppingOrStopped || this.client !== client) return;
+      if (this.offlinePaused) return;
+      const wakeReconnect = this.wakeReconnectInProgress;
+      this.wakeReconnectInProgress = false;
+      // A late handshake doesn't invalidate this connection, and a run may be
+      // waiting for it. Reconnect it: token refresh and heartbeats still end
+      // it if the backend has retired it, and the stuck-relay watchdog stays
+      // armed until a subscription is ready.
+      const reconnectSameConnection =
+        wakeReconnect ||
+        (ctx.code === CENTRIFUGO_STALE_DISCONNECT_CODE &&
+          this.staleReconnects < DESKTOP_STALE_RECONNECT_LIMIT);
       this.logRelayState("disconnected", {
         code: ctx.code,
         reason: ctx.reason,
+        ...(reconnectSameConnection && { sameConnectionRetry: true }),
       });
+      if (reconnectSameConnection) {
+        if (!wakeReconnect) this.staleReconnects += 1;
+        else {
+          this.watchRelayReconnect();
+          this.config.onConnectionState?.("connecting");
+        }
+        this.clearExpiredTokenIfNeeded(client);
+        client.connect();
+        return;
+      }
       this.terminateClient("transport_disconnected");
     });
     client.on("error", (ctx) => {
@@ -1798,6 +2576,7 @@ export class DesktopSandboxBridge {
     subscription.on("subscribed", (ctx) => {
       if (this.isStoppingOrStopped || this.subscription !== subscription)
         return;
+      this.staleReconnects = 0;
       this.clearReconnectTimer();
       this.config.onConnectionState?.("connected");
       this.logRelayState("connected", {
@@ -1963,9 +2742,14 @@ export class DesktopSandboxBridge {
             ? prepareDesktopStreamCancel(operation.id, "output_overflow")
             : null;
         void import("@tauri-apps/api/core")
-          .then(({ invoke }) => {
-            if (operation.kind === "pty")
-              return invoke("execute_pty_kill", { sessionId: operation.id });
+          .then(async ({ invoke }) => {
+            if (operation.kind === "pty") {
+              await invoke("execute_pty_kill", {
+                sessionId: operation.id,
+              });
+              this.activePtySessions.delete(operation.id);
+              return;
+            }
             if (cancelCommand) {
               this.markRendererCancelAttempt(
                 operation.id,
@@ -1973,7 +2757,7 @@ export class DesktopSandboxBridge {
                 "output_overflow",
                 operationRouter,
               );
-              return cancelCommand(invoke);
+              await cancelCommand(invoke);
             }
           })
           .catch(() => {
@@ -2034,6 +2818,24 @@ export class DesktopSandboxBridge {
         });
     });
 
+    this.clearClientOnlineTokenListener();
+    if (typeof window !== "undefined") {
+      // Registered before client.connect() so it runs ahead of Centrifuge's
+      // internal online listener and clears expired JWTs before <30s reconnects.
+      const onClientOnline = () => {
+        if (
+          this.isStoppingOrStopped ||
+          this.client !== client ||
+          client.state !== State.Connecting
+        ) {
+          return;
+        }
+        this.clearExpiredTokenIfNeeded(client);
+      };
+      this.clientOnlineTokenListener = onClientOnline;
+      window.addEventListener("online", onClientOnline);
+    }
+
     this.subscription.subscribe();
     client.connect();
 
@@ -2043,18 +2845,30 @@ export class DesktopSandboxBridge {
         subscription.ready(DESKTOP_BRIDGE_READY_TIMEOUT_MS),
       ]);
     } catch (error) {
-      this.logRelayState("error", {
-        errorType: "startup_readiness",
-        error:
-          error instanceof Error ? error.message : String(error ?? "unknown"),
-      });
+      if (!wasStopped()) {
+        const details = describeCentrifugeError(error);
+        this.logRelayState("error", {
+          errorType: "startup_readiness",
+          ...(details.code !== undefined ? { code: details.code } : {}),
+          reason: details.message,
+          error: details.message,
+        });
+      }
       throw error;
     }
     if (wasStopped() || this.connectionId !== connectionId) {
       throw new Error("Desktop bridge stopped before relay became ready");
     }
     this.relayStarted = true;
-    this.config.onConnectionState?.("connected");
+    if (
+      client.state === State.Connected &&
+      subscription.state === SubscriptionState.Subscribed
+    ) {
+      this.config.onConnectionState?.("connected");
+    } else {
+      this.watchRelayReconnect();
+      this.config.onConnectionState?.("connecting");
+    }
     this.startHeartbeat();
 
     return connectionId;
@@ -2147,7 +2961,15 @@ export class DesktopSandboxBridge {
         ...channelArgs,
         ...authorizedOnlyArgs,
       });
-    } catch (error) {
+    } catch (rejection) {
+      // Only the opted-in file_stat's own metadata error is structured; all
+      // handling below and after sees its exact native string.
+      let error = rejection;
+      if (authorizedOnlyArgs.includeFileStatErrorKind === true) {
+        const read = readAuthorizedFileStatRejection(rejection);
+        error = read.error;
+        if (read.kind) trace.nativeStatErrorKind = read.kind;
+      }
       if (!nativeCommandMissing(error, authorizedCommand)) throw error;
       this.assertRelayOperationAllowed(message.type, generation);
       trace.adapter = "compatibility_native";
@@ -2590,6 +3412,9 @@ export class DesktopSandboxBridge {
       null;
     let streamFenceDarwinStop: NativeStreamFenceDarwinStop | null = null;
     let windowsLeaderState: DesktopStreamFenceWindowsLeaderState | null = null;
+    let processErrorSource: DesktopStreamFenceProcessErrorSource | null = null;
+    let unprovenLaunchPath: DesktopStreamFenceUnprovenLaunchPath | undefined;
+    let unprovenLaunchResumeCount: DesktopStreamFenceResumeCount | undefined;
     let sendReceipt: NativeAuthorizationSendReceipt | null = null;
     let sendCause: NativeAuthorizationSendCause | null = null;
     let sendTransport: NativeAuthorizationSendTransport | null = null;
@@ -2637,6 +3462,32 @@ export class DesktopSandboxBridge {
         this.operationRouter === router &&
         this.connectionId === connectionId,
       (settlement) => {
+        if (
+          settlement.reason === "buffer_limit" &&
+          !stream.canceled &&
+          this.activeCommands.has(command.commandId)
+        ) {
+          const owner = this.rendererCancelAttempts.get(command.commandId);
+          const cancelCommand = prepareDesktopStreamCancel(
+            command.commandId,
+            "output_overflow",
+          );
+          void import("@tauri-apps/api/core")
+            .then(({ invoke }) => {
+              this.markRendererCancelAttempt(
+                command.commandId,
+                owner,
+                "output_overflow",
+                router,
+              );
+              return cancelCommand(invoke);
+            })
+            .catch(() => {
+              console.error(
+                "[DesktopSandboxBridge] Output overflow cleanup failed",
+              );
+            });
+        }
         receiptOpen = false;
         causeOpen = false;
         transportOpen = false;
@@ -2666,6 +3517,13 @@ export class DesktopSandboxBridge {
           streamFence,
           windowsLeaderState,
         );
+        const processErrorSourceDiagnostic =
+          desktopStreamFenceProcessErrorSourceDiagnostic(
+            streamFence,
+            processErrorSource,
+            unprovenLaunchPath,
+            unprovenLaunchResumeCount,
+          );
         const rendererCancel =
           cancelAttempts &&
           desktopStreamFenceRendererCancelDiagnostic(
@@ -2697,6 +3555,7 @@ export class DesktopSandboxBridge {
                     ...streamFence,
                     ...rendererCancel,
                     ...windowsLeaderWait,
+                    ...processErrorSourceDiagnostic,
                   },
                 }),
               }),
@@ -2770,10 +3629,11 @@ export class DesktopSandboxBridge {
     let responseReadChannel: object | undefined;
     let responseReadTimingChannel: object | undefined;
     let challengeChannel: object | undefined;
+    let outputChannel: object | undefined;
     // Set before the invocation, once both channels it joins exist.
     let readTimingConnectorOffered = false;
     try {
-      const { invoke, Channel } = await import("@tauri-apps/api/core");
+      const { Channel } = await import("@tauri-apps/api/core");
       // Optional: construction or delivery failure leaves the command unchanged.
       // Published legacy binaries take the legacy command, which has no use for
       // them, and an unidentified owner could never report them.
@@ -2950,6 +3810,7 @@ export class DesktopSandboxBridge {
         }
       }
       const channel = new Channel<StreamChunk>();
+      outputChannel = channel;
       channel.onmessage = (chunk) => {
         if (chunk.type === "exit") {
           terminalExitCode = chunk.exitCode ?? null;
@@ -3003,9 +3864,14 @@ export class DesktopSandboxBridge {
               ...(ioChannel && { onAuthorizationIoDiagnostic: ioChannel }),
               ...(connectorChannel && {
                 onAuthorizationConnectorDiagnostic: connectorChannel,
-                // Older Windows builds ignore the opt-in and keep v1.
+                // Older Windows builds ignore the opt-ins and keep v1, v2
+                // without the TCP timing, or v3 without the client
+                // retirement, which stay valid.
                 ...(this.nativePlatform === "windows" && {
                   includeConnectorTcpProgress: true,
+                  includeConnectorTcpTiming: true,
+                  includeConnectorPoolCheckout: true,
+                  includeConnectorClientRetirement: true,
                 }),
               }),
               ...(responseReadChannel && {
@@ -3025,11 +3891,14 @@ export class DesktopSandboxBridge {
               // the taskkill opt-in only with both, and its root report
               // opt-in only with all three. An older native app ignores it
               // and keeps the v1 taskkill receipt, which is still accepted.
+              // The process error source opt-in, offered only beside the
+              // origin one, likewise leaves an older app's origin unchanged.
               ...(streamFenceOffered && {
                 includeStreamFenceOrigin: true,
                 includeStreamFenceCleanup: true,
                 includeStreamFenceWindowsTaskkill: true,
                 includeStreamFenceWindowsTaskkillRootReport: true,
+                includeStreamFenceProcessErrorSource: true,
               }),
               // Only with the origin opt-in, and only to Windows Desktop. An
               // older native app ignores it and keeps the origin alone. The
@@ -3039,6 +3908,9 @@ export class DesktopSandboxBridge {
                 includeStreamFenceCancelWaitOwnerPhase: true,
                 includeStreamFenceStopRequestSource: true,
                 includeStreamFenceWindowsLeaderWait: true,
+                includeStreamFenceUnprovenLaunch: true,
+                // An older native app ignores it and keeps the v1 path.
+                includeStreamFenceResumeCount: true,
               }),
               // Only with the origin and cleanup opt-ins, and only to Darwin
               // Desktop. An older native app ignores it and keeps the cleanup.
@@ -3079,6 +3951,13 @@ export class DesktopSandboxBridge {
           windowsLeaderState = streamFenceWindowsOffered
             ? (fenceRejection?.windowsLeaderState ?? null)
             : null;
+          processErrorSource = fenceRejection?.processErrorSource ?? null;
+          unprovenLaunchPath = streamFenceWindowsOffered
+            ? fenceRejection?.unprovenLaunchPath
+            : undefined;
+          unprovenLaunchResumeCount = streamFenceWindowsOffered
+            ? fenceRejection?.unprovenLaunchResumeCount
+            : undefined;
           if (invocationTrace.adapter) {
             // One read of the message yields every class.
             const rejection = classifyNativeInvocationRejectionMessage(error);
@@ -3148,6 +4027,7 @@ export class DesktopSandboxBridge {
         responseReadChannel,
         responseReadTimingChannel,
         challengeChannel,
+        outputChannel,
       ]) {
         try {
           (
@@ -3219,6 +4099,29 @@ export class DesktopSandboxBridge {
     let nativeInvocationSettled = false;
     let terminalDeliverySettled = false;
     let settlementReported = false;
+    let invocationFailed = false;
+    let outputChannel: object | undefined;
+    let outputChannelCleanedUp = false;
+    let deliveryCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+    let deferredDeliveryCleanup = false;
+    let commandRecoveryDeadlineAt: number | undefined;
+    const releaseOutputChannel = () => {
+      if (deliveryCleanupTimer) {
+        clearTimeout(deliveryCleanupTimer);
+        this.commandDeliveryCleanupTimers.delete(deliveryCleanupTimer);
+        deliveryCleanupTimer = null;
+      }
+      this.activeCommandChannelCleanups.delete(releaseOutputChannel);
+      if (outputChannelCleanedUp) return;
+      outputChannelCleanedUp = true;
+      try {
+        (
+          outputChannel as { cleanupCallback?: () => void } | undefined
+        )?.cleanupCallback?.();
+      } catch {
+        // Channel cleanup must never affect command settlement.
+      }
+    };
     const reportSettlement = (deadlineReached = false) => {
       if (
         !recoveryState.failureReported ||
@@ -3236,15 +4139,32 @@ export class DesktopSandboxBridge {
         telemetryContext,
       );
     };
+    const markTerminalDeliverySettled = () => {
+      terminalDeliverySettled = true;
+      if (nativeInvocationSettled) reportSettlement();
+      if (deferredDeliveryCleanup) {
+        if (
+          commandRecoveryDeadlineAt !== undefined &&
+          this.commandDeliveryDeadlines.get(commandId) ===
+            commandRecoveryDeadlineAt
+        ) {
+          this.commandDeliveryDeadlines.delete(commandId);
+        }
+        releaseOutputChannel();
+      }
+    };
 
     try {
-      const { invoke, Channel } = await import("@tauri-apps/api/core");
+      const { Channel } = await import("@tauri-apps/api/core");
 
       const channel = new Channel<StreamChunk>();
+      outputChannel = channel;
+      this.activeCommandChannelCleanups.add(releaseOutputChannel);
       const recoveryDeadlineAt =
         Date.now() +
         (command.timeout ?? 30_000) +
         DESKTOP_COMMAND_DELIVERY_GRACE_MS;
+      commandRecoveryDeadlineAt = recoveryDeadlineAt;
       this.commandDeliveryDeadlines.set(commandId, recoveryDeadlineAt);
       let nextSequence = 0;
       let streamPublishTail: Promise<void> = Promise.resolve();
@@ -3257,7 +4177,7 @@ export class DesktopSandboxBridge {
       let bufferLimitExceeded = false;
       const retainChunk = (sequence: number, chunk: StreamChunk) => {
         if (bufferLimitExceeded) return;
-        const bytes = new TextEncoder().encode(
+        const bytes = textEncoder.encode(
           chunk.data ?? chunk.message ?? "",
         ).byteLength;
         if (
@@ -3334,8 +4254,7 @@ export class DesktopSandboxBridge {
                 recoveryState.terminalChunkObserved !== null &&
                 !recoveryTask
               ) {
-                terminalDeliverySettled = true;
-                if (nativeInvocationSettled) reportSettlement();
+                markTerminalDeliverySettled();
               }
             });
           });
@@ -3386,8 +4305,7 @@ export class DesktopSandboxBridge {
             (chunk.type === "exit" || chunk.type === "error") &&
             !recoveryTask
           ) {
-            terminalDeliverySettled = true;
-            if (nativeInvocationSettled) reportSettlement();
+            markTerminalDeliverySettled();
           }
         });
         return operation;
@@ -3439,6 +4357,7 @@ export class DesktopSandboxBridge {
         });
       }
     } catch (error) {
+      invocationFailed = true;
       const message = error instanceof Error ? error.message : String(error);
       console.error(
         "[desktop-bridge]",
@@ -3458,22 +4377,34 @@ export class DesktopSandboxBridge {
       }
     } finally {
       const deadline = this.commandDeliveryDeadlines.get(commandId);
-      if (!terminalDeliverySettled && deadline !== undefined) {
+      if (
+        !terminalDeliverySettled &&
+        !invocationFailed &&
+        canPublish() &&
+        deadline !== undefined
+      ) {
         // IPC invocation completion does not wait for Channel delivery. Preserve
-        // ownership for callbacks still in transit, but never beyond the window.
+        // both ownership and the Tauri Channel callback for frames still in
+        // transit, releasing them once terminal delivery settles, at the
+        // deadline, or on bridge teardown.
+        deferredDeliveryCleanup = true;
         const timer = setTimeout(
           () => {
+            if (deliveryCleanupTimer === timer) deliveryCleanupTimer = null;
             this.commandDeliveryCleanupTimers.delete(timer);
             if (this.commandDeliveryDeadlines.get(commandId) === deadline) {
               this.commandDeliveryDeadlines.delete(commandId);
             }
             reportSettlement(true);
+            releaseOutputChannel();
           },
           Math.max(0, deadline - Date.now()),
         );
+        deliveryCleanupTimer = timer;
         this.commandDeliveryCleanupTimers.add(timer);
       } else {
         this.commandDeliveryDeadlines.delete(commandId);
+        releaseOutputChannel();
       }
       reportSettlement(!canPublish());
       this.activeCommands.delete(commandId);
@@ -3643,15 +4574,48 @@ export class DesktopSandboxBridge {
     // A startup transport hiccup must not pin this connection to files=false.
     // Retry only this read-only probe, within the original total startup budget.
     const deadline = Date.now() + DESKTOP_FILE_PROBE_TIMEOUT_MS;
+    let lastFailureEvent: Record<string, unknown> | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       const remainingMs = deadline - Date.now();
-      if (this.isStoppingOrStopped || remainingMs <= 0) return false;
-      if (await this.probeFileBridgeOnce(remainingMs)) return true;
+      if (this.isStoppingOrStopped || remainingMs <= 0) break;
+      const outcome = await this.probeFileBridgeOnce(remainingMs);
+      if (outcome.ok) return true;
+      lastFailureEvent = outcome.eventProps;
+      if (outcome.fatalError) {
+        captureAuthenticatedEvent(
+          "desktop_file_bridge_probe_failed",
+          outcome.eventProps,
+        );
+        throw outcome.fatalError;
+      }
+      if (outcome.permissionDenied) {
+        captureAuthenticatedEvent(
+          "desktop_file_bridge_probe_failed",
+          outcome.eventProps,
+        );
+        return true;
+      }
+      if (outcome.stopRetrying) break;
+    }
+    if (lastFailureEvent && !this.isStoppingOrStopped) {
+      captureAuthenticatedEvent(
+        "desktop_file_bridge_probe_failed",
+        lastFailureEvent,
+      );
     }
     return false;
   }
 
-  private async probeFileBridgeOnce(timeoutMs: number): Promise<boolean> {
+  private async probeFileBridgeOnce(timeoutMs: number): Promise<
+    | { ok: true }
+    | {
+        ok: false;
+        permissionDenied: boolean;
+        stopRetrying: boolean;
+        eventProps: Record<string, unknown>;
+        fatalError?: unknown;
+      }
+  > {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       // A read-only directory stat checks the transport without creating files
@@ -3679,7 +4643,7 @@ export class DesktopSandboxBridge {
           "Invalid desktop file probe response",
         );
       }
-      return true;
+      return { ok: true };
     } catch (error) {
       // A filesystem permission error proves the handler responded. Keep native
       // handling so an access denial cannot silently select a different adapter.
@@ -3688,20 +4652,35 @@ export class DesktopSandboxBridge {
         /permission denied|access denied|operation not permitted|forbidden/i.test(
           message,
         );
-      captureAuthenticatedEvent("desktop_file_bridge_probe_failed", {
+      const fileFailure = getDesktopFileFailure(error);
+      const eventProps = {
         transport:
           this.nativeFileIpcAvailable === false ? "legacy_http" : "native_ipc",
         reason: permissionDenied ? "permission_denied" : "unavailable",
         native_failure: this.nativeFileIpcFailure,
-        file_failure: getDesktopFileFailure(error),
+        file_failure: fileFailure,
         native_app_version: this.nativeAppVersion,
         native_platform: this.nativePlatform,
-      });
+      };
       // A native ACL rejection cannot recover through relay retries. Do not
       // register a connected computer that every subsequent Agent will reject,
       // or bypass the denial through the HTTP/command adapters.
-      if (getDesktopFileFailure(error) === "native_ipc_denied") throw error;
-      return permissionDenied;
+      if (fileFailure === "native_ipc_denied") {
+        return {
+          ok: false,
+          permissionDenied: false,
+          stopRetrying: true,
+          eventProps,
+          fatalError: error,
+        };
+      }
+      const aclDenied = /not allowed(?: by acl)?/i.test(message);
+      return {
+        ok: false,
+        permissionDenied,
+        stopRetrying: aclDenied,
+        eventProps,
+      };
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -3744,7 +4723,10 @@ export class DesktopSandboxBridge {
             "desktop_file_request",
             { request },
             {},
-            {},
+            // Outside the signed message; older binaries ignore it.
+            requestType === "file_stat"
+              ? { includeFileStatErrorKind: true }
+              : {},
             trace,
           );
         } else if (usesPublishedLegacyDesktopCommands(this.nativeAppVersion)) {
@@ -3890,7 +4872,7 @@ export class DesktopSandboxBridge {
 
     return {
       path,
-      sizeBytes: new TextEncoder().encode(content).byteLength,
+      sizeBytes: textEncoder.encode(content).byteLength,
       totalLines: this.countLines(content),
       content: selectedContent,
       startLine: range?.[0] ?? 1,
@@ -4228,19 +5210,21 @@ export class DesktopSandboxBridge {
         // The Desktop socket can reconnect before the worker. With broker
         // history disabled, flushing in that gap loses output despite publish
         // succeeding. Keep recovery bounded by the existing delivery deadline.
-        if (
+        const checkedReceiver =
           (recoveryState.failureReported ||
             this.successfulRelayConnections !==
               recoveryState.initialRelayGeneration) &&
-          this.operationRouter &&
-          !(await this.operationRouter
-            .hasCommandReceiver(commandId)
-            .catch((error: unknown) => {
+          Boolean(this.operationRouter);
+        if (
+          checkedReceiver &&
+          !(await this.operationRouter!.hasCommandReceiver(commandId).catch(
+            (error: unknown) => {
               if (classifyDesktopStreamPublishFailure(error)) throw error;
               // An inconclusive lookup is never proof of a receiver. Retain
               // output and retry within the same bounded delivery window.
               return false;
-            }))
+            },
+          ))
         ) {
           throw {
             code: errorCodes.timeout,
@@ -4248,6 +5232,12 @@ export class DesktopSandboxBridge {
           };
         }
         if (!canPublish()) return;
+        if (checkedReceiver && Date.now() >= recoveryDeadlineAt) {
+          throw {
+            code: errorCodes.timeout,
+            message: "Command delivery deadline expired",
+          };
+        }
         await this.forwardChunk(commandId, chunk, sequence);
         if (!canPublish()) return;
         recoveryState.publishedChunks += 1;
@@ -4463,6 +5453,7 @@ export class DesktopSandboxBridge {
     const { sessionId, command, cols, rows, cwd, env } = msg;
     const router = this.operationRouter;
     const subscription = this.subscription;
+    let cleanupChannel: (() => void) | undefined;
 
     try {
       const { invoke, Channel } = await import("@tauri-apps/api/core");
@@ -4472,14 +5463,38 @@ export class DesktopSandboxBridge {
       const pendingChunks: string[] = [];
       let pendingBytes = 0;
       let failed = false;
+      let channelCleanedUp = false;
+      // Debounce buffer for PTY output - accumulate chunks before publishing
+      // to reduce RPC overhead from node-pty's per-character callbacks.
+      const PTY_DEBOUNCE_MS = 8;
+      let ptyBuffer = "";
+      let ptyDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const releaseChannel = () => {
+        if (ptyDebounceTimer) {
+          clearTimeout(ptyDebounceTimer);
+          ptyDebounceTimer = null;
+        }
+        if (channelCleanedUp) return;
+        channelCleanedUp = true;
+        if (this.activePtyChannels.get(sessionId) === releaseChannel) {
+          this.activePtyChannels.delete(sessionId);
+        }
+        try {
+          (
+            channel as unknown as { cleanupCallback?: () => void }
+          ).cleanupCallback?.();
+        } catch {
+          // Channel cleanup must never affect PTY teardown.
+        }
+      };
+      cleanupChannel = releaseChannel;
       const failOutput = () => {
         if (failed) return;
         failed = true;
         pendingChunks.length = 0;
         pendingBytes = 0;
         ptyBuffer = "";
-        if (ptyDebounceTimer) clearTimeout(ptyDebounceTimer);
-        ptyDebounceTimer = null;
+        releaseChannel();
         router?.failOutput({ sessionId }, (value) =>
           subscription!.publish(value),
         );
@@ -4496,12 +5511,6 @@ export class DesktopSandboxBridge {
             );
         });
       };
-
-      // Debounce buffer for PTY output - accumulate chunks before publishing
-      // to reduce RPC overhead from node-pty's per-character callbacks.
-      const PTY_DEBOUNCE_MS = 8;
-      let ptyBuffer = "";
-      let ptyDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
       const flushPtyBuffer = () => {
         if (ptyBuffer) {
@@ -4524,34 +5533,38 @@ export class DesktopSandboxBridge {
           return;
         // The Tauri PTY backend sends raw output strings and a final JSON
         // exit sentinel: {"type":"exit","exitCode":N,"sessionId":"..."}.
-        // We require ALL three sentinel fields before treating a chunk as an
-        // exit — otherwise a program that legitimately prints
-        // `{"type":"exit",...}` would be swallowed and never reach pty_data.
-        try {
-          const parsed = JSON.parse(chunk) as {
-            type?: unknown;
-            exitCode?: unknown;
-            sessionId?: unknown;
-          };
-          if (
-            parsed.type === "exit" &&
-            parsed.sessionId === sessionId &&
-            typeof parsed.exitCode === "number"
-          ) {
-            // Flush any buffered data before exit
-            if (ptyDebounceTimer) {
-              clearTimeout(ptyDebounceTimer);
-              flushPtyBuffer();
+        // Fast-check before JSON.parse so raw terminal output never throws on
+        // every chunk, and require ALL three sentinel fields before treating a
+        // chunk as an exit.
+        if (chunk.charCodeAt(0) === 123 && chunk.includes('"type":"exit"')) {
+          try {
+            const parsed = JSON.parse(chunk) as {
+              type?: unknown;
+              exitCode?: unknown;
+              sessionId?: unknown;
+            };
+            if (
+              parsed.type === "exit" &&
+              parsed.sessionId === sessionId &&
+              typeof parsed.exitCode === "number"
+            ) {
+              // Flush any buffered data before exit
+              if (ptyDebounceTimer) {
+                clearTimeout(ptyDebounceTimer);
+                flushPtyBuffer();
+              }
+              this.activePtySessions.delete(sessionId);
+              releaseChannel();
+              enqueuePublish({
+                type: "pty_exit",
+                sessionId,
+                exitCode: parsed.exitCode,
+              });
+              return;
             }
-            enqueuePublish({
-              type: "pty_exit",
-              sessionId,
-              exitCode: parsed.exitCode,
-            });
-            return;
+          } catch {
+            // Not JSON — regular PTY output
           }
-        } catch {
-          // Not JSON — regular PTY output
         }
 
         // Accumulate chunks and debounce publish
@@ -4572,7 +5585,7 @@ export class DesktopSandboxBridge {
         )
           return;
         if (!ready) {
-          const bytes = new TextEncoder().encode(chunk).byteLength;
+          const bytes = textEncoder.encode(chunk).byteLength;
           if (
             pendingChunks.length >= RELAY_QUEUE_MAX_MESSAGES ||
             pendingBytes + bytes > RELAY_QUEUE_MAX_BYTES
@@ -4606,10 +5619,16 @@ export class DesktopSandboxBridge {
       if (
         failed ||
         this.isStoppingOrStopped ||
-        this.operationRouter !== router
+        this.operationRouter !== router ||
+        this.killedPtySessions.has(sessionId)
       ) {
+        this.killedPtySessions.delete(sessionId);
         // Creation may have registered the process after the first kill attempt.
-        await invoke("execute_pty_kill", { sessionId });
+        try {
+          await invoke("execute_pty_kill", { sessionId });
+        } finally {
+          releaseChannel();
+        }
         return;
       }
 
@@ -4617,10 +5636,15 @@ export class DesktopSandboxBridge {
       // the child didn't expose a pid. Reject that case explicitly so the
       // server doesn't get a pty_ready with a bogus pid cast.
       if (typeof result.pid !== "number") {
+        await invoke("execute_pty_kill", { sessionId }).catch(() => {});
+        releaseChannel();
         throw new Error(
           `execute_pty_create returned no pid for sessionId=${sessionId}`,
         );
       }
+
+      this.activePtySessions.add(sessionId);
+      this.activePtyChannels.set(sessionId, releaseChannel);
 
       // Native output can arrive before invoke resolves. Announce readiness
       // first: an early exit otherwise closes the route before pty_ready.
@@ -4634,6 +5658,7 @@ export class DesktopSandboxBridge {
       pendingChunks.length = 0;
       pendingBytes = 0;
     } catch (err) {
+      cleanupChannel?.();
       // The failure path never reaches the channel.onmessage listener, so
       // no pty_data was queued for this session — publishResult direct is
       // safe here. (enqueuePublish is also out of scope in this catch.)
@@ -4648,7 +5673,6 @@ export class DesktopSandboxBridge {
   private async handlePtyInput(msg: PtyInputMessage): Promise<void> {
     const { sessionId, data } = msg;
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
       await this.invokeAuthorizedDesktopOperation(
         msg,
         "execute_authorized_pty_input",
@@ -4697,7 +5721,6 @@ export class DesktopSandboxBridge {
   private async handlePtyResize(msg: PtyResizeMessage): Promise<void> {
     const { sessionId, cols, rows } = msg;
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
       await this.invokeAuthorizedDesktopOperation(
         msg,
         "execute_authorized_pty_resize",
@@ -4714,14 +5737,22 @@ export class DesktopSandboxBridge {
 
   private async handlePtyKill(msg: PtyKillMessage): Promise<void> {
     const { sessionId } = msg;
+    const isLiveSession = this.activePtySessions.has(sessionId);
+    if (!isLiveSession) {
+      // Track pending-create tombstones separately from live PTYs so a kill
+      // racing with execute_pty_create still cleans up after spawn.
+      this.recordPendingPtyKillTombstone(sessionId);
+    }
     try {
-      const { invoke } = await import("@tauri-apps/api/core");
       await this.invokeAuthorizedDesktopOperation(
         msg,
         "execute_authorized_pty_kill",
         "execute_pty_kill",
         { sessionId },
       );
+      // Only stop tracking a live PTY after native kill succeeds (or on
+      // pty_exit), so bridge teardown still stops it if kill auth fails.
+      this.activePtySessions.delete(sessionId);
     } catch (err) {
       const message =
         err instanceof Error
@@ -4741,12 +5772,32 @@ export class DesktopSandboxBridge {
     }
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Ends this bridge. `pageUnloading` is for a page that is going away (a
+   * reload, a navigation, or a window closing): its run ends as a departure
+   * the same launch's next page may continue, not as an intentional stop.
+   */
+  async stop({
+    pageUnloading = false,
+    awaitDisconnect = false,
+  }: {
+    pageUnloading?: boolean;
+    awaitDisconnect?: boolean;
+  } = {}): Promise<void> {
     this.startupGeneration += 1;
     this.commandOutputStopSource = "bridge_stop";
     this.isStoppingOrStopped = true;
+    this.offlinePaused = false;
+    this.wakeReconnectInProgress = false;
+    this.tokenIssuedAtMs = null;
+    this.tokenClearedForRefresh = false;
+    this.tokenRefreshSeq = 0;
+    this.clearClientOnlineTokenListener();
     this.registrationAuthWait?.abort();
     this.registrationAuthWait = null;
+    this.abortTokenAuthHolds();
+    this.killTrackedPtySessions();
+    this.cleanupActiveCommandChannels();
     for (const stream of this.acknowledgedOutputs.values()) stream.stop();
     this.ackTelemetry.dispose();
     this.acknowledgedOutputs.clear();
@@ -4782,7 +5833,12 @@ export class DesktopSandboxBridge {
         try {
           await Promise.race([
             subscription
-              .publish({ type: DESKTOP_SESSION_ENDED, connectionId })
+              .publish({
+                type: pageUnloading
+                  ? DESKTOP_PAGE_UNLOADED
+                  : DESKTOP_SESSION_ENDED,
+                connectionId,
+              })
               .catch(() => {}),
             new Promise<void>((resolve) => {
               timer = setTimeout(resolve, SESSION_ENDED_PUBLISH_TIMEOUT_MS);
@@ -4800,6 +5856,16 @@ export class DesktopSandboxBridge {
       } catch (error) {
         console.warn("[DesktopSandboxBridge] Failed to unsubscribe:", error);
       }
+      if (client) {
+        try {
+          client.removeSubscription(subscription);
+        } catch (error) {
+          console.warn(
+            "[DesktopSandboxBridge] Failed to remove subscription:",
+            error,
+          );
+        }
+      }
       if (this.subscription === subscription) this.subscription = null;
     }
 
@@ -4812,15 +5878,26 @@ export class DesktopSandboxBridge {
           error,
         );
       }
+      try {
+        client.removeAllListeners();
+      } catch {
+        // already cleaned up
+      }
       if (this.client === client) this.client = null;
     }
 
     // Convex queues mutations while offline. Local cleanup and recovery must
     // never wait for that network request to settle.
     if (connectionId) {
-      void this.config.disconnectDesktop({ connectionId }).catch((error) => {
-        console.warn("[DesktopSandboxBridge] Failed to disconnect:", error);
-      });
+      const disconnected = this.config
+        .disconnectDesktop({ connectionId })
+        .catch((error) => {
+          console.warn("[DesktopSandboxBridge] Failed to disconnect:", error);
+        });
+      // A sign-out navigates once this resolves, and Convex asks the user to
+      // confirm leaving while a mutation is still in flight. The sign-out
+      // bounds this wait, so an offline mutation cannot hold it.
+      if (awaitDisconnect) await disconnected;
     }
   }
 }

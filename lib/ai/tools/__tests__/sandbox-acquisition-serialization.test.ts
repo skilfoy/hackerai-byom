@@ -100,7 +100,13 @@ import {
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
 } from "@/lib/posthog/server";
-import { E2B_COST_PER_MS } from "../utils/e2b-cost";
+import { e2bCostPerMs } from "../utils/e2b-cost";
+import {
+  CLOUD_WORKSPACE_SIZES,
+  rememberE2BSandboxBilledResources,
+} from "../utils/e2b-workspace-size";
+
+const E2B_COST_PER_MS = e2bCostPerMs(CLOUD_WORKSPACE_SIZES.standard);
 
 describe("sandbox acquisition serialization", () => {
   beforeEach(() => {
@@ -114,6 +120,33 @@ describe("sandbox acquisition serialization", () => {
 
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it("exposes compose_bounty_report only to Agent runs whose flag is on", () => {
+    const toolsFor = (
+      mode: "agent" | "ask",
+      policy: { findingBountyReportToolsEnabled?: boolean },
+    ) => {
+      const args: Parameters<typeof createTools> = [
+        "user-1",
+        "chat-1",
+        {} as never,
+        mode,
+        {} as never,
+      ];
+      args[22] = policy;
+      return Object.keys(createTools(...args).tools);
+    };
+    expect(toolsFor("agent", {})).not.toContain("compose_bounty_report");
+    expect(
+      toolsFor("agent", { findingBountyReportToolsEnabled: false }),
+    ).not.toContain("compose_bounty_report");
+    expect(
+      toolsFor("ask", { findingBountyReportToolsEnabled: true }),
+    ).not.toContain("compose_bounty_report");
+    expect(
+      toolsFor("agent", { findingBountyReportToolsEnabled: true }),
+    ).toContain("compose_bounty_report");
   });
 
   it("gives only opted-in runs one preview URL resolver across tool rebuilds", () => {
@@ -134,7 +167,7 @@ describe("sandbox acquisition serialization", () => {
     const run = createTools(...args);
     const resolver = lastResolver();
     expect(resolver).toBeDefined();
-    run.getToolsForModel("model-kimi-k3");
+    run.getToolsForModel("model-grok-4.6-bedrock");
     expect(lastResolver()).toBe(resolver);
     expect(run.renewFileViewPreviewImageUrls).toBe(
       resolver!.renewProviderMessages,
@@ -536,6 +569,45 @@ describe("sandbox acquisition serialization", () => {
     });
   });
 
+  it("charges each reconnected workspace client at its own size", async () => {
+    jest.useFakeTimers();
+    mockIsE2BSandbox.mockImplementation(
+      (sandbox: { provider?: string } | null) => sandbox?.provider === "e2b",
+    );
+    const { getSandboxSessionUsage } = createTools(
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+      undefined,
+      true,
+      undefined,
+      "e2b",
+      "service-key",
+    );
+    const standard = { provider: "e2b", sandboxId: "e2b-1" };
+    const performance = { provider: "e2b", sandboxId: "e2b-1" };
+    rememberE2BSandboxBilledResources(standard, CLOUD_WORKSPACE_SIZES.standard);
+    rememberE2BSandboxBilledResources(
+      performance,
+      CLOUD_WORKSPACE_SIZES.performance,
+    );
+
+    mockTrackSandboxUsage?.(standard);
+    jest.advanceTimersByTime(2_000);
+    mockTrackSandboxUsage?.(performance);
+    jest.advanceTimersByTime(3_000);
+
+    const usage = await getSandboxSessionUsage();
+    expect(usage.e2bRuntimeMs).toBe(5_000);
+    expect(usage.e2bCostDollars).toBeCloseTo(
+      2_000 * E2B_COST_PER_MS +
+        3_000 * e2bCostPerMs(CLOUD_WORKSPACE_SIZES.performance),
+      12,
+    );
+  });
+
   it("stops cloud runtime billing while a non-cloud sandbox is active", async () => {
     jest.useFakeTimers();
     mockIsE2BSandbox.mockImplementation(
@@ -566,5 +638,201 @@ describe("sandbox acquisition serialization", () => {
       e2bRuntimeMs: 4_000,
       e2bCostDollars: E2B_COST_PER_MS * 4_000,
     });
+  });
+
+  it("omits the login-save handler when allowSavedLoginSaves is false while keeping loadSavedLogins", async () => {
+    const { BrowserSessions } =
+      require("../utils/browser-sessions") as typeof import("../utils/browser-sessions");
+    const { SavedLoginRedactor } =
+      require("@/lib/saved-logins/shared/redactor") as typeof import("@/lib/saved-logins/shared/redactor");
+    const setHandlerSpy = jest.spyOn(
+      BrowserSessions.prototype,
+      "setLoginSaveHandler",
+    );
+    const load = jest.fn(async () => "loaded-context");
+    const savedLogins = {
+      redactor: new SavedLoginRedactor(),
+      saveFromHandoff: jest.fn(async () => "settled" as const),
+      load,
+    };
+    const e2bSandbox = { provider: "e2b", sandboxId: "e2b-sched" };
+    mockIsE2BSandbox.mockImplementation((s: unknown) => s === e2bSandbox);
+    mockGetSandboxWithFallbackGuard.mockResolvedValue({ sandbox: e2bSandbox });
+
+    try {
+      const scheduled = createTools(
+        "user-1",
+        "chat-1",
+        {} as never,
+        "agent",
+        {} as never,
+        undefined,
+        true,
+        undefined,
+        "e2b",
+        "service-key",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "run-scheduled",
+        undefined,
+        { savedLogins, allowSavedLoginSaves: false },
+      );
+      expect(setHandlerSpy).not.toHaveBeenCalled();
+      await expect(scheduled.loadSavedLogins()).resolves.toBe("loaded-context");
+      expect(load).toHaveBeenCalledTimes(1);
+
+      createTools(
+        "user-1",
+        "chat-1",
+        {} as never,
+        "agent",
+        {} as never,
+        undefined,
+        true,
+        undefined,
+        "e2b",
+        "service-key",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "run-interactive",
+        undefined,
+        { savedLogins, allowSavedLoginSaves: true },
+      );
+      expect(setHandlerSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      setHandlerSpy.mockRestore();
+    }
+  });
+
+  it("pauses the run lease heartbeat and releases E2B idle lease during waits, then restarts after resume", async () => {
+    const stopFirst = jest.fn(async () => {});
+    const stopSecond = jest.fn(async () => {});
+    mockStartLeaseHeartbeat
+      .mockReturnValueOnce({ stop: stopFirst })
+      .mockReturnValueOnce({ stop: stopSecond });
+    const e2bSandbox = { provider: "e2b", sandboxId: "e2b-wait" };
+    mockIsE2BSandbox.mockImplementation((s: unknown) => s === e2bSandbox);
+
+    const created = createTools(
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+      undefined,
+      true,
+      undefined,
+      "e2b",
+      "service-key",
+      undefined,
+      undefined,
+      "pro",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "run-wait",
+      undefined,
+      { keepE2BLeaseAliveForRun: true },
+    );
+
+    mockTrackSandboxUsage?.(e2bSandbox);
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    await created.suspendE2BSandboxLeaseForWait();
+    expect(stopFirst).toHaveBeenCalledTimes(1);
+    expect(mockReleaseIdleLease).toHaveBeenCalledWith(e2bSandbox);
+
+    // Nested wait does not restart the heartbeat prematurely when only one resumes.
+    await created.suspendE2BSandboxLeaseForWait();
+    created.resumeE2BSandboxLeaseAfterWait();
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    created.resumeE2BSandboxLeaseAfterWait();
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(2);
+
+    await created.stopE2BSandboxRunLeaseHeartbeat();
+    expect(stopSecond).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a late-published E2B client during a wait and joins an in-flight suspension heartbeat stop at run end", async () => {
+    let resolveStop!: () => void;
+    const stopPromise = new Promise<void>((resolve) => {
+      resolveStop = resolve;
+    });
+    const stopFirst = jest.fn(() => stopPromise);
+    mockStartLeaseHeartbeat.mockReturnValueOnce({ stop: stopFirst });
+    const firstSandbox = { provider: "e2b", sandboxId: "e2b-first" };
+    const lateSandbox = { provider: "e2b", sandboxId: "e2b-late" };
+    mockIsE2BSandbox.mockImplementation(
+      (s: unknown) => s === firstSandbox || s === lateSandbox,
+    );
+
+    const created = createTools(
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+      undefined,
+      true,
+      undefined,
+      "e2b",
+      "service-key",
+      undefined,
+      undefined,
+      "pro",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "run-wait-race",
+      undefined,
+      { keepE2BLeaseAliveForRun: true },
+    );
+
+    mockTrackSandboxUsage?.(firstSandbox);
+    const suspendPromise = created.suspendE2BSandboxLeaseForWait();
+
+    // A late client published while suspended must get its idle lease shortened immediately.
+    mockTrackSandboxUsage?.(lateSandbox);
+    expect(mockReleaseIdleLease).toHaveBeenCalledWith(lateSandbox);
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    // Run-end stop must wait for the in-flight suspension heartbeat stop before returning.
+    let runEndStopped = false;
+    const runEndStopPromise = created
+      .stopE2BSandboxRunLeaseHeartbeat()
+      .then(() => {
+        runEndStopped = true;
+      });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(runEndStopped).toBe(false);
+
+    resolveStop();
+    await Promise.all([suspendPromise, runEndStopPromise]);
+    expect(runEndStopped).toBe(true);
   });
 });

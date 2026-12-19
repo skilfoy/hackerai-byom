@@ -13,6 +13,7 @@ import {
   getVisibleSharedChatByShareId,
   listVisibleSharedMessages,
   serializeSharedChat,
+  sharedMessageContent,
   sharedChatValidator,
   sharedMessageValidator,
   type VisibleSharedChat,
@@ -296,13 +297,29 @@ export const getUserSharedChats = query({
     }
     await assertUserCanAccessChatHistory(ctx, identity.subject);
 
-    const chats = await ctx.db
-      .query("chats")
-      .withIndex("by_user_and_updated", (q) =>
-        q.eq("user_id", identity.subject),
-      )
-      .order("desc")
-      .collect();
+    // Query both positive share dates and legacy negative share dates via
+    // by_user_and_share_date so unshared (undefined) and zero-dated rows are
+    // skipped while legacy negative-date shares remain visible and revocable.
+    const [positiveChats, negativeChats] = await Promise.all([
+      ctx.db
+        .query("chats")
+        .withIndex("by_user_and_share_date", (q) =>
+          q.eq("user_id", identity.subject).gt("share_date", 0),
+        )
+        .order("desc")
+        .collect(),
+      ctx.db
+        .query("chats")
+        .withIndex("by_user_and_share_date", (q) =>
+          q
+            .eq("user_id", identity.subject)
+            .gte("share_date", Number.NEGATIVE_INFINITY)
+            .lt("share_date", 0),
+        )
+        .order("desc")
+        .collect(),
+    ]);
+    const chats = [...positiveChats, ...negativeChats];
 
     return chats
       .filter((chat) => chat.share_id && chat.share_date)
@@ -404,7 +421,7 @@ export const forkSharedChat = mutation({
         user_id: identity.subject,
         role: msg.role,
         parts: sanitizedParts,
-        content: msg.content,
+        content: sharedMessageContent(msg.content),
         source_message_id: msg.id,
         update_time: Date.now(),
         model: msg.model,
@@ -435,15 +452,18 @@ export const unshareAllChats = mutation({
     }
     await assertUserCanAccessChatHistory(ctx, identity.subject);
 
-    const sharedChats = await ctx.db
+    // Read across all of the user's chats via by_user_and_share_date (without a
+    // > 0 bound) so legacy rows with negative, zero, or missing share_date are
+    // also cleared when revoking every shared link.
+    const userChats = await ctx.db
       .query("chats")
-      .withIndex("by_user_and_updated", (q) =>
+      .withIndex("by_user_and_share_date", (q) =>
         q.eq("user_id", identity.subject),
       )
       .collect();
 
-    const updates = sharedChats
-      .filter((chat) => chat.share_id)
+    const updates = userChats
+      .filter((chat) => Boolean(chat.share_id) || chat.share_date !== undefined)
       .map((chat) =>
         ctx.db.patch(chat._id, {
           share_id: undefined,

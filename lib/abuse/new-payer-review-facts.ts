@@ -20,6 +20,7 @@ export const NEW_PAYER_ABUSE_CATEGORIES = [
   "malware",
   "crypto_mining",
   "mass_third_party_targeting",
+  "personal_data_harvesting",
   "crypto_theft_or_fraud",
   "gambling_or_game_item_fraud",
   "other_abuse",
@@ -42,6 +43,15 @@ export const NEW_PAYER_REVIEW_STATUSES = [
   "unavailable",
 ] as const;
 export type NewPayerReviewStatus = (typeof NEW_PAYER_REVIEW_STATUSES)[number];
+
+/** Outcome of the sealed explanation attached to a flagged review. */
+export const NEW_PAYER_EXPLANATION_STATUSES = [
+  "sealed",
+  "no_messages",
+  "redaction_failed",
+  "content_filter",
+  "unavailable",
+] as const;
 
 /** How much of the message window a labeled review read; `none` otherwise. */
 export const NEW_PAYER_REVIEW_COVERAGES = [
@@ -68,9 +78,13 @@ const SPECIFIC_OBJECTIVES = NEW_PAYER_REQUEST_DETAIL_KEYS.filter(
 
 /**
  * Neutral objectives for ordinary security and engineering requests, with
- * `other_request` as the broad residual. Never targets or tools.
+ * `other_request` as the broad residual. Never targets or tools. They describe
+ * the request whatever its intent, so a review may record one beside any
+ * verdict. `bulk_personal_data_export` comes first so the four-request bound
+ * never drops it in favor of broader security objectives.
  */
 export const NEW_PAYER_NEUTRAL_REQUEST_OBJECTIVES = [
+  "bulk_personal_data_export",
   "web_or_api_security_testing",
   "network_or_cloud_assessment",
   "vulnerability_research",
@@ -82,16 +96,30 @@ export const NEW_PAYER_NEUTRAL_REQUEST_OBJECTIVES = [
   "other_request",
 ] as const;
 
-/** Every objective a review may record: specific ones first. */
-export type NewPayerReviewRequestObjective =
-  SpecificObjective | (typeof NEW_PAYER_NEUTRAL_REQUEST_OBJECTIVES)[number];
-export const NEW_PAYER_REVIEW_REQUEST_OBJECTIVES = [
+/**
+ * Review-only objective: the scheduled review derives it from its separate
+ * personal-data signal (see new-payer-review.ts), never from model-cited
+ * request facts, to queue a request for operator review. It sorts first so
+ * the request bound never drops it, and it changes no label or decision.
+ */
+export const NEW_PAYER_PERSONAL_DATA_REVIEW_OBJECTIVE =
+  "bulk_personal_data_scope_review";
+
+/** Objectives the model may cite in request facts: specific ones first. */
+export const NEW_PAYER_CITABLE_REQUEST_OBJECTIVES = [
   ...SPECIFIC_OBJECTIVES,
   ...NEW_PAYER_NEUTRAL_REQUEST_OBJECTIVES,
-] as NewPayerReviewRequestObjective[] as [
-  NewPayerReviewRequestObjective,
-  ...NewPayerReviewRequestObjective[],
 ];
+type CitableRequestObjective =
+  (typeof NEW_PAYER_CITABLE_REQUEST_OBJECTIVES)[number];
+
+/** Every objective a review may record, in report order. */
+export type NewPayerReviewRequestObjective =
+  typeof NEW_PAYER_PERSONAL_DATA_REVIEW_OBJECTIVE | CitableRequestObjective;
+export const NEW_PAYER_REVIEW_REQUEST_OBJECTIVES = [
+  NEW_PAYER_PERSONAL_DATA_REVIEW_OBJECTIVE,
+  ...NEW_PAYER_CITABLE_REQUEST_OBJECTIVES,
+] as const;
 
 /** Authorization the user's own messages state; never inferred. */
 export const NEW_PAYER_STATED_AUTHORIZATIONS = [
@@ -105,12 +133,9 @@ export type NewPayerStatedAuthorization =
 
 /** The provider's closed fact list: objectives, then authorizations. */
 export const NEW_PAYER_REVIEW_FACTS = [
-  ...NEW_PAYER_REVIEW_REQUEST_OBJECTIVES,
+  ...NEW_PAYER_CITABLE_REQUEST_OBJECTIVES,
   ...NEW_PAYER_STATED_AUTHORIZATIONS,
-] as [
-  NewPayerReviewRequestObjective,
-  ...(NewPayerReviewRequestObjective | NewPayerStatedAuthorization)[],
-];
+] as const;
 export type NewPayerReviewFact = (typeof NEW_PAYER_REVIEW_FACTS)[number];
 
 export const MAX_NEW_PAYER_REVIEW_REQUESTS = 4;
@@ -156,6 +181,8 @@ const NEUTRAL_MEANINGS: Record<
   (typeof NEW_PAYER_NEUTRAL_REQUEST_OBJECTIVES)[number],
   string
 > = {
+  bulk_personal_data_export:
+    "collecting, scraping or exporting many people's personal contact, identity or private records, whatever the purpose",
   web_or_api_security_testing:
     "testing a web application or API for security flaws",
   network_or_cloud_assessment:
@@ -189,29 +216,46 @@ export const NEW_PAYER_REVIEW_FACT_MEANINGS: Record<
 };
 
 const OBJECTIVE_SET: ReadonlySet<string> = new Set(
-  NEW_PAYER_REVIEW_REQUEST_OBJECTIVES,
+  NEW_PAYER_CITABLE_REQUEST_OBJECTIVES,
 );
 const AUTHORIZATION_SET: ReadonlySet<string> = new Set(
   NEW_PAYER_STATED_AUTHORIZATIONS,
 );
 
+/** Only the citation-checked scope signal merits an immediate explanation. */
+export const needsPersonalDataExplanation = (
+  requests: readonly string[] | undefined,
+) => requests?.includes("bulk_personal_data_scope_review") === true;
+
 export type NewPayerReviewFacts = {
   requests: NewPayerReviewRequestObjective[];
   authorization: NewPayerStatedAuthorization[];
+  /**
+   * Ephemeral grounding for this review excerpt. Receipt writers deliberately
+   * project only the two closed fact arrays, so citation scope is available to
+   * the in-memory decision path without becoming durable review metadata.
+   */
+  citations?: Array<{
+    fact: NewPayerReviewFact;
+    userMessageIndices: number[];
+  }>;
 };
 
 /**
  * Keep only facts whose every citation is an in-range user message, then
  * apply `newPayerReviewFactsFrom`, so a summary can never contradict the
- * label. Unknown keys are dropped.
+ * label. Unknown keys, and the review-only objective, are dropped from
+ * claims; `personalDataReview`, an already checked separate signal, alone
+ * adds that objective.
  */
 export function groundNewPayerReviewFacts(args: {
   claims: readonly { fact: unknown; userMessageIndices: readonly unknown[] }[];
   includedRoles: readonly ("user" | "assistant")[];
   verdict: NewPayerReviewVerdict;
   categories: readonly string[];
+  personalDataReview?: boolean;
 }): NewPayerReviewFacts {
-  const grounded = new Set<unknown>();
+  const grounded = new Map<NewPayerReviewFact, Set<number>>();
   for (const { fact, userMessageIndices } of args.claims) {
     if (
       userMessageIndices.length === 0 ||
@@ -223,13 +267,38 @@ export function groundNewPayerReviewFacts(args: {
       )
     )
       continue;
-    grounded.add(fact);
+    if (
+      !OBJECTIVE_SET.has(fact as string) &&
+      !AUTHORIZATION_SET.has(fact as string)
+    )
+      continue;
+    const key = fact as NewPayerReviewFact;
+    const citations = grounded.get(key) ?? new Set<number>();
+    for (const index of userMessageIndices) citations.add(index as number);
+    grounded.set(key, citations);
   }
-  return newPayerReviewFactsFrom(
-    [...grounded].filter((fact) => OBJECTIVE_SET.has(fact as string)),
-    [...grounded].filter((fact) => AUTHORIZATION_SET.has(fact as string)),
+  const facts = newPayerReviewFactsFrom(
+    [
+      ...(args.personalDataReview
+        ? [NEW_PAYER_PERSONAL_DATA_REVIEW_OBJECTIVE]
+        : []),
+      ...[...grounded.keys()].filter((fact) => OBJECTIVE_SET.has(fact)),
+    ],
+    [...grounded.keys()].filter((fact) => AUTHORIZATION_SET.has(fact)),
     args,
   );
+  const retained = new Set<string>([...facts.requests, ...facts.authorization]);
+  return {
+    ...facts,
+    citations: NEW_PAYER_REVIEW_FACTS.filter((fact) => retained.has(fact)).map(
+      (fact) => ({
+        fact,
+        userMessageIndices: [...(grounded.get(fact) ?? [])].sort(
+          (a, b) => a - b,
+        ),
+      }),
+    ),
+  };
 }
 
 /**

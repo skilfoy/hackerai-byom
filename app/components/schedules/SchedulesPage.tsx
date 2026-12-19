@@ -1,10 +1,18 @@
 "use client";
 
 import Link from "next/link";
-import { CalendarClock, ChevronDown, MoreHorizontal, Plus } from "lucide-react";
+import { useRouter } from "next/navigation";
+import {
+  CalendarClock,
+  ChevronDown,
+  MoreHorizontal,
+  PanelLeft,
+  Plus,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { useGlobalState } from "@/app/contexts/GlobalState";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -28,17 +36,14 @@ import {
   SCHEDULE_EVENT,
   scheduleEventProperties,
 } from "@/lib/schedules/telemetry";
-import {
-  describeTiming,
-  formatNextRun,
-  type ScheduleDefinition,
-} from "@/lib/schedules/recurrence";
+import { describeTiming, formatNextRun } from "@/lib/schedules/recurrence";
 import {
   useFindingReports,
   useFindingReportRun,
   updateFindingReport,
   type ReportSchedule,
   type ReportRun,
+  type ScheduleDraft,
 } from "@/app/hooks/useFindingReports";
 import { ScheduleEditor } from "./ScheduleEditor";
 
@@ -141,6 +146,12 @@ function ScheduleRow({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <h2 className="break-words text-sm font-semibold">{schedule.name}</h2>
+          {schedule.prompt !== undefined && (
+            <p className="line-clamp-2 break-words text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">Agent task</span> ·{" "}
+              {schedule.prompt}
+            </p>
+          )}
           <p className="text-xs text-muted-foreground">
             {archived
               ? "Archived"
@@ -215,7 +226,9 @@ function ScheduleRow({
         <div className="mt-3 divide-y divide-border border-t border-border">
           {schedule.runs.map((run) => (
             <div key={run.at}>
-              {run.status === "completed" ? (
+              {run.status === "completed" &&
+              schedule.findingId === undefined &&
+              schedule.prompt === undefined ? (
                 <>
                   <button
                     className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 py-2 text-left text-xs"
@@ -240,7 +253,15 @@ function ScheduleRow({
               ) : (
                 <p className="py-2 text-xs text-muted-foreground">
                   {formatNextRun(run.at, { timeZone: timezone })} ·{" "}
-                  {run.status === "failed" ? "Could not generate" : "Skipped"}
+                  {run.status === "completed"
+                    ? schedule.prompt !== undefined
+                      ? "Run started"
+                      : "Reminder posted"
+                    : run.status === "failed"
+                      ? schedule.prompt !== undefined
+                        ? "Could not start"
+                        : "Could not generate"
+                      : "Skipped"}
                 </p>
               )}
             </div>
@@ -253,11 +274,14 @@ function ScheduleRow({
 
 export function SchedulesPage() {
   const { data, error, mutate } = useFindingReports();
+  const loading = !data && !error;
   const [editor, setEditor] = useState<ReportSchedule | "new">();
   const [pending, setPending] = useState<string>();
   const [openReport, setOpenReport] = useState<{ id: string; at: number }>();
   const [confirmDelete, setConfirmDelete] = useState<ReportSchedule>();
   const viewed = useRef(false);
+  const router = useRouter();
+  const { setChatSidebarOpen } = useGlobalState();
 
   // Exposure: the sidebar also loads this data, so count only this page.
   useEffect(() => {
@@ -271,6 +295,7 @@ export function SchedulesPage() {
         outcome: "success",
         enabled: data.enabled,
         schedule_count: data.schedules.length,
+        agent_enabled: data.agentEnabled === true,
       }),
       dedupeKey: uuidv4(),
     });
@@ -294,9 +319,19 @@ export function SchedulesPage() {
   ) {
     setPending(schedule.id);
     try {
-      const result = await updateFindingReport(kind, schedule.id);
+      const result = await updateFindingReport(kind, schedule);
       await mutate();
       if (result.at) setOpenReport({ id: schedule.id, at: result.at });
+      const chatId = result.chatId;
+      if (chatId)
+        toast.success("Run started", {
+          action: {
+            label: "Open chat",
+            onClick: () => router.push(`/c/${encodeURIComponent(chatId)}`),
+          },
+        });
+      if (result.posted === false)
+        toast.info("This reminder's finding or task is no longer available.");
     } catch (issue) {
       toast.error(
         issue instanceof Error
@@ -308,7 +343,7 @@ export function SchedulesPage() {
     }
   }
 
-  async function save(definition: ScheduleDefinition) {
+  async function save(definition: ScheduleDraft) {
     await updateFindingReport(
       "save",
       editor === "new" ? undefined : editor?.id,
@@ -319,18 +354,44 @@ export function SchedulesPage() {
 
   return (
     <main className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="@container mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
         <header className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h1 className="text-xl font-semibold">Schedules</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Reports from your saved{" "}
-              <Link href="/findings" className="underline underline-offset-2">
-                Findings
-              </Link>
-              .
-            </p>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="-ml-2 shrink-0 md:hidden"
+                onClick={() => setChatSidebarOpen(true)}
+                aria-label="Open navigation"
+              >
+                <PanelLeft className="size-5" aria-hidden="true" />
+              </Button>
+              <h1 className="text-xl font-semibold">Schedules</h1>
+            </div>
+            {loading ? (
+              <div
+                aria-hidden="true"
+                className="mt-1 flex h-10 w-[29rem] max-w-full flex-col justify-center gap-2.5 @min-[29rem]:h-5"
+              >
+                <div className="h-2.5 w-full rounded bg-muted" />
+                <div className="h-2.5 w-1/3 rounded bg-muted @min-[29rem]:hidden" />
+              </div>
+            ) : (
+              <p className="mt-1 text-sm text-muted-foreground">
+                {data?.agentEnabled
+                  ? "Agent tasks that run on their own, and reports from your saved "
+                  : "Reports from your saved "}
+                <Link href="/findings" className="underline underline-offset-2">
+                  Findings
+                </Link>
+                .
+              </p>
+            )}
           </div>
+          {loading && (
+            <div aria-hidden="true" className="h-8 w-34 rounded-md bg-muted" />
+          )}
           {data?.enabled && (
             <Button size="sm" onClick={() => setEditor("new")}>
               <Plus /> New schedule
@@ -342,8 +403,23 @@ export function SchedulesPage() {
             Retry loading schedules
           </Button>
         )}
-        {!data && !error && (
-          <p className="text-sm text-muted-foreground">Loading schedules…</p>
+        {loading && (
+          <div role="status" className="flex flex-col gap-5">
+            {[0, 1].map((index) => (
+              <div
+                key={index}
+                aria-hidden="true"
+                className="flex flex-col items-start justify-between gap-3 rounded-xl border border-border px-4 py-3 @min-[32rem]:flex-row @min-[32rem]:items-center"
+              >
+                <div className="flex h-10 max-w-full flex-col justify-center gap-2">
+                  <div className="h-3 w-48 max-w-full rounded bg-muted" />
+                  <div className="h-2.5 w-16 rounded bg-muted" />
+                </div>
+                <div className="h-8 w-20 shrink-0 rounded-md bg-muted" />
+              </div>
+            ))}
+            <p className="sr-only">Loading schedules…</p>
+          </div>
         )}
         {data?.schedules.length === 0 && (
           <div className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border p-5 text-center">
@@ -353,6 +429,13 @@ export function SchedulesPage() {
                 ? "No schedules yet"
                 : "Schedules are unavailable for this account."}
             </p>
+            {data.agentEnabled && (
+              <p className="max-w-md text-xs text-muted-foreground">
+                Create one here, or ask the Agent in any chat: &ldquo;Every
+                Monday at 9, re-run recon on example.com and tell me what&apos;s
+                new.&rdquo;
+              </p>
+            )}
           </div>
         )}
         {data?.schedules.map((schedule) => (
@@ -378,6 +461,7 @@ export function SchedulesPage() {
       {editor && (
         <ScheduleEditor
           initial={editor === "new" ? undefined : editor}
+          agentEnabled={data?.agentEnabled === true}
           onClose={() => setEditor(undefined)}
           onSave={save}
         />

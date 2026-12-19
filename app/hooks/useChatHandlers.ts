@@ -1,5 +1,14 @@
 import { parseGoalCommand, goalResumeMessage } from "@/lib/goals/commands";
-import { useRef, RefObject, useEffect, useLayoutEffect, useState } from "react";
+import {
+  useCallback,
+  useRef,
+  RefObject,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 
 import { useMutation } from "convex/react";
 import { getConvexSize, type Value } from "convex/values";
@@ -10,8 +19,12 @@ import { cancelDesktopRunLocally } from "@/app/services/desktop-command-cancella
 import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import { shouldUseAgentLongForAgent } from "@/lib/chat/agent-routing";
+import { accountMayRequireTerms } from "@/lib/legal/terms-acceptance";
 import {
-  AGENT_CANCEL_ENDPOINT,
+  isUnavailableLocalAttachment,
+  QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE,
+} from "@/lib/chat/queued-message";
+import {
   AGENT_REPLY_ENDPOINT,
   AGENT_RESUME_ENDPOINT,
 } from "@/lib/api/agent-endpoints";
@@ -24,6 +37,8 @@ import { getPendingAgentLongRunStart } from "@/lib/chat/agent-long-transport";
 import {
   GoalSubmissionUnconfirmedError,
   isGoalWorkspaceSelectionRefusal,
+  RetestReminderRefusedError,
+  type AdmissionWording,
 } from "@/lib/chat/goal-submission";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import {
@@ -57,7 +72,7 @@ import {
   createFileMessagePartFromUploadedFile,
   getMaxFilesLimitForMode,
 } from "@/lib/utils/file-utils";
-import { hasRestageableLocalDesktopAttachments } from "@/lib/utils/local-attachment-messages";
+import { selectMinimalClientMessagesForRegenerate } from "@/lib/utils/local-attachment-messages";
 import { isPastedTextAttachmentAvailableInMode } from "@/lib/utils/pasted-text-attachments";
 import { sanitizeForConvexValue } from "@/lib/db/convex-value-sanitizer";
 import { reconcileSidebarContentAfterRegeneration } from "@/lib/utils/sidebar-utils";
@@ -74,14 +89,40 @@ import {
 import {
   captureAuthenticatedEvent,
   captureQueuedAuthenticatedEvent,
+  getPermittedAnalyticsScope,
 } from "@/lib/analytics/client";
+import {
+  readClosedConvexClientAuthState,
+  type ConvexClientAuthState,
+} from "@/lib/analytics/file-auth-diagnostics";
+import {
+  readClosedConvexAuthProviderState,
+  readConvexAuthProviderState,
+  type ConvexAuthProviderState,
+} from "@/lib/auth/convex-auth-diagnostics";
+import {
+  CHAT_EDIT_SAVE_REJECTED_EVENT,
+  projectChatEditSaveRejected,
+  readChatEditSaveRequestId,
+} from "@/lib/analytics/chat-persistence-check";
 import {
   prepareAgentCancellationTelemetry,
   type AgentCancellationAction,
 } from "@/lib/analytics/agent-cancellation";
 
 type StopCompactor =
-  typeof import("@/lib/chat/compaction/prune-tool-outputs").compactMessageForStorage;
+  typeof import("@/lib/chat/compaction/storage-compaction").compactMessageForStorage;
+
+// A prepared retest request is not a goal, so the admission-aware sender
+// gets this wording for failures that carry no server reason.
+const RETEST_ADMISSION_WORDING: AdmissionWording = {
+  busy: "Another request is starting in this task. Try again in a moment.",
+  failed: "Nothing was sent. Try again.",
+};
+const RETEST_SEND_UNCONFIRMED =
+  "The request may have been sent. Check this task before sending again.";
+const RETEST_SEND_UNAVAILABLE =
+  "This task cannot confirm a send right now. Nothing was sent.";
 
 type StopSnapshot = {
   parts: ChatMessage["parts"];
@@ -95,11 +136,24 @@ type StopSnapshot = {
   };
 };
 
+/** One Stop or edit save's dispatch-time auth, bound to its analytics scope. */
+type SaveAuthDispatch = {
+  scope: symbol;
+  mount: symbol;
+  convexAuth: ConvexClientAuthState;
+  providerState: ConvexAuthProviderState;
+};
+
 interface UseChatHandlersProps {
   goalState?: string;
   goalGeneration?: number;
   persistedTriggerRunId?: string;
   sendDisabledReason?: string;
+  /**
+   * Why the selected computer cannot run an Agent turn, even while the chat is
+   * in Ask, where `sendDisabledReason` leaves it out.
+   */
+  agentComputerSendDisabledReason?: string;
   pendingUserWait?: ActiveAgentUserWait | null;
   chatId: string;
   messages: ChatMessage[];
@@ -107,7 +161,29 @@ interface UseChatHandlersProps {
     message?: any,
     options?: { body?: any },
   ) => void | Promise<void>;
-  sendGoalMessage?: (message: any, options?: { body?: any }) => Promise<void>;
+  /**
+   * Resolves at admission rather than stream end: durable run admission for
+   * goals, HTTP OK for gate-eligible free Ask. Rejects when not admitted.
+   */
+  sendAdmittedMessage?: (
+    message: any,
+    options?: {
+      body?: any;
+      /** Runs synchronously at admission, before the reply is read. */
+      onAdmitted?: () => void;
+    },
+    kind?: "goal" | "ask",
+    wording?: AdmissionWording,
+  ) => Promise<void>;
+  /**
+   * Gate-eligible free Ask regeneration that the server admits before it
+   * deletes the saved answer. Rejects on a definitive gate refusal.
+   */
+  regenerateAdmitted?: (options: {
+    body: Record<string, unknown> & { agentRunRequestId: string };
+    /** Runs synchronously at HTTP admission, before the reply is read. */
+    onAdmitted?: () => void;
+  }) => Promise<"admitted" | "refused" | "settled">;
   sendQueuedMessage?: (
     id: string,
     body: Record<string, unknown>,
@@ -133,11 +209,38 @@ interface UseChatHandlersProps {
   ) => void;
   onStopCallback?: () => void;
   resetAutoContinueCount?: () => void;
+  /** Explicit submit/Send now cancels a pending activation-gate queue fence. */
+  onExplicitSend?: () => void;
   /** Tabbed Computer stays open when its Activity entry is deleted. */
   computerTabsEnabled?: boolean;
+  /**
+   * The caller's existing `useConvexAuth()` result. Stop save diagnostics read
+   * it as closed state; it never gates a save or cancellation. Retry also reads
+   * its committed `isLoading` before the saved-request check.
+   */
+  convexClientAuth?: { isLoading: boolean; isAuthenticated: boolean };
+}
+
+const AUTH_LOADING_MESSAGE =
+  "Your session is still loading. Please try again in a moment.";
+
+/** Server bound for `deferredRegenerateAssistantIds` (exact chain IDs). */
+const MAX_DEFERRED_REGENERATE_ASSISTANT_IDS = 256;
+
+/**
+ * Editing a free Ask message that the activation gate may refuse would rewrite
+ * saved history first. Messages matches this `name` to keep the editor open.
+ */
+export class FreeAskEditBlockedError extends Error {
+  constructor() {
+    super("Send this revision as a new message to keep your saved answer.");
+    this.name = "FreeAskEditBlockedError";
+  }
 }
 
 export type RetryOptions = {
+  /** The one-shot return from checkout already consumed its resume flag. */
+  source?: "extra_usage_resume";
   limitRescue?: LimitRescueRequest;
   /** Override the model for this retry, e.g. Auto for the daily allowance. */
   selectedModel?: SelectedModel;
@@ -161,7 +264,8 @@ export const useChatHandlers = ({
   chatId,
   messages,
   sendMessage,
-  sendGoalMessage,
+  sendAdmittedMessage,
+  regenerateAdmitted,
   sendQueuedMessage,
   stop,
   regenerate,
@@ -179,20 +283,36 @@ export const useChatHandlers = ({
   onAgentRunAlreadyFinished,
   onStopCallback,
   resetAutoContinueCount,
+  onExplicitSend,
   sendDisabledReason,
+  agentComputerSendDisabledReason,
   pendingUserWait,
   goalState,
   goalGeneration,
   persistedTriggerRunId,
   computerTabsEnabled = false,
+  convexClientAuth,
 }: UseChatHandlersProps) => {
+  const { user } = useAuth();
+  const mayRequireTerms = accountMayRequireTerms(user?.createdAt);
   const isSubmittingReplyRef = useRef(false);
   const { setIsAutoResuming } = useDataStreamDispatch();
   const sendDisabledReasonRef = useCommittedRef(sendDisabledReason);
+  const onExplicitSendRef = useCommittedRef(onExplicitSend);
+  // An explicit submit or Send now releases a manual stop and any pending
+  // activation-gate fence, so the run it starts never re-pauses the queue.
+  const releaseExplicitSend = () => {
+    hasManuallyStoppedRef.current = false;
+    onExplicitSendRef.current?.();
+  };
+  const agentComputerSendDisabledReasonRef = useCommittedRef(
+    agentComputerSendDisabledReason,
+  );
   const {
     getInput,
     getUploadedFiles,
     chatMode,
+    setChatMode,
     clearInput,
     clearUploadedFiles,
     todos,
@@ -212,6 +332,7 @@ export const useChatHandlers = ({
     sidebarContent,
     setSidebarContent,
     closeSidebar,
+    freeAskAwaitsAdmission,
   } = useGlobalState();
   const requestSelectedModel = normalizeSelectedModelForSubscription(
     selectedModel,
@@ -225,11 +346,16 @@ export const useChatHandlers = ({
   // values.
   const requestSelectedModelRef = useCommittedRef(requestSelectedModel);
   const chatModeRef = useCommittedRef(chatMode);
+  const chatModeGenerationRef = useRef(0);
+  useLayoutEffect(() => {
+    chatModeGenerationRef.current += 1;
+  }, [chatMode]);
   const messageQueueRef = useLatestRef(messageQueue);
   const sandboxPreferenceRef = useCommittedRef(sandboxPreference);
   const desktopEnvironmentIdRef = useCommittedRef(desktopEnvironmentId);
   const agentPermissionModeRef = useCommittedRef(agentPermissionMode);
   const subscriptionRef = useLatestRef(subscription);
+  const freeAskAwaitsAdmissionRef = useLatestRef(freeAskAwaitsAdmission);
   const goalGenerationRef = useLatestRef(goalGeneration);
   const goalStateRef = useLatestRef(goalState);
   const recoveryPendingRef = useRef(false);
@@ -251,6 +377,93 @@ export const useChatHandlers = ({
       stopGenerationRef.current += 1;
     };
   }, [chatId, currentChatIdRef]);
+  // Committed Convex client auth and this hook's mount, for Stop and edit save
+  // diagnostics only (see useMutationAuthDiagnostic).
+  const committedConvexClientAuthRef = useCommittedRef(
+    readClosedConvexClientAuthState(() => convexClientAuth),
+  );
+  const saveAuthMountRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    saveAuthMountRef.current = Symbol();
+    return () => {
+      saveAuthMountRef.current = null;
+    };
+  }, []);
+  const beginSaveAuth = (): SaveAuthDispatch | null => {
+    try {
+      const mount = saveAuthMountRef.current;
+      const scope = getPermittedAnalyticsScope();
+      if (!mount || !scope) return null;
+      return {
+        mount,
+        scope,
+        convexAuth: committedConvexClientAuthRef.current,
+        providerState: readClosedConvexAuthProviderState(
+          readConvexAuthProviderState,
+        ),
+      };
+    } catch {
+      return null;
+    }
+  };
+  /**
+   * The v1 group for a rejection observed while the dispatch's mount and
+   * analytics scope (owner and consent lifetime) are still current; otherwise
+   * nothing, so the baseline event is unchanged.
+   */
+  const settleSaveAuth = (
+    dispatch: SaveAuthDispatch | null,
+  ): Record<string, string> | undefined => {
+    try {
+      if (
+        !dispatch ||
+        saveAuthMountRef.current !== dispatch.mount ||
+        getPermittedAnalyticsScope() !== dispatch.scope
+      )
+        return undefined;
+      return {
+        save_auth_v1_request_convex_auth_state: dispatch.convexAuth,
+        save_auth_v1_convex_auth_state: committedConvexClientAuthRef.current,
+        save_auth_v1_request_provider_state: dispatch.providerState,
+        save_auth_v1_provider_state: readClosedConvexAuthProviderState(
+          readConvexAuthProviderState,
+        ),
+      };
+    } catch {
+      return undefined;
+    }
+  };
+  /**
+   * One event for the SDK's exact edit-save rejection, observed while its
+   * dispatch's mount and analytics scope are still current.
+   */
+  const recordEditSaveRejected = (
+    error: unknown,
+    dispatch: SaveAuthDispatch | null,
+  ) => {
+    try {
+      const requestId = readChatEditSaveRequestId(error);
+      const group = requestId ? settleSaveAuth(dispatch) : undefined;
+      if (!group) return;
+      const raw: Record<string, unknown> = {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: requestId,
+        request_convex_auth_state: group.save_auth_v1_request_convex_auth_state,
+        convex_auth_state: group.save_auth_v1_convex_auth_state,
+        request_provider_state: group.save_auth_v1_request_provider_state,
+        provider_state: group.save_auth_v1_provider_state,
+      };
+      const properties = projectChatEditSaveRejected((key) => raw[key]);
+      if (!properties) return;
+      captureQueuedAuthenticatedEvent({
+        event: CHAT_EDIT_SAVE_REJECTED_EVENT,
+        dedupeKey: uuidv4(),
+        properties,
+      });
+    } catch {
+      // Diagnostic delivery cannot change an edit's outcome.
+    }
+  };
   const todosRef = useLatestRef(todos);
   const statusRef = useLatestRef(status);
   const isSummarizingRef = useCommittedRef(isSummarizing);
@@ -266,7 +479,7 @@ export const useChatHandlers = ({
     // Start the optional chunk while generating. Stop must never wait for its
     // network load, including Ask where stream cancellation owns backend Stop.
     stopCompactorLoadingRef.current = true;
-    void import("@/lib/chat/compaction/prune-tool-outputs")
+    void import("@/lib/chat/compaction/storage-compaction")
       .then(({ compactMessageForStorage }) => {
         stopCompactorRef.current = compactMessageForStorage;
       })
@@ -593,6 +806,7 @@ export const useChatHandlers = ({
     const recordSaveOutcome = (
       outcome: "acknowledged" | "rejected",
       error?: unknown,
+      saveAuth: SaveAuthDispatch | null = null,
     ) => {
       if (!snapshot || (outcome === "acknowledged" && !snapshot.diagnostics))
         return;
@@ -607,6 +821,7 @@ export const useChatHandlers = ({
                   /^\[CONVEX M\(messages:saveAssistantMessage\)\] \[Request ID: ([a-f0-9]{16})\]/,
                 )?.[1]
             : undefined;
+        const saveAuthGroup = requestId ? settleSaveAuth(saveAuth) : undefined;
         // One event per oversized or rejected Stop attempt. SDK acknowledgment may be an
         // idempotent no-op; it does not prove these exact parts were inserted.
         captureQueuedAuthenticatedEvent({
@@ -624,6 +839,7 @@ export const useChatHandlers = ({
                   ? "message_too_large"
                   : "other",
               ...(requestId && { convex_request_id: requestId }),
+              ...saveAuthGroup,
             }),
             frontend_build_commit:
               build && /^[a-f0-9]{40}$/i.test(build)
@@ -637,6 +853,7 @@ export const useChatHandlers = ({
     };
     // Preserve insert-before-cancel ordering: the backend's abort save can be
     // update-only and needs the client snapshot to exist before it patches it.
+    const saveAuth = snapshot ? beginSaveAuth() : null;
     const savePromise =
       snapshot !== undefined && lastMessage?.role === "assistant"
         ? saveAssistantMessage({
@@ -653,7 +870,7 @@ export const useChatHandlers = ({
               return value;
             })
             .catch((error) => {
-              recordSaveOutcome("rejected", error);
+              recordSaveOutcome("rejected", error, saveAuth);
               console.error("Failed to save message on stop:", error);
               if (options?.requireSaveSuccess) throw error;
             })
@@ -862,6 +1079,11 @@ export const useChatHandlers = ({
     e: React.FormEvent,
     inputOverride?: string,
     structuredReply = false,
+    /**
+     * A standalone Agent turn, such as a prepared retest request: the text is
+     * never read as a goal command and never resumes a waiting goal.
+     */
+    standalone = false,
   ): Promise<boolean> => {
     e.preventDefault();
     // Completing a durable wait does not require this computer. Keep the
@@ -879,7 +1101,7 @@ export const useChatHandlers = ({
     let goalCommand;
     let resumeMessage: string | undefined;
     let goalSettings: Record<string, unknown> = {};
-    if (!pendingUserWait && !structuredReply) {
+    if (!pendingUserWait && !structuredReply && !standalone) {
       try {
         goalCommand = parseGoalCommand(input);
       } catch (error) {
@@ -892,6 +1114,7 @@ export const useChatHandlers = ({
     // A reply to a request for help continues that goal; an explicitly paused
     // goal remains paused. The saved state is checked again before admission.
     const resumeOnReply =
+      !standalone &&
       !pendingUserWait &&
       !goalCommand &&
       isExistingChat &&
@@ -1050,18 +1273,17 @@ export const useChatHandlers = ({
     setIsAutoResuming(false);
 
     // A failed wait reply must not restart work held by an earlier Stop.
-    if (!pendingUserWait) hasManuallyStoppedRef.current = false;
+    if (!pendingUserWait) releaseExplicitSend();
     resetAutoContinueCount?.();
 
     // Prevent submission if files are still uploading
     if (uploadedFiles.some((file) => file.uploading || file.error)) {
       return false;
     }
-    const currentChatMode = chatModeRef.current;
+    const startingChatMode = chatModeRef.current;
+    const currentChatMode = standalone ? "agent" : startingChatMode;
     const hasUnavailableLocalFiles = uploadedFiles.some(
-      (file) =>
-        file.storage === "local-desktop" &&
-        (file.unavailable || !file.localAttachmentId || !file.localPath),
+      isUnavailableLocalAttachment,
     );
     if (hasUnavailableLocalFiles) {
       toast.error("Local attachment is unavailable", {
@@ -1146,7 +1368,7 @@ export const useChatHandlers = ({
           currentChatIdRef.current === chatId &&
           stopGenerationRef.current === stopGeneration
         ) {
-          hasManuallyStoppedRef.current = false;
+          releaseExplicitSend();
         }
         clearSubmittedDraft();
         return true;
@@ -1243,7 +1465,7 @@ export const useChatHandlers = ({
         stopGeneration = control.stopGeneration;
         stoppedGoalForMessage = control.stoppedRun;
         // This user message deliberately replaces the stopped goal's work.
-        if (stoppedGoalForMessage) hasManuallyStoppedRef.current = false;
+        if (stoppedGoalForMessage) releaseExplicitSend();
         toast.info(
           "Goal paused for your message. Resume it from the goal panel when ready.",
         );
@@ -1261,8 +1483,19 @@ export const useChatHandlers = ({
     const serverSendingQueued = messageQueueRef.current.some(
       (queued) => queued.dispatching,
     );
+    // A reminder must reach the admission check as its own request. If work
+    // started during validation, keep the card available to retry.
+    if (
+      standalone &&
+      (statusRef.current !== "ready" || serverSendingQueued) &&
+      !stoppedGoalForMessage
+    ) {
+      toast.info(RETEST_ADMISSION_WORDING.busy);
+      return false;
+    }
     // While an Agent run is starting or streaming, honor the queue behavior.
     if (
+      !standalone &&
       !stoppedGoalForMessage &&
       (status === "streaming" || status === "submitted" || serverSendingQueued)
     ) {
@@ -1387,18 +1620,36 @@ export const useChatHandlers = ({
     const outgoingOptions = {
       body: {
         mode: currentChatMode,
-        todos,
         sandboxPreference,
         agentPermissionMode: agentPermissionModeRef.current,
         selectedModel: requestSelectedModel,
         ...(goalCommand ? { goal: goalCommand } : {}),
+        ...(standalone ? { retestReminder: true } : {}),
         ...goalSettings,
       },
     };
-    if (goalCommand) {
+    // Either account gate can refuse Ask before the server saves the message.
+    // Keep the draft until admission without waiting for the stream.
+    const awaitAskAdmission =
+      !goalCommand &&
+      currentChatMode === "ask" &&
+      (subscription === "free" || mayRequireTerms) &&
+      !!sendAdmittedMessage;
+    if (awaitAskAdmission) {
+      try {
+        await sendAdmittedMessage(outgoingMessage, outgoingOptions, "ask");
+      } catch (error) {
+        toast.error(
+          error instanceof Error && error.message
+            ? error.message
+            : "Your message was not sent. Your draft is saved.",
+        );
+        return false;
+      }
+    } else if (goalCommand) {
       try {
         // The dedicated sender resolves at durable admission, not stream end.
-        await (sendGoalMessage ?? sendMessage)(
+        await (sendAdmittedMessage ?? sendMessage)(
           outgoingMessage,
           outgoingOptions,
         );
@@ -1419,6 +1670,43 @@ export const useChatHandlers = ({
         );
         return false;
       }
+    } else if (standalone) {
+      // Fail closed: the plain sender cannot tell a refused request from a
+      // sent one, so it is never used here.
+      if (!sendAdmittedMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
+      // The transport reads the committed mode. Switch only after validation,
+      // and preserve a mode the user selected while validation was pending.
+      const modeSwitchVisit = chatVisitRef.current;
+      let switchedModeGeneration: number | undefined;
+      if (chatModeRef.current !== "agent") {
+        if (chatModeRef.current !== startingChatMode) return false;
+        flushSync(() => setChatMode("agent"));
+        switchedModeGeneration = chatModeGenerationRef.current;
+      }
+      try {
+        // Resolves at durable admission, so a refused request is never
+        // reported, counted or cleared as sent. A server reason is rethrown
+        // as it is; the sender's own fallbacks use the retest wording.
+        await sendAdmittedMessage(
+          outgoingMessage,
+          outgoingOptions,
+          "goal",
+          RETEST_ADMISSION_WORDING,
+        );
+      } catch (error) {
+        if (error instanceof RetestReminderRefusedError) {
+          if (
+            chatVisitRef.current === modeSwitchVisit &&
+            switchedModeGeneration === chatModeGenerationRef.current
+          ) {
+            setChatMode(startingChatMode);
+          }
+          throw error.reason;
+        }
+        if (error instanceof GoalSubmissionUnconfirmedError)
+          throw new Error(RETEST_SEND_UNCONFIRMED);
+        throw error;
+      }
     } else {
       void runChatAction("send message", () =>
         sendMessage(outgoingMessage, outgoingOptions),
@@ -1433,6 +1721,55 @@ export const useChatHandlers = ({
     });
     clearSubmittedDraft();
     return true;
+  };
+
+  const handleSubmitRef = useCommittedRef(handleSubmit);
+  /**
+   * One-click Send for a prepared retest request a schedule posted. It is its
+   * own Agent turn: it does not replace an unsent draft, answer a paused
+   * Agent, or resume a goal. Resolves true once the request is admitted and
+   * false when it was refused before sending; rejects when the send fails.
+   */
+  const handleSendRetestReminder = async (
+    request: string,
+  ): Promise<boolean> => {
+    if (getInput().trim() || getUploadedFiles().length > 0) {
+      toast.info("Send or clear your draft first", {
+        description: "The retest request stays here until you send it.",
+      });
+      return false;
+    }
+    if (pendingUserWait) {
+      toast.info("Answer the Agent first", {
+        description:
+          "This task is waiting for your reply. Send the retest request after it.",
+      });
+      return false;
+    }
+    // The request runs in Agent mode, so the computer must be ready for Agent
+    // even when the chat is in Ask; checked before the mode switch.
+    const disabledReason =
+      sendDisabledReasonRef.current ||
+      agentComputerSendDisabledReasonRef.current;
+    if (disabledReason) {
+      toast.info(disabledReason);
+      return false;
+    }
+    // Refused before the mode switch, like the offline case below.
+    if (!sendAdmittedMessage) throw new Error(RETEST_SEND_UNAVAILABLE);
+    // Before the mode switch: an offline click must not change the composer.
+    if (!getOnlineStatusSnapshot()) {
+      toast.info("You're offline", {
+        description: "Reconnect before sending the retest request.",
+      });
+      return false;
+    }
+    return handleSubmitRef.current(
+      { preventDefault: () => {} } as React.FormEvent,
+      request,
+      false,
+      true,
+    );
   };
 
   const handleStop = async (options?: {
@@ -1590,6 +1927,101 @@ export const useChatHandlers = ({
     }
   };
 
+  // The activation gate can refuse a free Ask (test variant or unknown status)
+  // before the server saves anything, so saved history must not change first.
+  const mayRefuseFreeAsk = () =>
+    chatModeRef.current === "ask" &&
+    subscriptionRef.current === "free" &&
+    freeAskAwaitsAdmissionRef.current === true;
+  // Let the server delete the saved chain only after admission.
+  const shouldDeferRegenerateDeletion = (chainAssistantIds: string[]) =>
+    chainAssistantIds.length > 0 &&
+    chainAssistantIds.length <= MAX_DEFERRED_REGENERATE_ASSISTANT_IDS &&
+    mayRefuseFreeAsk() &&
+    !!regenerateAdmitted;
+  // Beyond the deferred protocol bound there is no safe rerun: refuse it
+  // rather than deleting saved work before admission.
+  const refuseUnboundedFreeAskRerun = (chainAssistantIds: string[]) => {
+    if (
+      chainAssistantIds.length <= MAX_DEFERRED_REGENERATE_ASSISTANT_IDS ||
+      !mayRefuseFreeAsk()
+    )
+      return false;
+    toast.error("This answer is too long to rerun. It is unchanged.", {
+      description: "Send a new message to continue.",
+    });
+    return true;
+  };
+
+  /**
+   * Nothing changes locally before admission. At HTTP OK the intended cleanup
+   * removes only the old chain's exact IDs, so a new streamed response or a
+   * later user edit is never overwritten. A definite refusal puts back only
+   * the saved response the SDK removed optimistically.
+   */
+  const regenerateWithDeferredDeletion = async (
+    body: Record<string, unknown> & { agentRunRequestId: string },
+    {
+      snapshot,
+      trimmedMessages,
+      cleanTodos,
+    }: {
+      snapshot: ChatMessage[];
+      trimmedMessages: ChatMessage[];
+      cleanTodos: (current: typeof todos) => typeof todos;
+    },
+  ) => {
+    // The trailing chain: old assistant replies and hidden continuations.
+    const oldChainIds = new Set(
+      snapshot.slice(trimmedMessages.length).map((message) => message.id),
+    );
+    // Compare saved content, not just IDs: a same-ID revision of text or
+    // attachments must never be replaced by the old snapshot.
+    const sameMessage = (a: ChatMessage, b: ChatMessage) =>
+      a === b ||
+      (a.id === b.id &&
+        a.role === b.role &&
+        JSON.stringify(a.parts) === JSON.stringify(b.parts) &&
+        JSON.stringify(a.metadata) === JSON.stringify(b.metadata));
+    const sameMessages = (a: ChatMessage[], b: ChatMessage[]) =>
+      a.length === b.length &&
+      a.every((message, i) => sameMessage(message, b[i]));
+    const restoreSavedResponse = () => {
+      if (currentChatIdRef.current !== chatId) return;
+      setMessages((current) => {
+        if (sameMessages(current, snapshot)) return current;
+        // Only the SDK's own optimistic removal is undone.
+        return sameMessages(current, snapshot.slice(0, -1))
+          ? snapshot
+          : current;
+      });
+    };
+    try {
+      const outcome = await regenerateAdmitted!({
+        body,
+        onAdmitted: () => {
+          if (currentChatIdRef.current !== chatId) return;
+          const currentTodos = todosRef.current;
+          const nextTodos = cleanTodos(currentTodos);
+          if (nextTodos !== currentTodos) setTodos(nextTodos);
+          reconcileSidebar(trimmedMessages);
+          setMessages((current) =>
+            current.filter((message) => !oldChainIds.has(message.id)),
+          );
+        },
+      });
+      // A definite non-gate refusal deleted nothing; its error stays in-thread.
+      if (outcome === "refused") restoreSavedResponse();
+    } catch (error) {
+      restoreSavedResponse();
+      toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : "Your saved answer is unchanged. Try again later.",
+      );
+    }
+  };
+
   /**
    * Captures a response replacement when the user acts. A rendered message can
    * hold an older handler, so read the latest settings now and keep them for
@@ -1611,8 +2043,10 @@ export const useChatHandlers = ({
   };
   type ReplacementAction = ReturnType<typeof captureReplacementAction>;
 
-  const handleRegenerate = async () => {
+  const handleRegenerateImpl = async () => {
     if (sendDisabledReasonRef.current) return;
+    if (refuseUnboundedFreeAskRerun(getAutoContinueChainAssistantIds(messages)))
+      return;
     const action = captureReplacementAction();
     setIsAutoResuming(false);
     resetAutoContinueCount?.();
@@ -1627,6 +2061,7 @@ export const useChatHandlers = ({
 
     // Remove todos from all assistant messages in the auto-continue chain.
     const chainAssistantIds = getAutoContinueChainAssistantIds(messages);
+    const deferDeletion = shouldDeferRegenerateDeletion(chainAssistantIds);
     captureAuthenticatedEvent("chat_response_regeneration_requested", {
       chat_id: chatId,
       message_id: messages
@@ -1640,22 +2075,51 @@ export const useChatHandlers = ({
       chainAssistantIds.length > 0
         ? removeTodosBySourceMessages(todos, chainAssistantIds)
         : todos;
-    if (cleanedTodos !== todos) setTodos(cleanedTodos);
 
     // Trim client-side message state to the last real user message.
     // Without this, the SDK's regenerate() only removes the last assistant,
     // leaving old auto-continue chain messages visible in the UI.
     const trimmedMessages = getMessagesUpToLastRealUser(messages);
 
-    reconcileSidebar(trimmedMessages);
+    // The deferred path cleans up only once the server admits the request.
+    if (!deferDeletion) {
+      if (cleanedTodos !== todos) setTodos(cleanedTodos);
+      reconcileSidebar(trimmedMessages);
+      setMessages(trimmedMessages);
+    }
 
-    setMessages(trimmedMessages);
-
+    const persistentRegenerateMessages =
+      selectMinimalClientMessagesForRegenerate(trimmedMessages);
     const shouldSendClientMessagesForRegenerate =
-      hasRestageableLocalDesktopAttachments(trimmedMessages);
-    const persistentRegenerateMessages = shouldSendClientMessagesForRegenerate
-      ? trimmedMessages
-      : [];
+      persistentRegenerateMessages.length > 0;
+
+    const body = {
+      mode: action.mode,
+      messages: persistentRegenerateMessages,
+      regenerate: true,
+      agentRunRequestId,
+      useClientMessagesForRegenerate: shouldSendClientMessagesForRegenerate,
+      sandboxPreference: action.sandboxPreference,
+      agentPermissionMode: action.agentPermissionMode,
+      selectedModel: action.selectedModel,
+    };
+    if (deferDeletion) {
+      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+      await regenerateWithDeferredDeletion(
+        {
+          ...body,
+          todos: cleanedTodos,
+          deferredRegenerateAssistantIds: chainAssistantIds,
+        },
+        {
+          snapshot: messages,
+          trimmedMessages,
+          cleanTodos: (current) =>
+            removeTodosBySourceMessages(current, chainAssistantIds),
+        },
+      );
+      return;
+    }
 
     // Delete the trailing response chain and clear summaries that may include
     // that deleted work, so regeneration starts from the original request.
@@ -1667,24 +2131,10 @@ export const useChatHandlers = ({
       });
     }
     if (sendDisabledReasonRef.current || !action.ownsChat()) return;
-    runChatAction("regenerate response", () =>
-      regenerate({
-        body: {
-          mode: action.mode,
-          messages: persistentRegenerateMessages,
-          todos: cleanedTodos,
-          regenerate: true,
-          agentRunRequestId,
-          useClientMessagesForRegenerate: shouldSendClientMessagesForRegenerate,
-          sandboxPreference: action.sandboxPreference,
-          agentPermissionMode: action.agentPermissionMode,
-          selectedModel: action.selectedModel,
-        },
-      }),
-    );
+    runChatAction("regenerate response", () => regenerate({ body }));
   };
 
-  const handleRetry = async (options: RetryOptions = {}) => {
+  const handleRetryImpl = async (options: RetryOptions = {}) => {
     if (sendDisabledReasonRef.current || retryPendingRef.current) return;
     retryPendingRef.current = true;
     const action = captureReplacementAction();
@@ -1713,10 +2163,25 @@ export const useChatHandlers = ({
         }
         return;
       }
+      if (
+        refuseUnboundedFreeAskRerun(getAutoContinueChainAssistantIds(messages))
+      )
+        return;
       // Read authoritative state before mutating the transcript. A failed or
       // unavailable check must not turn a saved request into a new submission.
       let retryUnpersistedMessage = false;
       if (lastUserId) {
+        // handleRetryRef supplies the latest committed auth state. An interactive
+        // check can fail without identity during recovery. Keep the transcript
+        // intact and leave the one-shot checkout return on its existing path.
+        if (
+          isUserMessagePersisted &&
+          convexClientAuth?.isLoading === true &&
+          options.source !== "extra_usage_resume"
+        ) {
+          toast.error(AUTH_LOADING_MESSAGE);
+          return;
+        }
         try {
           retryUnpersistedMessage = isUserMessagePersisted
             ? !(await isUserMessagePersisted(lastUserId))
@@ -1739,26 +2204,68 @@ export const useChatHandlers = ({
       const agentRunRequestId = uuidv4();
 
       const chainAssistantIds = getAutoContinueChainAssistantIds(messages);
-      const cleanedTodos = removeTodosBySourceMessages(
-        todos,
-        todos
-          .filter((t) => t.sourceMessageId)
-          .map((t) => t.sourceMessageId as string),
-      );
-      if (cleanedTodos !== todos) setTodos(cleanedTodos);
+      const deferDeletion = shouldDeferRegenerateDeletion(chainAssistantIds);
+      if (deferDeletion && retryUnpersistedMessage) {
+        // Saved progress follows a request this tab cannot confirm. Never
+        // delete it or regenerate from a missing user turn; keep both.
+        toast.error("Could not retry yet. Your saved answer is unchanged.", {
+          description: "Reload this chat, then try again.",
+        });
+        return;
+      }
+      const removeSourcedTodos = (current: typeof todos) =>
+        removeTodosBySourceMessages(
+          current,
+          current
+            .filter((t) => t.sourceMessageId)
+            .map((t) => t.sourceMessageId as string),
+        );
+      const cleanedTodos = removeSourcedTodos(todos);
 
       const messagesToLastUser = getMessagesUpToLastRealUser(messages);
-      reconcileSidebar(messagesToLastUser);
-      setMessages(messagesToLastUser);
+      // The deferred path cleans up only once the server admits the request.
+      if (!deferDeletion) {
+        if (cleanedTodos !== todos) setTodos(cleanedTodos);
+        reconcileSidebar(messagesToLastUser);
+        setMessages(messagesToLastUser);
+      }
 
       // Admission may fail before the user message is persisted. Retrying that
       // turn must save the same message ID instead of regenerating absent history.
+      const persistentRegenerateMessages =
+        selectMinimalClientMessagesForRegenerate(messagesToLastUser, {
+          includeLastUserMessage: retryUnpersistedMessage,
+        });
       const shouldSendClientMessagesForRegenerate =
-        retryUnpersistedMessage ||
-        hasRestageableLocalDesktopAttachments(messagesToLastUser);
-      const persistentRegenerateMessages = shouldSendClientMessagesForRegenerate
-        ? messagesToLastUser
-        : [];
+        persistentRegenerateMessages.length > 0;
+
+      const body = {
+        mode: action.mode,
+        messages: persistentRegenerateMessages,
+        regenerate: !retryUnpersistedMessage,
+        agentRunRequestId,
+        useClientMessagesForRegenerate: shouldSendClientMessagesForRegenerate,
+        sandboxPreference: action.sandboxPreference,
+        agentPermissionMode: action.agentPermissionMode,
+        selectedModel: options.selectedModel ?? action.selectedModel,
+        ...(options.limitRescue && { limitRescue: options.limitRescue }),
+      };
+      if (deferDeletion) {
+        if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+        await regenerateWithDeferredDeletion(
+          {
+            ...body,
+            todos: cleanedTodos,
+            deferredRegenerateAssistantIds: chainAssistantIds,
+          },
+          {
+            snapshot: messages,
+            trimmedMessages: messagesToLastUser,
+            cleanTodos: removeSourcedTodos,
+          },
+        );
+        return;
+      }
 
       // Delete any persisted partial/error response before retrying. The backend
       // otherwise fetches that stale trailing chain when client messages are not
@@ -1772,29 +2279,13 @@ export const useChatHandlers = ({
       }
 
       if (sendDisabledReasonRef.current || !action.ownsChat()) return;
-      await runChatAction("retry response", () =>
-        regenerate({
-          body: {
-            mode: action.mode,
-            messages: persistentRegenerateMessages,
-            todos: cleanedTodos,
-            regenerate: !retryUnpersistedMessage,
-            agentRunRequestId,
-            useClientMessagesForRegenerate:
-              shouldSendClientMessagesForRegenerate,
-            sandboxPreference: action.sandboxPreference,
-            agentPermissionMode: action.agentPermissionMode,
-            selectedModel: options.selectedModel ?? action.selectedModel,
-            ...(options.limitRescue && { limitRescue: options.limitRescue }),
-          },
-        }),
-      );
+      await runChatAction("retry response", () => regenerate({ body }));
     } finally {
       retryPendingRef.current = false;
     }
   };
 
-  const handleEditMessage = async (
+  const handleEditMessageImpl = async (
     messageId: string,
     newContent: string,
     remainingFileIds?: string[],
@@ -1809,6 +2300,9 @@ export const useChatHandlers = ({
       toast.error("Only the latest user message can be edited.");
       return;
     }
+    // Editing rewrites saved history before the server can refuse a free Ask.
+    // Refuse before stopping runs or mutating; the editor keeps the revision.
+    if (mayRefuseFreeAsk()) throw new FreeAskEditBlockedError();
 
     const expectedGoalGeneration = goalGenerationRef.current;
     const editsGoal =
@@ -1904,6 +2398,7 @@ export const useChatHandlers = ({
       discardedMessageIds,
     );
 
+    const editSaveAuth = beginSaveAuth();
     try {
       const edited = await regenerateWithNewContent({
         messageId: messageId as Id<"messages">,
@@ -1919,6 +2414,7 @@ export const useChatHandlers = ({
         );
       }
     } catch (error) {
+      recordEditSaveRejected(error, editSaveAuth);
       if (getConvexErrorCode(error) === "MESSAGE_NOT_EDITABLE") {
         toast.error("Only the latest user message can be edited.");
         return;
@@ -1985,7 +2481,6 @@ export const useChatHandlers = ({
         body: {
           mode: action.mode,
           messages: [],
-          todos: cleanedTodosForEdit,
           regenerate: true,
           agentRunRequestId,
           sandboxPreference: action.sandboxPreference,
@@ -2070,7 +2565,6 @@ export const useChatHandlers = ({
           body: {
             mode: settings.mode,
             isAutoContinue: true,
-            todos: todosRef.current,
             sandboxPreference: settings.sandboxPreference,
             desktopEnvironmentId: settings.desktopEnvironmentId,
             agentPermissionMode: settings.agentPermissionMode,
@@ -2084,10 +2578,56 @@ export const useChatHandlers = ({
     }
   };
 
-  const handleContinue = (
+  const handleContinueImpl = (
     selectedModelOverride?: SelectedModel,
     limitRescue?: LimitRescueRequest,
   ) => continueSavedTask({ selectedModel: selectedModelOverride, limitRescue });
+
+  // Stabilize callbacks passed to Messages / MessageItem / LegendList across
+  // 150ms streaming chunks while reading the latest committed closures on call.
+  const handleRegenerateRef = useCommittedRef(handleRegenerateImpl);
+  const handleRegenerate = useCallback(async () => {
+    if (currentChatIdRef.current !== chatId) return;
+    return handleRegenerateRef.current();
+  }, [chatId, currentChatIdRef, handleRegenerateRef]);
+
+  const handleRetryRef = useCommittedRef(handleRetryImpl);
+  const handleRetry = useCallback(
+    async (options: RetryOptions = {}) => {
+      if (currentChatIdRef.current !== chatId) return;
+      return handleRetryRef.current(options);
+    },
+    [chatId, currentChatIdRef, handleRetryRef],
+  );
+
+  const handleEditMessageRef = useCommittedRef(handleEditMessageImpl);
+  const handleEditMessage = useCallback(
+    async (
+      messageId: string,
+      newContent: string,
+      remainingFileIds?: string[],
+    ) => {
+      if (currentChatIdRef.current !== chatId) return;
+      return handleEditMessageRef.current(
+        messageId,
+        newContent,
+        remainingFileIds,
+      );
+    },
+    [chatId, currentChatIdRef, handleEditMessageRef],
+  );
+
+  const handleContinueRef = useCommittedRef(handleContinueImpl);
+  const handleContinue = useCallback(
+    async (
+      selectedModelOverride?: SelectedModel,
+      limitRescue?: LimitRescueRequest,
+    ) => {
+      if (currentChatIdRef.current !== chatId) return;
+      return handleContinueRef.current(selectedModelOverride, limitRescue);
+    },
+    [chatId, currentChatIdRef, handleContinueRef],
+  );
 
   /** A Retry passes its captured action so a queued resend keeps its settings. */
   const handleSendNow = async (
@@ -2100,6 +2640,14 @@ export const useChatHandlers = ({
     if (sendDisabledReasonRef.current) return;
     const message = messageQueue.find((m) => m.id === messageId);
     if (!message || message.deliveryStatus === "sending") return;
+    // Retries of a previous send can still reconnect to an admitted run.
+    if (
+      !(message.deliveryStatus && sendQueuedMessage) &&
+      message.files?.some(isUnavailableLocalAttachment)
+    ) {
+      toast.error(QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE);
+      return;
+    }
     // The server is starting a queued message as the next turn. Nothing else
     // may start until its run is attached, or the queue would run out of order.
     if (messageQueue.some((queued) => queued.dispatching)) {
@@ -2163,7 +2711,7 @@ export const useChatHandlers = ({
       }
     }
     if (isSummarizingRef.current) {
-      hasManuallyStoppedRef.current = false;
+      releaseExplicitSend();
       setSummarySteer({ chatId, messageId, options, retryAction });
       return;
     }
@@ -2175,7 +2723,7 @@ export const useChatHandlers = ({
     isSendingNowRef.current = true;
 
     // Reset manual stop flag when using Send Now
-    hasManuallyStoppedRef.current = false;
+    releaseExplicitSend();
     if (agentSteeringEnabled)
       captureAuthenticatedEvent("agent_follow_up", {
         telemetry_version: 1,
@@ -2210,7 +2758,6 @@ export const useChatHandlers = ({
         };
         await sendQueuedMessage(messageId, {
           mode: settings.mode,
-          todos,
           sandboxPreference: settings.sandboxPreference,
           agentPermissionMode: settings.agentPermissionMode,
           selectedModel: options.selectedModel ?? settings.selectedModel,
@@ -2218,9 +2765,6 @@ export const useChatHandlers = ({
         });
         return;
       }
-
-      // Keep the queued message available if stopping fails.
-      removeQueuedMessage(messageId);
 
       // Send the queued message immediately
       const validFiles = message.files || [];
@@ -2237,17 +2781,51 @@ export const useChatHandlers = ({
       }
 
       messagePayload.metadata = { createdAt: message.timestamp };
+      const body = {
+        mode: chatModeRef.current,
+        sandboxPreference,
+        agentPermissionMode: agentPermissionModeRef.current,
+        selectedModel: requestSelectedModel,
+      };
+
+      // The activation gate can refuse any free Ask before it is saved, whatever
+      // this tab's status snapshot says. Retire the queued item only once
+      // /api/chat admits it; otherwise keep it and hold automatic delivery so a
+      // later status change cannot replay it.
+      if (
+        chatModeRef.current === "ask" &&
+        subscriptionRef.current === "free" &&
+        sendAdmittedMessage
+      ) {
+        let admitted = false;
+        try {
+          await sendAdmittedMessage(
+            messagePayload,
+            {
+              body,
+              onAdmitted: () => {
+                admitted = true;
+                removeQueuedMessage(messageId);
+              },
+            },
+            "ask",
+          );
+        } catch (error) {
+          toast.error(
+            error instanceof Error && error.message
+              ? error.message
+              : "Your queued message was not sent. It is still queued.",
+          );
+        }
+        if (!admitted) hasManuallyStoppedRef.current = true;
+        return;
+      }
+
+      // Keep the queued message available if stopping fails.
+      removeQueuedMessage(messageId);
 
       runChatAction("send queued message", () =>
-        sendMessage(messagePayload, {
-          body: {
-            mode: chatModeRef.current,
-            todos,
-            sandboxPreference,
-            agentPermissionMode: agentPermissionModeRef.current,
-            selectedModel: requestSelectedModel,
-          },
-        }),
+        sendMessage(messagePayload, { body }),
       );
     } catch (error) {
       console.error("Failed to send queued message:", error);
@@ -2314,6 +2892,7 @@ export const useChatHandlers = ({
     /** Changes when Send Now releases the queue hold. */
     sendNowReleaseVersion,
     handleSubmit,
+    handleSendRetestReminder,
     handleStop,
     handleRegenerate,
     handleRetry,

@@ -1,7 +1,10 @@
+import { normalizeSearchText } from "./lib/searchText";
 import { mutation, query } from "./lib/serviceFunctions";
 import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
+import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
   buildNoteSearchMetadata,
@@ -13,16 +16,20 @@ import {
   safeCutIndex,
 } from "../lib/notes/policy";
 
-// Note: Keep in sync with VALID_NOTE_CATEGORIES in types/chat.ts
-const VALID_CATEGORIES = [
-  "general",
-  "findings",
-  "methodology",
-  "questions",
-  "plan",
-] as const;
+/** A held account's note is copied only when its title or content changes. */
+function changesNoteText(
+  note: { title: string; content: string },
+  updates: { title?: string; content?: string },
+) {
+  return (
+    (updates.title !== undefined && updates.title !== note.title) ||
+    (updates.content !== undefined && updates.content !== note.content)
+  );
+}
 
-type NoteCategory = (typeof VALID_CATEGORIES)[number];
+// Note: Keep in sync with VALID_NOTE_CATEGORIES in types/chat.ts
+type NoteCategory =
+  "general" | "findings" | "methodology" | "questions" | "plan";
 
 /**
  * Generate a random 5-character string for note IDs
@@ -520,7 +527,7 @@ export const listNoteSummariesForBackend = query({
       ),
     );
     const paginationOpts = { numItems, cursor: args.cursor ?? null };
-    const search = args.search?.trim().slice(0, 200);
+    const search = normalizeSearchText(args.search);
 
     try {
       const page = search
@@ -844,11 +851,11 @@ export const updateNoteForBackend = mutation({
         tags: v.array(v.string()),
       }),
     ),
-    // Modified note data after update (for before/after comparison)
+    // Modified note metadata after update (content omitted when caller already supplied it)
     modified: v.optional(
       v.object({
         title: v.string(),
-        content: v.string(),
+        content: v.optional(v.string()),
         category: v.string(),
         tags: v.array(v.string()),
       }),
@@ -856,6 +863,8 @@ export const updateNoteForBackend = mutation({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // Editing replaces content; a banned account keeps what it had.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
 
     try {
       // Find the note
@@ -960,19 +969,22 @@ export const updateNoteForBackend = mutation({
       if (args.recheckAfter !== undefined)
         updates.recheck_after = args.recheckAfter ?? undefined;
 
+      if (changesNoteText(note, updates))
+        await preserveBeforeOverwrite(
+          ctx.db,
+          "notes",
+          note,
+          "notes:updateNoteForBackend",
+        );
       await ctx.db.patch(note._id, updates);
 
       return {
         success: true,
-        original: {
-          title: note.title,
-          content: note.content,
-          category: note.category,
-          tags: note.tags,
-        },
         modified: {
           title: finalTitle,
-          content: finalContent,
+          ...(args.content === undefined
+            ? { content: clipText(finalContent, NOTE_PREVIEW_CHARS).text }
+            : {}),
           category: note.category,
           tags: finalTags,
         },
@@ -1335,7 +1347,7 @@ export const updateUserNote = mutation({
     modified: v.optional(
       v.object({
         title: v.string(),
-        content: v.string(),
+        content: v.optional(v.string()),
         category: v.string(),
         tags: v.array(v.string()),
       }),
@@ -1349,6 +1361,8 @@ export const updateUserNote = mutation({
         message: "Unauthorized: User not authenticated",
       });
     }
+    // Editing replaces content; a banned account keeps what it had.
+    await assertUserCanAccessChatHistory(ctx, identity.subject);
 
     try {
       const note = await ctx.db
@@ -1427,19 +1441,22 @@ export const updateUserNote = mutation({
         updates.tags = args.tags;
       }
 
+      if (changesNoteText(note, updates))
+        await preserveBeforeOverwrite(
+          ctx.db,
+          "notes",
+          note,
+          "notes:updateUserNote",
+        );
       await ctx.db.patch(note._id, updates);
 
       return {
         success: true,
-        original: {
-          title: note.title,
-          content: note.content,
-          category: note.category,
-          tags: note.tags,
-        },
         modified: {
           title: finalTitle,
-          content: finalContent,
+          ...(args.content === undefined
+            ? { content: clipText(finalContent, NOTE_PREVIEW_CHARS).text }
+            : {}),
           category: note.category,
           tags: finalTags,
         },

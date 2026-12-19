@@ -1,10 +1,48 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { toast } from "sonner";
 import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
 import { FileContentViewer } from "../FileContentViewer";
-import { readLocalPreviewFile } from "@/app/hooks/useTauri";
+import {
+  isTauriEnvironment,
+  readLocalPreviewFile,
+  saveBinaryFileToLocal,
+} from "@/app/hooks/useTauri";
 import type { LocalDesktopFile } from "@/types/file";
 
-jest.mock("@/app/hooks/useTauri", () => ({ readLocalPreviewFile: jest.fn() }));
+jest.mock("@/app/hooks/useTauri", () => ({
+  isTauriEnvironment: jest.fn(),
+  readLocalPreviewFile: jest.fn(),
+  revealFileInDir: jest.fn(),
+  saveBinaryFileToLocal: jest.fn(),
+  saveFileToLocal: jest.fn(),
+}));
+jest.mock("sonner", () => ({
+  toast: { error: jest.fn(), success: jest.fn() },
+}));
+
+// BOM, a non-UTF-8 byte and NUL: a text round trip would alter these bytes.
+const ORIGINAL_BYTES = Uint8Array.of(0xef, 0xbb, 0xbf, 0x68, 0x69, 0xff, 0, 10);
+
+/** A File whose bytes jsdom can read, as the native preview read returns. */
+function fileWithBytes(bytes: Uint8Array, name: string, type = "text/plain") {
+  const file = new File([bytes], name, { type });
+  Object.defineProperty(file, "arrayBuffer", {
+    value: async () => bytes.slice().buffer,
+  });
+  Object.defineProperty(file, "slice", {
+    value: () => ({ arrayBuffer: async () => bytes.slice().buffer }),
+  });
+  return file;
+}
+
+const savedBytes = (call = 0) =>
+  Array.from(jest.mocked(saveBinaryFileToLocal).mock.calls[call][1]);
 
 describe("FileContentViewer", () => {
   let createObjectURL: jest.Mock;
@@ -21,6 +59,8 @@ describe("FileContentViewer", () => {
       configurable: true,
       value: jest.fn((start = 0, end = contents.length) => ({
         text: jest.fn(async () => contents.slice(start, end)),
+        arrayBuffer: async () =>
+          new TextEncoder().encode(contents.slice(start, end)).buffer,
       })),
     });
 
@@ -28,6 +68,10 @@ describe("FileContentViewer", () => {
   }
 
   beforeEach(() => {
+    jest.mocked(isTauriEnvironment).mockReset().mockReturnValue(false);
+    jest.mocked(saveBinaryFileToLocal).mockReset();
+    jest.mocked(toast.error).mockClear();
+    jest.mocked(toast.success).mockClear();
     createObjectURL = jest.fn(() => "blob:preview-pdf");
     revokeObjectURL = jest.fn();
 
@@ -57,6 +101,13 @@ describe("FileContentViewer", () => {
       </FileUrlCacheProvider>,
     );
   }
+
+  it("lets a right-to-left preview title determine its own direction", async () => {
+    const file = makeFile("sample", "تقرير 42.txt", "text/plain");
+    renderViewer(file);
+    expect(await screen.findByText("sample")).toBeVisible();
+    expect(screen.getByText(file.name)).toHaveAttribute("dir", "auto");
+  });
 
   it("reads a metadata-only Desktop attachment locally and escapes its text", async () => {
     const file = makeFile(
@@ -123,6 +174,203 @@ describe("FileContentViewer", () => {
     );
     expect(await screen.findByText(/Check that it still exists/)).toBeVisible();
     expect(createObjectURL).not.toHaveBeenCalled();
+    // Nothing was read, so there is nothing Download may save.
+    expect(
+      screen.queryByRole("button", { name: /download/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("saves only the bytes read for the current local path when the selection changes", async () => {
+    jest.mocked(isTauriEnvironment).mockReturnValue(true);
+    jest.mocked(saveBinaryFileToLocal).mockResolvedValue("/Saved/b.txt");
+    const oldBytes = new TextEncoder().encode("old a\n");
+    jest
+      .mocked(readLocalPreviewFile)
+      .mockResolvedValueOnce(fileWithBytes(oldBytes, "a.txt"));
+    let finishNewRead: (file: File) => void = () => undefined;
+    jest.mocked(readLocalPreviewFile).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishNewRead = resolve;
+      }),
+    );
+    const viewer = (name: string, path: string) => (
+      <FileUrlCacheProvider
+        getCachedUrl={() => null}
+        setCachedUrl={() => undefined}
+      >
+        <FileContentViewer
+          isOpen
+          onClose={() => undefined}
+          file={{ name, type: "text/plain", size: 8, lastModified: 0 }}
+          fileName={name}
+          localPath={path}
+        />
+      </FileUrlCacheProvider>
+    );
+    const { rerender } = render(viewer("a.txt", "/local/a.txt"));
+    expect(await screen.findByText("old a")).toBeVisible();
+
+    rerender(viewer("b.txt", "/local/b.txt"));
+    expect(readLocalPreviewFile).toHaveBeenLastCalledWith("/local/b.txt");
+    expect(
+      screen.queryByRole("button", { name: "Download file" }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      finishNewRead(fileWithBytes(ORIGINAL_BYTES, "b.txt"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Download file" }));
+    });
+
+    expect(saveBinaryFileToLocal).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(saveBinaryFileToLocal).mock.calls[0][0]).toBe("b.txt");
+    expect(savedBytes()).toEqual(Array.from(ORIGINAL_BYTES));
+    expect(toast.success).toHaveBeenCalledWith(
+      "File saved successfully",
+      expect.anything(),
+    );
+  });
+
+  it("saves a browser File through the Desktop dialog instead of an anchor", async () => {
+    jest.mocked(isTauriEnvironment).mockReturnValue(true);
+    jest.mocked(saveBinaryFileToLocal).mockResolvedValue("/Saved/notes.txt");
+    renderViewer(fileWithBytes(ORIGINAL_BYTES, "notes.txt"));
+    await screen.findByText(/hi/);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Download file" }));
+    });
+
+    expect(savedBytes()).toEqual(Array.from(ORIGINAL_BYTES));
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("keeps browser anchor downloads on the web", async () => {
+    const click = jest
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    try {
+      const file = fileWithBytes(ORIGINAL_BYTES, "notes.txt");
+      renderViewer(file);
+      await screen.findByText(/hi/);
+
+      fireEvent.click(screen.getByRole("button", { name: "Download file" }));
+
+      expect(createObjectURL).toHaveBeenCalledWith(file);
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(saveBinaryFileToLocal).not.toHaveBeenCalled();
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it("rejects a known oversized restored file before downloading it", async () => {
+    jest.mocked(isTauriEnvironment).mockReturnValue(true);
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn();
+    try {
+      render(
+        <FileUrlCacheProvider
+          getCachedUrl={() => "https://s3.example/a.zip"}
+          setCachedUrl={() => undefined}
+        >
+          <FileContentViewer
+            isOpen
+            onClose={() => undefined}
+            file={{
+              name: "a.zip",
+              type: "application/zip",
+              size: 19 * 1024 * 1024,
+              lastModified: 0,
+            }}
+            fileName="a.zip"
+            fileId="file-1"
+          />
+        </FileUrlCacheProvider>,
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Download file" }),
+      );
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining("18 MB"),
+      );
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(saveBinaryFileToLocal).not.toHaveBeenCalled();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("saves a restored remote file natively without opening a browser tab after a failed fetch", async () => {
+    jest.mocked(isTauriEnvironment).mockReturnValue(true);
+    jest.mocked(saveBinaryFileToLocal).mockResolvedValue("/Saved/a.zip");
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const open = jest.spyOn(window, "open").mockImplementation(() => null);
+    const originalFetch = global.fetch;
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 403 })
+      .mockResolvedValueOnce({
+        ok: true,
+        headers: { get: () => null },
+        body: {
+          getReader: () => ({
+            read: jest
+              .fn()
+              .mockResolvedValueOnce({ value: ORIGINAL_BYTES, done: false })
+              .mockResolvedValue({ done: true }),
+            cancel: jest.fn(),
+          }),
+        },
+      });
+    global.fetch = fetchMock;
+    try {
+      render(
+        <FileUrlCacheProvider
+          getCachedUrl={(id) =>
+            id === "file-1" ? "https://s3.example/a.zip?sig=1" : null
+          }
+          setCachedUrl={() => undefined}
+        >
+          <FileContentViewer
+            isOpen
+            onClose={() => undefined}
+            file={{
+              name: "a.zip",
+              type: "application/zip",
+              size: 8,
+              lastModified: 0,
+            }}
+            fileName="a.zip"
+            fileId="file-1"
+          />
+        </FileUrlCacheProvider>,
+      );
+      const download = await screen.findByRole("button", {
+        name: "Download file",
+      });
+
+      await act(async () => {
+        fireEvent.click(download);
+      });
+      expect(toast.error).toHaveBeenCalledWith("Failed to download file");
+      expect(saveBinaryFileToLocal).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+
+      await act(async () => {
+        fireEvent.click(download);
+      });
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        "https://s3.example/a.zip?sig=1",
+      );
+      expect(savedBytes()).toEqual(Array.from(ORIGINAL_BYTES));
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      global.fetch = originalFetch;
+      open.mockRestore();
+      jest.mocked(console.error).mockRestore();
+    }
   });
 
   it("renders valid in-memory PDFs in the native PDF iframe", async () => {
@@ -172,5 +420,106 @@ describe("FileContentViewer", () => {
     ).toBeInTheDocument();
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(container.querySelector("iframe")).not.toBeInTheDocument();
+  });
+
+  it("reads a PowerShell file with a UTF-16LE byte order mark", async () => {
+    const bytes = Uint8Array.of(0xff, 0xfe, 0x23, 0, 0x20, 0, 0xe9, 0);
+    const file = new File([bytes], "setup.ps1");
+    // jsdom lacks the browser's Blob reading methods.
+    jest.spyOn(file, "slice").mockReturnValue(
+      Object.assign(new Blob([bytes]), {
+        text: async () => new TextDecoder().decode(bytes),
+        arrayBuffer: async () => bytes.buffer,
+      }),
+    );
+    renderViewer(file);
+    expect(await screen.findByText("# é")).toBeVisible();
+  });
+
+  it("keeps the final UTF-16BE character in a partial PowerShell draft", async () => {
+    const originalFetch = global.fetch;
+    const bytes = Uint8Array.of(0xfe, 0xff, 0, 0x23, 0, 0x20, 0, 0xe9);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 206,
+      headers: new Headers({ "content-range": "bytes 0-7/20" }),
+      arrayBuffer: async () => bytes.buffer,
+    });
+    try {
+      const file = { name: "draft.ps1", type: "", size: 20, lastModified: 0 };
+      render(
+        <FileUrlCacheProvider
+          getCachedUrl={() => "https://example.com/draft"}
+          setCachedUrl={() => undefined}
+        >
+          <FileContentViewer
+            isOpen
+            onClose={() => undefined}
+            file={file}
+            fileName={file.name}
+            fileId="draft"
+          />
+        </FileUrlCacheProvider>,
+      );
+      expect(await screen.findByText("# é")).toBeVisible();
+      expect(screen.getByText(/Preview truncated/)).toBeVisible();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it("fetches restored S3 text drafts with Range: bytes=0-524287 and marks 206 Partial Content truncated", async () => {
+    const originalFetch = global.fetch;
+    const raw = new TextEncoder().encode("prefix café");
+    const splitPrefix = raw.slice(0, raw.byteLength - 1); // Split trailing 2-byte é
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      status: 206,
+      headers: new Headers({
+        "content-range": `bytes 0-${splitPrefix.byteLength - 1}/10485760`,
+        "content-length": String(splitPrefix.byteLength),
+      }),
+      arrayBuffer: async () => splitPrefix.slice().buffer,
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      render(
+        <FileUrlCacheProvider
+          getCachedUrl={(id) =>
+            id === "file-s3-1" ? "https://s3.example/draft.log?sig=1" : null
+          }
+          setCachedUrl={() => undefined}
+        >
+          <FileContentViewer
+            isOpen
+            onClose={() => undefined}
+            file={{
+              name: "draft.log",
+              type: "text/plain",
+              size: 10 * 1024 * 1024,
+              lastModified: 0,
+            }}
+            fileName="draft.log"
+            fileId="file-s3-1"
+          />
+        </FileUrlCacheProvider>,
+      );
+
+      expect(await screen.findByText("prefix caf")).toBeVisible();
+      expect(
+        screen.getByText(
+          /Preview truncated\. Open the original file to view its full contents\./,
+        ),
+      ).toBeVisible();
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://s3.example/draft.log?sig=1",
+        expect.objectContaining({
+          headers: { Range: "bytes=0-524287" },
+        }),
+      );
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 });

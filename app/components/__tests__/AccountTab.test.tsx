@@ -26,13 +26,21 @@ let mockOnCancellationCompleted:
     }) => void)
   | undefined;
 
+let mockAuthState: {
+  user: { id: string } | null;
+  loading: boolean;
+  role?: string;
+  roles?: string[];
+} = { user: { id: "user_test" }, loading: false };
+let mockSubscription: "free" | "pro" | "pro-plus" | "ultra" | "team" = "pro";
+
 jest.mock("@workos-inc/authkit-nextjs/components", () => ({
-  useAuth: () => ({ user: { id: "user_test" }, loading: false }),
+  useAuth: () => mockAuthState,
 }));
 
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
-    subscription: "pro",
+    subscription: mockSubscription,
     setMigrateFromPentestgptDialogOpen: mockSetMigrateFromPentestgptDialogOpen,
   }),
 }));
@@ -86,12 +94,30 @@ jest.mock("../CancelSubscriptionDialog", () => ({
 
 const AccountTab = require("../AccountTab")
   .AccountTab as typeof import("../AccountTab").AccountTab;
+const { BillingAvailabilityProvider } =
+  require("@/app/contexts/BillingAvailability") as typeof import("@/app/contexts/BillingAvailability");
 
 describe("AccountTab", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockOnCancellationCompleted = undefined;
+    mockAuthState = { user: { id: "user_test" }, loading: false };
+    mockSubscription = "pro";
     window.history.replaceState(null, "", "/");
+  });
+
+  it("shows a self-hosted plan without billing controls or a Stripe lookup", () => {
+    render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <AccountTab />
+      </BillingAvailabilityProvider>,
+    );
+
+    expect(screen.getByText("HackerAI Pro")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /manage/i }),
+    ).not.toBeInTheDocument();
+    expect(mockGetSubscriptionCancellationStatus).not.toHaveBeenCalled();
   });
 
   it("shows the actual Stripe renewal amount and interval", async () => {
@@ -242,7 +268,11 @@ describe("AccountTab", () => {
     await waitFor(() => {
       expect(mockRedirectToBillingPortal).toHaveBeenCalledWith(
         "payment_method",
-        { surface: "account_settings", returnPath: "/" },
+        {
+          surface: "account_settings",
+          returnPath: "/",
+          renewalInvoiceId: "in_past_due",
+        },
       );
     });
     expect(queuedEvents()).toContainEqual([
@@ -253,6 +283,17 @@ describe("AccountTab", () => {
       }),
     ]);
     expect(window.location.hash).toBe("#payment-method");
+
+    const standalone = screen
+      .getAllByRole("button", { name: "Update card" })
+      .find((button) => !alert.contains(button));
+    await user.click(standalone!);
+    expect(mockRedirectToBillingPortal).toHaveBeenLastCalledWith(
+      "payment_method",
+      {
+        renewalInvoiceId: "in_past_due",
+      },
+    );
   });
 
   it("does not offer the direct payment update flow after retries are exhausted", async () => {
@@ -333,6 +374,14 @@ describe("AccountTab", () => {
     await waitFor(() => {
       expect(mockGetSubscriptionCancellationStatus).toHaveBeenCalledTimes(1);
     });
+    expect(mockOnCancellationCompleted).toBeUndefined();
+
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
+    await user.click(screen.getByText("Cancel subscription"));
+    await waitFor(() => {
+      expect(mockOnCancellationCompleted).toBeDefined();
+    });
 
     act(() => {
       mockOnCancellationCompleted?.({
@@ -346,7 +395,6 @@ describe("AccountTab", () => {
       screen.getByText(`Your plan stays active until ${expectedPeriodEnd}.`),
     ).toBeVisible();
 
-    const user = userEvent.setup();
     await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
 
     expect(screen.getByText("Cancellation scheduled")).toBeVisible();
@@ -366,11 +414,17 @@ describe("AccountTab", () => {
       expect(mockGetSubscriptionCancellationStatus).toHaveBeenCalledTimes(1);
     });
 
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
+    await user.click(screen.getByText("Cancel subscription"));
+    await waitFor(() => {
+      expect(mockOnCancellationCompleted).toBeDefined();
+    });
+
     act(() => {
       mockOnCancellationCompleted?.({ cancelAtPeriodEnd: false });
     });
 
-    const user = userEvent.setup();
     await user.click(screen.getAllByRole("button", { name: /manage/i })[0]);
 
     expect(screen.getByText("No active subscription")).toBeVisible();
@@ -534,6 +588,58 @@ describe("AccountTab", () => {
     await waitFor(() => {
       expect(screen.queryByText("Pause scheduled.")).not.toBeInTheDocument();
     });
+  });
+
+  it("refreshes team billing controls via lightweight /api/team/role on remount without calling /api/team/members", async () => {
+    const fetchSpy = jest.fn();
+    const originalFetch = global.fetch;
+    global.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      // Cached role says member, but the user was promoted to admin mid-session.
+      mockSubscription = "team";
+      mockAuthState = {
+        user: { id: "user_promoted" },
+        loading: false,
+        role: "member",
+      };
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ isAdmin: true }),
+      });
+      mockGetSubscriptionCancellationStatus.mockResolvedValue({
+        hasActiveSubscription: true,
+        cancelAtPeriodEnd: false,
+      } as never);
+
+      const first = render(<AccountTab />);
+
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledWith(
+          "/api/team/role",
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
+        );
+      });
+      await waitFor(() => {
+        expect(mockGetSubscriptionCancellationStatus).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.getAllByRole("button", { name: /manage/i }).length).toBe(2);
+      expect(
+        fetchSpy.mock.calls.some(([url]) => String(url).includes("/members")),
+      ).toBe(false);
+      first.unmount();
+
+      // When SettingsDialog already resolved the role, AccountTab skips duplicate fetch.
+      fetchSpy.mockClear();
+      render(<AccountTab teamAdminOverride={false} />);
+      expect(
+        screen.queryByRole("button", { name: /manage/i }),
+      ).not.toBeInTheDocument();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      global.fetch = originalFetch;
+      mockSubscription = "pro";
+      mockAuthState = { user: { id: "user_test" }, loading: false };
+    }
   });
 });
 

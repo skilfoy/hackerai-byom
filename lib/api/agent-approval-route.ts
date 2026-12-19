@@ -3,7 +3,7 @@ import { runs, sessions } from "@trigger.dev/sdk";
 
 import { workos } from "@/app/api/workos";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
-import { getChatById } from "@/lib/db/actions";
+import { getChatStatusForBackend } from "@/lib/db/actions";
 import { ChatSDKError } from "@/lib/errors";
 import { signAgentToolApprovalInput } from "@/lib/chat/agent-approval-authorization";
 import {
@@ -14,6 +14,7 @@ import {
 import type { AgentApiEndpoint } from "@/lib/api/agent-endpoints";
 import { handleAgentRouteError } from "@/lib/api/agent-route-errors";
 import { AGENT_APPROVAL_PROTOCOL_VERSION } from "@/lib/api/agent-approval-session";
+import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-retrieve";
 
 type ApprovalDecisionValue = {
   type: "agent-tool-approval";
@@ -59,6 +60,25 @@ const APPROVAL_TARGET_KINDS = new Set<AgentToolApprovalGrantKind>([
   "terminal_interaction",
   "file_change",
 ]);
+
+const inactiveApprovalResponse = () =>
+  new NextResponse("Agent approval no longer active", { status: 409 });
+
+/** Trigger's definitive closed-session rejection from appending this decision. */
+function isClosedSessionAppend(error: unknown): boolean {
+  try {
+    if (!(error instanceof Error)) return false;
+    const own = (key: string) =>
+      Object.getOwnPropertyDescriptor(error, key)?.value;
+    return (
+      own("name") === "TriggerApiError" &&
+      own("status") === 409 &&
+      own("message") === "Cannot append to a closed session"
+    );
+  } catch {
+    return false;
+  }
+}
 
 const parseApprovalDecision = (
   value: unknown,
@@ -169,7 +189,7 @@ export const createAgentApprovalPost =
       }
 
       stage = "authorize_chat";
-      const chat = await getChatById({ id: chatId });
+      const chat = await getChatStatusForBackend({ id: chatId });
       if (!chat || chat.user_id !== userId) {
         return new NextResponse("Forbidden", { status: 403 });
       }
@@ -180,15 +200,13 @@ export const createAgentApprovalPost =
         pending?.approvalId !== decision.approvalId ||
         pending?.toolCallId !== decision.toolCallId
       ) {
-        return new NextResponse("Agent approval no longer active", {
-          status: 409,
-        });
+        return inactiveApprovalResponse();
       }
       runId = chat.active_trigger_run_id;
 
       stage = "verify_trigger_state";
       const [run, session] = (await Promise.all([
-        runs.retrieve(runId),
+        runs.retrieve(runId, SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS),
         sessions.retrieve(approvalSessionId),
       ])) as [TriggerRunSnapshot, TriggerSessionSnapshot];
       const metadata = getMetadata(run.metadata);
@@ -201,9 +219,7 @@ export const createAgentApprovalPost =
         metadata.approvalSessionId !== approvalSessionId ||
         metadata.approvalProtocolVersion !== AGENT_APPROVAL_PROTOCOL_VERSION
       ) {
-        return new NextResponse("Agent approval no longer active", {
-          status: 409,
-        });
+        return inactiveApprovalResponse();
       }
 
       stage = "sign_and_append";
@@ -224,9 +240,14 @@ export const createAgentApprovalPost =
         },
       };
       const signedInput = signAgentToolApprovalInput(unsignedInput);
-      await sessions.open(approvalSessionId).in.send(signedInput, {
-        additionalHeaders: { "X-Part-Id": partId },
-      });
+      try {
+        await sessions.open(approvalSessionId).in.send(signedInput, {
+          additionalHeaders: { "X-Part-Id": partId },
+        });
+      } catch (error) {
+        if (isClosedSessionAppend(error)) return inactiveApprovalResponse();
+        throw error;
+      }
 
       return NextResponse.json({ accepted: true });
     } catch (error) {

@@ -40,7 +40,6 @@ jest.mock("@/lib/ai/inference", () => ({
 }));
 const mockSummaryModels = new Map<string, LanguageModel>();
 jest.mock("@/lib/ai/providers", () => ({
-  KIMI_K3_SLUG: "moonshotai/kimi-k3",
   myProvider: {
     languageModel: (name: string) => {
       const model = mockSummaryModels.get(name);
@@ -51,8 +50,8 @@ jest.mock("@/lib/ai/providers", () => ({
 }));
 
 const SYSTEM = "You are a bounded HackerAI worker.";
-const PRIMARY_SUMMARY_MODEL = "model-glm-5.3-flash";
-const FALLBACK_SUMMARY_MODEL = "model-deepseek-v4-flash-vision-pro";
+const PRIMARY_SUMMARY_MODEL = "model-deepseek-v4.1-flash-1017-pro";
+const FALLBACK_SUMMARY_MODEL = "model-glm-5.3-flash";
 // Well above the 256k threshold and 276k budget after tokenization.
 const OVERSIZED = "evidence ".repeat(290_000);
 
@@ -80,6 +79,12 @@ const structuredSummary = (marker: string) =>
   getCompactionSections("agent")
     .map((section) => `## ${section}\n${marker}`)
     .join("\n\n");
+const structuredJsonSummary = (marker: string) =>
+  JSON.stringify(
+    Object.fromEntries(
+      getCompactionSections("agent").map((section) => [section, marker]),
+    ),
+  );
 const summaryModel = (text: string, usage: { input: number; output: number }) =>
   new MockLanguageModelV3({
     doGenerate: async () => ({
@@ -321,7 +326,7 @@ describe("subagent model context at the SDK boundary", () => {
       input: 500,
       output: 50,
     });
-    const accepted = summaryModel(structuredSummary("SUMMARY-CHECKPOINT"), {
+    const accepted = summaryModel(structuredJsonSummary("SUMMARY-CHECKPOINT"), {
       input: 1_000,
       output: 100,
     });
@@ -491,7 +496,13 @@ describe("subagent model context at the SDK boundary", () => {
         throw new Error("summary provider down");
       },
     });
+    const failingFallback = new MockLanguageModelV3({
+      doGenerate: async () => {
+        throw new Error("fallback summary provider down");
+      },
+    });
     mockSummaryModels.set(PRIMARY_SUMMARY_MODEL, failing);
+    mockSummaryModels.set(FALLBACK_SUMMARY_MODEL, failingFallback);
     const objective = user("OBJECTIVE");
     const { context, usageTracker } = createHarness({
       history: [objective, ...toolPair("big", OVERSIZED)],

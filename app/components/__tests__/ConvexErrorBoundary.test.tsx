@@ -6,7 +6,7 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import { StrictMode, type ErrorInfo } from "react";
+import { StrictMode, useEffect, type ErrorInfo } from "react";
 import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import { ConvexError } from "convex/values";
 
@@ -26,6 +26,8 @@ const { ConvexErrorBoundary } =
   require("../ConvexErrorBoundary") as typeof import("../ConvexErrorBoundary");
 const { getReactBoundaryDiagnostics, startReactBoundaryDiagnostics } =
   require("@/lib/posthog/react-boundary-diagnostics") as typeof import("@/lib/posthog/react-boundary-diagnostics");
+const { rehypeMarkdownDirection } =
+  require("@/lib/chat/markdown-direction") as typeof import("@/lib/chat/markdown-direction");
 const errorInfo = { componentStack: "" } as ErrorInfo;
 
 const createBoundary = () => new ConvexErrorBoundary({ children: null });
@@ -403,6 +405,118 @@ describe("ConvexErrorBoundary", () => {
     });
   });
 
+  describe("Markdown direction failure context", () => {
+    const failure = new Error("PRIVATE direction failure /tmp/secret");
+    let failing = false;
+    // A real direction pass over an RTL block whose second child throws while
+    // paths are isolated, so the boundary sees the helper's tagged object.
+    const Markdown = () => {
+      if (failing) {
+        rehypeMarkdownDirection()({
+          type: "root",
+          children: [
+            {
+              type: "element",
+              tagName: "p",
+              properties: {},
+              children: [
+                { type: "text", value: "افتح الملف ثم أكمل" },
+                {
+                  type: "element",
+                  tagName: "span",
+                  children: [],
+                  get properties(): Record<string, unknown> {
+                    throw failure;
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return <p>Chat ready</p>;
+    };
+    const directionContext = [
+      "react_boundary_failure_context",
+      {
+        version: 1,
+        failure_family: "markdown_direction",
+        boundary_scope: "chat_content",
+        markdown_direction_phase: "isolation",
+        markdown_direction_prose_length: "lt_256",
+        markdown_direction_word_length: "unknown",
+      },
+    ];
+    let consoleError: ReturnType<typeof jest.spyOn>;
+    const renderFailing = () => {
+      failing = true;
+      render(
+        <ConvexErrorBoundary diagnosticScope="chat_content">
+          <Markdown />
+        </ConvexErrorBoundary>,
+      );
+    };
+    const expectOriginalFallback = () => {
+      expect(
+        screen.getByRole("heading", { name: "Something went wrong" }),
+      ).toBeInTheDocument();
+      expect(toast.error).toHaveBeenLastCalledWith("Something went wrong", {
+        description: "Please try refreshing the page.",
+      });
+      expect(consoleError).toHaveBeenLastCalledWith(
+        "ConvexErrorBoundary caught an error:",
+        failure,
+        expect.anything(),
+      );
+    };
+
+    beforeEach(() => {
+      failing = false;
+      consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+
+    it("reports only fixed phase and buckets once per caught Error object", () => {
+      renderFailing();
+
+      expectOriginalFallback();
+      expect(capture.mock.calls).toEqual([directionContext]);
+      expect(failure.message).toBe("PRIVATE direction failure /tmp/secret");
+      expect(JSON.stringify(capture.mock.calls)).not.toMatch(
+        /PRIVATE|secret|tmp|افتح/,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+      expectOriginalFallback();
+      expect(capture).toHaveBeenCalledTimes(1);
+
+      failing = false;
+      fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+      expect(screen.getByText("Chat ready")).toBeInTheDocument();
+      expect(capture).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["unidentified", null, OWNER],
+      ["not permitted", OWNER, null],
+      ["a different permitted owner", OWNER, "another-owner"],
+    ])(
+      "sends nothing while the owner is %s, then reports for the identified owner",
+      (_label, identified, allowed) => {
+        identity.mockReturnValue(identified);
+        permitted.mockReturnValue(allowed);
+        renderFailing();
+        expectOriginalFallback();
+        expect(capture).not.toHaveBeenCalled();
+
+        identity.mockReturnValue(OWNER);
+        permitted.mockReturnValue(OWNER);
+        fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+        expectOriginalFallback();
+        expect(capture.mock.calls).toEqual([directionContext]);
+      },
+    );
+  });
+
   describe("nearby context for retained exceptions", () => {
     let stopObserver: () => void;
     const mountedScopes = () => {
@@ -568,6 +682,53 @@ describe("ConvexErrorBoundary", () => {
       });
       expect(capture.mock.calls).toEqual([failureContext("chat_content")]);
       expect(recentCatch()).toEqual(["none", undefined]);
+    });
+
+    it("resets an active error fallback when resetKey changes without remounting healthy children", () => {
+      let mountCount = 0;
+      const Child = ({ shouldThrow }: { shouldThrow: boolean }) => {
+        useEffect(() => {
+          mountCount += 1;
+        }, []);
+        if (shouldThrow) {
+          throw new Error("boom");
+        }
+        return <p>Healthy chat</p>;
+      };
+
+      const view = render(
+        <ConvexErrorBoundary resetKey="/c/chat-a">
+          <Child shouldThrow={false} />
+        </ConvexErrorBoundary>,
+      );
+      expect(screen.getByText("Healthy chat")).toBeInTheDocument();
+      expect(mountCount).toBe(1);
+
+      // Changing resetKey while healthy must not remount the persistent child.
+      view.rerender(
+        <ConvexErrorBoundary resetKey="/c/chat-b">
+          <Child shouldThrow={false} />
+        </ConvexErrorBoundary>,
+      );
+      expect(mountCount).toBe(1);
+
+      // Throwing enters the error fallback for chat-b.
+      view.rerender(
+        <ConvexErrorBoundary resetKey="/c/chat-b">
+          <Child shouldThrow={true} />
+        </ConvexErrorBoundary>,
+      );
+      expect(
+        screen.getByRole("heading", { name: "Something went wrong" }),
+      ).toBeInTheDocument();
+
+      // Navigating to another chat resets the failed boundary automatically.
+      view.rerender(
+        <ConvexErrorBoundary resetKey="/c/chat-c">
+          <Child shouldThrow={false} />
+        </ConvexErrorBoundary>,
+      );
+      expect(screen.getByText("Healthy chat")).toBeInTheDocument();
     });
   });
 });

@@ -27,6 +27,8 @@ import {
   isThisMonth,
 } from "date-fns";
 import { useGlobalStateActions } from "../contexts/GlobalState";
+import { useSharedChatList } from "../contexts/ChatLayoutLists";
+import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useChats } from "../hooks/useChats";
 import {
@@ -35,6 +37,7 @@ import {
   splitTextBySearchTerm,
 } from "@/lib/utils/message-search";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
+import { hasOpenChatComputerSidebarState } from "@/lib/utils/client-storage";
 
 interface MessageSearchResult {
   id: string;
@@ -66,14 +69,23 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   const { user } = useAuth();
   const router = useRouter();
   const convex = useConvex();
-  const { setChatSidebarOpen, closeSidebar, markChatNavigationStarted } =
-    useGlobalStateActions();
+  const {
+    setChatSidebarOpen,
+    closeSidebar,
+    markChatNavigationStarted,
+    initializeChat,
+    setOptimisticChatId,
+  } = useGlobalStateActions();
+  const routePresentation = useOptionalChatRoutePresentation();
   const isMobile = useIsMobile();
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  // Only fetch chats when dialog is open and there's no search query
+  // Reuse the layout's paginated chat subscription when available; only open a
+  // fallback subscription when rendered standalone without ChatLayout.
+  const sharedChatList = useSharedChatList();
   const shouldFetchChats = isOpen && !searchQuery.trim();
-  const chatsQuery = useChats(shouldFetchChats);
+  const fallbackChatsQuery = useChats(shouldFetchChats && !sharedChatList);
+  const chatsQuery = sharedChatList ?? fallbackChatsQuery;
   const chats = chatsQuery.results ?? [];
   const trimmedDebouncedQuery = debouncedQuery.trim();
   const isSearchReady =
@@ -87,7 +99,9 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   >(null);
   const [continueCursor, setContinueCursor] = useState<string | null>(null);
   const loaderRef = useRef<HTMLDivElement>(null);
-  const chatsLoaderRef = useRef<HTMLDivElement>(null);
+  const [chatsLoaderEl, setChatsLoaderEl] = useState<HTMLDivElement | null>(
+    null,
+  );
   const observerRef = useRef<IntersectionObserver | null>(null);
   const chatsObserverRef = useRef<IntersectionObserver | null>(null);
   const searchGenerationRef = useRef(0);
@@ -261,6 +275,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
 
     // Only set up observer if we have chats and can load more, and no search query
     if (
+      chatsLoaderEl &&
       chatsQuery.status === "CanLoadMore" &&
       !debouncedQuery.trim() &&
       chats.length > 0
@@ -283,10 +298,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
         }
       }, options);
 
-      const currentLoader = chatsLoaderRef.current;
-      if (currentLoader) {
-        chatsObserverRef.current.observe(currentLoader);
-      }
+      chatsObserverRef.current.observe(chatsLoaderEl);
     }
 
     return () => {
@@ -301,18 +313,29 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     chatsQuery.loadMore,
     chatsQuery.isLoading,
     chats.length,
+    chatsLoaderEl,
   ]);
 
-  const handleChatClick = (chatId: string) => {
-    // Close computer sidebar when navigating to a chat
-    closeSidebar();
+  const handleChatClick = (chatId: string, chatTitle?: string) => {
+    // Keep the split panel open when the destination chat also remembers it open.
+    if (!hasOpenChatComputerSidebarState(chatId, user?.id)) {
+      closeSidebar({ preserveForChat: true });
+    }
 
     // Close chat sidebar only on mobile for better UX
     if (isMobile) {
       setChatSidebarOpen(false);
     }
 
-    markChatNavigationStarted();
+    if (chatTitle) {
+      routePresentation?.setChatPreview({ id: chatId, title: chatTitle });
+    }
+    setOptimisticChatId?.(chatId);
+    if (initializeChat) {
+      initializeChat(chatId);
+    } else {
+      markChatNavigationStarted();
+    }
     router.push(`/c/${chatId}`);
     onClose();
   };
@@ -458,7 +481,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                           <div
                             key={chat.id}
                             className="px-6 py-3 hover:bg-muted/50 cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
-                            onClick={() => handleChatClick(chat.id)}
+                            onClick={() => handleChatClick(chat.id, chat.title)}
                           >
                             <div className="flex items-center gap-3">
                               <MessageSquare
@@ -481,7 +504,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                     chats.length > 0 &&
                     !chatsQuery.isLoading && (
                       <div
-                        ref={chatsLoaderRef}
+                        ref={setChatsLoaderEl}
                         className="flex justify-center py-4 text-muted-foreground"
                       >
                         <div className="text-sm">Scroll for more tasks...</div>
@@ -539,7 +562,9 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                   <div
                     key={`${message.id}-${index}`}
                     className="px-6 py-3 hover:bg-muted/50 cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
-                    onClick={() => handleChatClick(message.chat_id)}
+                    onClick={() =>
+                      handleChatClick(message.chat_id, message.chat_title)
+                    }
                   >
                     <div className="flex items-start justify-between gap-3 mb-2">
                       <div className="flex items-center gap-3 min-w-0">

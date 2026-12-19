@@ -8,9 +8,10 @@ import {
   utcDay,
 } from "./unitEconomicsLib";
 import {
-  getUsageModelLabel,
+  getPublicUsageModelFields,
   usageModelSelectionValidator,
 } from "./lib/usageModelSelection";
+import { NORMAL_USAGE_MULTIPLIER } from "../lib/rate-limit/usage-pricing";
 
 const typeValidator = v.union(
   v.literal("included"),
@@ -27,14 +28,6 @@ const usageDeductionFailureReasonValidator = v.union(
   v.literal("auto_reload_failed"),
   v.literal("deduction_failed"),
 );
-
-const cleanModelName = (model: string): string =>
-  model
-    .replace(/^model-/, "")
-    .replace(/^fallback-/, "")
-    .replace(/-model$/, "")
-    .replace(/^[a-z-]+\//, "")
-    .replace(/-\d{8}$/, "");
 
 /**
  * Insert a usage log record (called from backend after each request).
@@ -272,9 +265,13 @@ export const getDailyUsageSummary = query({
       .collect();
 
     for (const row of rollups) {
+      // Scale included raw spend by NORMAL_USAGE_MULTIPLIER to match the
+      // included credit balance unit (1.2x), and exclude Extra Usage spend so
+      // Max/on-demand runs do not make included credits look like they are
+      // draining faster.
       dailyMap.set(
         row.day,
-        row.included_usage_cost_dollars + row.extra_usage_cost_dollars,
+        row.included_usage_cost_dollars * NORMAL_USAGE_MULTIPLIER,
       );
     }
 
@@ -318,18 +315,7 @@ export const getUserUsageLogs = query({
         _id: log._id,
         _creationTime: log._creationTime,
         assistant_message_id: log.assistant_message_id,
-        // `model` stays the recorded route for CSV export compatibility.
-        model: cleanModelName(log.model),
-        model_label: getUsageModelLabel(
-          cleanModelName(log.model),
-          log.model_selection,
-        ),
-        initial_model: log.model_selection?.fallback_model
-          ? cleanModelName(log.model_selection.initial_model)
-          : undefined,
-        fallback_model: log.model_selection?.fallback_model
-          ? cleanModelName(log.model_selection.fallback_model)
-          : undefined,
+        ...getPublicUsageModelFields(log.model, log.model_selection),
         type: log.type as "included" | "extra" | "mixed",
         input_tokens: log.input_tokens,
         output_tokens: log.output_tokens,

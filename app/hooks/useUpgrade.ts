@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createCheckoutNavigationDiagnostics } from "@/lib/billing/checkout-navigation-diagnostics";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
@@ -19,14 +19,23 @@ import {
   getRecentCheckoutNavigation,
   rememberCheckoutNavigation,
 } from "@/lib/billing/checkout-navigation-guard";
-import {
-  proMonthlyPricingExperimentProperties,
-  type ProMonthlyPricingExperimentPresentation,
-} from "@/lib/experiments/pro-monthly-pricing";
+import { markSubscriptionStatusDirty } from "@/lib/billing/client";
+import { openSubscriptionCheckout } from "./useTauri";
 
 // Keep a tab's upgrade ownership across pricing dialog remounts. Server routes
 // remain authoritative across page loads and tabs, including open-session reuse.
 let upgradeInFlight = false;
+
+/**
+ * `navigationStarted`: this page is leaving for checkout, so keep showing
+ * progress. `authRecoveryStale`: the server refused a checkout-authentication
+ * recovery as no longer safe; nothing was started and no fallback is attempted.
+ */
+export type UpgradeResult = {
+  openedInBrowser: boolean;
+  navigationStarted?: true;
+  authRecoveryStale?: true;
+};
 
 export const useUpgrade = () => {
   const { user, organizationId } = useAuth();
@@ -36,6 +45,20 @@ export const useUpgrade = () => {
   );
   const billingScope = `${user?.id ?? ""}:${organizationId ?? ""}`;
   const billingReviewRequired = billingReviewScope === billingScope;
+
+  // Returning from Stripe with the back button can restore this page from the
+  // back/forward cache with the finished navigation's lock still held, which
+  // would ignore every later click. The recent-navigation guard still stops
+  // an immediate duplicate redirect.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      upgradeInFlight = false;
+      setUpgradeLoading(false);
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, []);
 
   const handleUpgrade = async (
     planKey?: PaidFunnelPlan,
@@ -47,19 +70,20 @@ export const useUpgrade = () => {
       surface?: string;
       reason?: string;
       limit_type?: string;
-      pricing_experiment?: ProMonthlyPricingExperimentPresentation;
+      /** Opaque recovery token for /api/subscribe only; never sent to analytics. */
+      authRecoveryAttempt?: string;
     } = {},
-  ) => {
+  ): Promise<UpgradeResult> => {
     e?.preventDefault();
 
     // Prevent duplicate submits
     if (upgradeInFlight) {
-      return;
+      return { openedInBrowser: false };
     }
 
     if (!user) {
       toast.error("Please sign in to upgrade");
-      return;
+      return { openedInBrowser: false };
     }
 
     const selectedPlan = planKey || "pro-monthly-plan";
@@ -67,7 +91,13 @@ export const useUpgrade = () => {
       const recentNavigation = getRecentCheckoutNavigation({
         plan: selectedPlan,
       });
-      if (recentNavigation) {
+      // A confirmed failure can return within the 30-second double-click
+      // window. Only the guarded immediate path can resume that exact open
+      // session, with no fallback to creation. Keep the in-flight lock above.
+      if (
+        recentNavigation &&
+        !analyticsContext.authRecoveryAttempt?.startsWith("i.")
+      ) {
         captureAuthenticatedEvent(
           PAID_FUNNEL_EVENTS.checkoutRedirectSuppressed,
           {
@@ -82,15 +112,12 @@ export const useUpgrade = () => {
             limit_type: analyticsContext.limit_type,
             suppression_reason: "recent_navigation",
             guard_window_ms: CHECKOUT_NAVIGATION_GUARD_WINDOW_MS,
-            ...proMonthlyPricingExperimentProperties(
-              analyticsContext.pricing_experiment,
-            ),
           },
         );
         toast.info("Checkout is already opening", {
           description: "Wait a moment before trying again.",
         });
-        return;
+        return { openedInBrowser: false };
       }
     }
 
@@ -110,14 +137,17 @@ export const useUpgrade = () => {
       const requestBody: {
         plan: string;
         quantity?: number;
+        returnPath?: string;
         checkoutAttemptId: string;
         source?: string;
         surface?: string;
         reason?: string;
         limitType?: string;
         fromTier?: string;
+        authRecoveryAttempt?: string;
       } = {
         plan: selectedPlan,
+        returnPath: window.location.pathname,
         checkoutAttemptId,
         source: analyticsContext.source,
         surface: analyticsContext.surface,
@@ -129,6 +159,9 @@ export const useUpgrade = () => {
       // Add quantity for team plans
       if (quantity && quantity > 1) {
         requestBody.quantity = quantity;
+      }
+      if (analyticsContext.authRecoveryAttempt) {
+        requestBody.authRecoveryAttempt = analyticsContext.authRecoveryAttempt;
       }
 
       // Use regular checkout for new subscriptions (free users)
@@ -151,9 +184,6 @@ export const useUpgrade = () => {
           reason: analyticsContext.reason,
           limit_type: analyticsContext.limit_type,
           checkout_type: "new_subscription",
-          ...proMonthlyPricingExperimentProperties(
-            analyticsContext.pricing_experiment,
-          ),
         });
 
         const res = await fetch("/api/subscribe", {
@@ -174,12 +204,6 @@ export const useUpgrade = () => {
 
         if (!res.ok) {
           diagnostics.failed("http_error", res.status);
-          if (data?.code === "pricing_offer_changed") {
-            toast.info("Your plan options changed", {
-              description: "Select a plan from the updated options.",
-            });
-            return "pricing_offer_changed" as const;
-          }
           if (data?.code === "recent_renewal_payment_needs_review") {
             setBillingReviewScope(billingScope);
             toast.error("Your previous subscription payment needs review", {
@@ -191,31 +215,41 @@ export const useUpgrade = () => {
                 onClick: () => openSettingsDialog("Account"),
               },
             });
-            return;
+            return { openedInBrowser: false };
+          }
+          if (
+            analyticsContext.authRecoveryAttempt &&
+            data?.code === "checkout_auth_recovery_stale"
+          ) {
+            // The caller shows the stale state in place; a toast would repeat it.
+            return { openedInBrowser: false, authRecoveryStale: true };
           }
           toast.error(
             data?.error || `Something went wrong (HTTP ${res.status})`,
           );
-          return;
+          return { openedInBrowser: false };
         }
 
         if (invalidJson) {
           diagnostics.failed("invalid_json", res.status);
           toast.error("Unknown error creating checkout session");
-          return;
+          return { openedInBrowser: false };
         }
 
-        const { error, url, pricingExperiment } = data ?? {};
+        const { error, url } = data ?? {};
 
         if (typeof url === "string" && url) {
           failureStage = "navigation_exception";
           diagnostics.navigationRequested();
-          window.location.href = url;
+          const openedInBrowser = await openSubscriptionCheckout(url);
           rememberCheckoutNavigation({
             attemptId: checkoutAttemptId,
             plan: selectedPlan,
             startedAt: Date.now(),
           });
+          if (openedInBrowser) {
+            diagnostics.openedInExternalBrowser();
+          }
           captureAuthenticatedEvent("checkout_redirected", {
             checkout_attempt_id: checkoutAttemptId,
             plan: selectedPlan,
@@ -227,13 +261,14 @@ export const useUpgrade = () => {
             reason: analyticsContext.reason,
             limit_type: analyticsContext.limit_type,
             checkout_type: "new_subscription",
-            ...proMonthlyPricingExperimentProperties(
-              pricingExperiment ?? analyticsContext.pricing_experiment,
-            ),
             billing_interval: billingInterval,
+            ...(openedInBrowser && { opened_in_browser: true }),
           });
+          if (openedInBrowser) {
+            return { openedInBrowser: true };
+          }
           navigationStarted = true;
-          return;
+          return { openedInBrowser: false, navigationStarted: true };
         }
 
         diagnostics.failed("missing_checkout_url", res.status);
@@ -284,7 +319,7 @@ export const useUpgrade = () => {
           toast.error(
             result.error || `Something went wrong (HTTP ${res.status})`,
           );
-          return;
+          return { openedInBrowser: false };
         }
 
         if (result.success) {
@@ -295,8 +330,18 @@ export const useUpgrade = () => {
           window.location.href = url.toString();
           navigationStarted = true;
         } else if (result.invoiceUrl) {
-          // Payment failed, redirect to invoice payment page
-          window.location.href = result.invoiceUrl;
+          // Payment failed, open hosted invoice payment page (system browser on Desktop)
+          markSubscriptionStatusDirty();
+          const openedInBrowser = await openSubscriptionCheckout(
+            result.invoiceUrl,
+            {
+              nextStep:
+                "Finish paying the invoice in your browser, then return here.",
+            },
+          );
+          if (openedInBrowser) {
+            return { openedInBrowser: true };
+          }
           navigationStarted = true;
         } else if (result.error) {
           toast.error(`Error: ${result.error}`);
@@ -304,6 +349,7 @@ export const useUpgrade = () => {
           toast.error("Unknown error updating subscription");
         }
       }
+      return { openedInBrowser: false };
     } catch (err) {
       diagnostics?.failed(failureStage);
       // Surface real error messages when err is an Error
@@ -312,6 +358,7 @@ export const useUpgrade = () => {
       } else {
         toast.error("An unexpected error occurred");
       }
+      return { openedInBrowser: false };
     } finally {
       if (!navigationStarted) {
         upgradeInFlight = false;

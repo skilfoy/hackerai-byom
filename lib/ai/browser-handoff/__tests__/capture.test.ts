@@ -1890,27 +1890,41 @@ describe("passive fresh screenshot-only capture", () => {
     },
   );
 
-  it.each<[string, boolean, number | undefined]>([
-    ["a nonfresh view", false, undefined],
-    ["a caller-supplied port", true, 1234],
-  ])(
-    "ignores the opt-in for %s and keeps the bridge frame and its size",
-    async (_case, requireFresh, streamPort) => {
-      const sandbox = fixture();
-      sandbox.files.read.mockResolvedValue(await jpeg(37, 23));
-      const result = await captureBrowserFrame(
-        sandbox as unknown as Sandbox,
-        location,
-        "default",
-        requireFresh,
-        streamPort,
-        undefined,
-        { freshScreenshotOnly: true },
-      );
-      expect(bridgeCalls(sandbox.commands.run)).toBe(1);
-      expect(result).toMatchObject({ width: 800, height: 600 });
-    },
-  );
+  it("ignores the opt-in for a nonfresh view and keeps the bridge frame and its size", async () => {
+    const sandbox = fixture();
+    sandbox.files.read.mockResolvedValue(await jpeg(37, 23));
+    const result = await captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      false,
+      undefined,
+      undefined,
+      { freshScreenshotOnly: true },
+    );
+    expect(bridgeCalls(sandbox.commands.run)).toBe(1);
+    expect(result).toMatchObject({ width: 800, height: 600 });
+  });
+
+  it("skips the bridge frame for a caller-supplied port when freshScreenshotOnly is requested", async () => {
+    const screenshot = await jpeg(37, 23);
+    const sandbox = stalledBridgeFixture(screenshot);
+    const result = await captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      1234,
+      undefined,
+      { freshScreenshotOnly: true },
+    );
+    expect(bridgeCalls(sandbox.commands.run)).toBe(0);
+    expect(result).toMatchObject({
+      image: `data:image/jpeg;base64,${screenshot.toString("base64")}`,
+      width: 37,
+      height: 23,
+    });
+  });
 
   it("keeps the bridge size for a strict fresh capture without the opt-in", async () => {
     const screenshot = await jpeg(37, 23);
@@ -3428,12 +3442,173 @@ it("never projects the pre-socket OPEN proof for a lookup without the closed opt
   expect(context).not.toHaveProperty("capture_open_pre_socket_v1");
 });
 
+/** That exit2 packet with no proof, beside the latest wrapper's own exit-0 selected CLOSE. */
+const closePublicationPacket = (override: Record<string, unknown> = {}) =>
+  closeProofPacket({
+    cp1: 0,
+    wrapper_receipt_version: 1,
+    wrapper_action: "close",
+    wrapper_phase: "completed",
+    wrapper_exit: 0,
+    wrapper_session_matches: true,
+    wrapper_age: "lt10s",
+    k1: 4,
+    l1: [1, 0, 0],
+    c1: 4,
+    ...override,
+  });
+
+it.each([
+  [0, "arguments_rejected", true],
+  [1, "namespace_declared", true],
+  [2, "routing_changed", true],
+  [3, "socket_unmeasured", true],
+  [4, "socket_missing", true],
+  [5, "socket_invalid", true],
+  [6, "socket_unreadable", true],
+  [7, "publication_failed", true],
+  [8, "published", true],
+  [4, "socket_missing", false],
+])(
+  "projects the selected CLOSE's proof decision %j (%s, fresh: %s) beside its absent proof",
+  async (c1, publication, requireFresh) => {
+    const context = await observeStatusExit(
+      2,
+      closePublicationPacket({ c1 }),
+      requireFresh,
+    );
+    const { capture_close_proof_publication_v1: projected, ...existing } =
+      context;
+    expect(projected).toBe(publication);
+    // Every existing field is unchanged beside the one new field.
+    expect(existing).toEqual(
+      await observeStatusExit(
+        2,
+        closePublicationPacket({ c1: undefined }),
+        requireFresh,
+      ),
+    );
+    expect(existing).toMatchObject({
+      capture_close_proof_failure_v1: "proof_absent",
+      capture_wrapper_action: "close",
+      capture_close_scope: "selected_session",
+      capture_close_age: "lt10s",
+    });
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each<[string, Record<string, unknown>, number?]>([
+  ["an older writer", { c1: undefined }],
+  ["an out-of-range code", { c1: 9 }],
+  ["a negative code", { c1: -1 }],
+  ["a fractional code", { c1: 0.5 }],
+  ["a string code", { c1: "8" }],
+  ["a null code", { c1: null }],
+  ["an array code", { c1: [8] }],
+  ["a private value", { c1: "PRIVATE" }],
+  ["a close proof that names a later selection", { cp1: 5 }],
+  ["an unmeasured close proof", { cp1: undefined }],
+  ["another latest command", { wrapper_action: "other", k1: 6 }],
+  [
+    "a latest CLOSE still started",
+    { wrapper_phase: "started", wrapper_exit: "none" },
+  ],
+  ["a latest failed wrapper", { wrapper_exit: 1 }],
+  ["another session's latest wrapper", { wrapper_session_matches: false }],
+  [
+    "another session's CLOSE",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "other_session",
+        "lt10s",
+        "unavailable",
+      ],
+    },
+  ],
+  [
+    "a close --all",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "all_sessions",
+        "lt10s",
+        "after",
+      ],
+    },
+  ],
+  [
+    "an older CLOSE",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "selected_session",
+        "lt60s",
+        "after",
+      ],
+    },
+  ],
+  [
+    "a failed CLOSE",
+    {
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        1,
+        "selected_session",
+        "lt10s",
+        "after",
+      ],
+    },
+  ],
+  ["an unreadable CLOSE record", { close_receipt: [1, "unreadable"] }],
+  ["an unreadable status socket", { diagnostic_error: "permission" }],
+  ["a deadline exit", { deadline: [1, "awaiting_response"] }, 3],
+])(
+  "omits the close proof decision for %s",
+  async (_case, override, exitCode = 2) => {
+    const context = await observeStatusExit(
+      exitCode,
+      closePublicationPacket(override),
+    );
+    expect(context.capture_command_exit_code).toBe(exitCode);
+    expect(context).not.toHaveProperty("capture_close_proof_publication_v1");
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it("never projects a close proof decision for a lookup without the closed opt-in", async () => {
+  const context = await observeStatusExit(
+    2,
+    closePublicationPacket(),
+    true,
+    {},
+  );
+  expect(context).toMatchObject({
+    capture_precondition_reason: "socket_stat",
+    capture_wrapper_action: "close",
+    capture_close_scope: "selected_session",
+  });
+  expect(context).not.toHaveProperty("capture_close_proof_publication_v1");
+});
+
 it("never projects a close-proof code from the GET's fresh screenshot", async () => {
   const sandbox = fixture();
   const run = sandbox.commands.run.getMockImplementation()!;
   const error = new CommandExitError({
     exitCode: 2,
-    stdout: closeProofPacket(),
+    stdout: closePublicationPacket(),
     stderr: "PRIVATE",
   });
   sandbox.commands.run.mockImplementation(
@@ -3461,6 +3636,7 @@ it("never projects a close-proof code from the GET's fresh screenshot", async ()
     capture_precondition_reason: "socket_stat",
   });
   expect(context).not.toHaveProperty("capture_close_proof_failure_v1");
+  expect(context).not.toHaveProperty("capture_close_proof_publication_v1");
 });
 
 it.each([
@@ -4387,6 +4563,35 @@ it.each<[unknown, (typeof BROWSER_DAEMON_SCREENSHOT_REFUSALS)[number]]>([
   ["Failed to save screenshot to /PRIVATE/preview.jpg: PRIVATE", "save_failed"],
   ["Browser not launched PRIVATE", "other_or_unavailable"],
   [{ message: "No active page" }, "other_or_unavailable"],
+  ["CDP error (Page.captureScreenshot): PRIVATE", "cdp_capture_error"],
+  ["CDP error (Page.captureScreenshot): ", "cdp_capture_error"],
+  ["CDP connection closed", "cdp_connection_closed"],
+  ["CDP response channel closed", "cdp_channel_closed"],
+  ["Failed to send CDP command: PRIVATE", "cdp_send_failed"],
+  [
+    "Failed to deserialize CDP response for Page.captureScreenshot: PRIVATE",
+    "cdp_decode_failed",
+  ],
+  // Another CDP method is not the screenshot capture failure.
+  ["CDP error (Page.navigate): PRIVATE", "other_or_unavailable"],
+  [
+    "Failed to deserialize CDP response for Page.navigate: PRIVATE",
+    "other_or_unavailable",
+  ],
+  // Near misses: missing separator space, suffixes, case and fragments.
+  ["CDP error (Page.captureScreenshot):PRIVATE", "other_or_unavailable"],
+  ["CDP error PRIVATE", "other_or_unavailable"],
+  ["CDP connection closed PRIVATE", "other_or_unavailable"],
+  ["cdp connection closed", "other_or_unavailable"],
+  ["CDP response channel closed.", "other_or_unavailable"],
+  [" CDP response channel closed", "other_or_unavailable"],
+  ["Failed to send CDP command:PRIVATE", "other_or_unavailable"],
+  ["Failed to send CDP command", "other_or_unavailable"],
+  [
+    "Failed to deserialize CDP response for Page.captureScreenshot:PRIVATE",
+    "other_or_unavailable",
+  ],
+  [{ message: "CDP connection closed" }, "other_or_unavailable"],
 ])(
   "classifies the real helper's fresh screenshot error %j as %s without changing the capture failure",
   async (reason, refusal) => {
@@ -4426,7 +4631,9 @@ it.each<[unknown, (typeof BROWSER_DAEMON_SCREENSHOT_REFUSALS)[number]]>([
       ],
     ]);
     const serialized = JSON.stringify(observed.mock.calls);
-    expect(serialized).not.toMatch(/PRIVATE|hackerai-preview|Failed|\//);
+    expect(serialized).not.toMatch(
+      /PRIVATE|hackerai-preview|Failed|CDP|Page\.|\//,
+    );
     if (typeof reason === "string") expect(serialized).not.toContain(reason);
     // No added request or retry; the screenshot file is still removed.
     expect(sandbox.commands.run).toHaveBeenCalledTimes(3);
@@ -4483,16 +4690,27 @@ it.each<
   ]
 >([
   [
-    "the last known code",
+    "the old fallback code",
     "fresh_screenshot",
     [1, 3],
     [1, 4],
     "other_or_unavailable",
   ],
+  ["code 5", "fresh_screenshot", [1, 3], [1, 5], "cdp_capture_error"],
+  ["code 6", "fresh_screenshot", [1, 3], [1, 6], "cdp_connection_closed"],
+  ["code 7", "fresh_screenshot", [1, 3], [1, 7], "cdp_channel_closed"],
+  ["code 8", "fresh_screenshot", [1, 3], [1, 8], "cdp_send_failed"],
+  [
+    "the last known code",
+    "fresh_screenshot",
+    [1, 3],
+    [1, 9],
+    "cdp_decode_failed",
+  ],
   ["an older writer", "fresh_screenshot", [1, 3], undefined, undefined],
   ["the status stage", "stream_status", [1, 3], [1, 0], undefined],
   ["another refusal", "fresh_screenshot", [1, 2], [1, 0], undefined],
-  ["an unknown code", "fresh_screenshot", [1, 3], [1, 5], undefined],
+  ["an unknown code", "fresh_screenshot", [1, 3], [1, 10], undefined],
   ["another version", "fresh_screenshot", [1, 3], [2, 0], undefined],
 ])(
   "accepts the screenshot refusal tuple only after a decoded success_false (%s)",
@@ -5028,6 +5246,255 @@ describe("stream-status SDK start acknowledgement phase", () => {
   });
 });
 
+describe("frame-bridge SDK timeout phase", () => {
+  // Literal copies of the texts pinned e2b 2.67.1 appends after its private
+  // transport message when it builds a TimeoutError.
+  const SDK_TEXTS = {
+    rpc_deadline:
+      "This error is likely due to exceeding 'timeoutMs' — the total time a long running request (like command execution or directory watch) can be active. It can be modified by passing 'timeoutMs' when making the request. Use '0' to disable the timeout.",
+    rpc_canceled:
+      "This error is likely due to exceeding 'requestTimeoutMs'. You can pass the request timeout value as an option when making the request.",
+    sandbox_unavailable:
+      "The sandbox was killed or reached its timeout. You can modify the sandbox timeout by passing 'timeoutMs' when starting the sandbox or calling '.setTimeout' on the sandbox with the desired timeout.",
+    sandbox_gone:
+      "The sandbox was killed or reached its end of life while the request was in flight.",
+  } as const;
+  const sdkTimeout = (origin: keyof typeof SDK_TEXTS | "unclassified") =>
+    new TimeoutError(
+      origin === "unclassified"
+        ? "PRIVATE deadline_exceeded"
+        : `PRIVATE https://private.invalid/?token=x: ${SDK_TEXTS[origin]}`,
+    );
+  const bridgeCommand = browserBridgeCommand(1234, "frame");
+  const foreground = { user: "root", timeoutMs: 8_000 };
+  const background = { ...foreground, background: true };
+  const PAIR = [
+    "capture_frame_bridge_sdk_phase_v1",
+    "capture_frame_bridge_timeout_origin_v1",
+  ];
+
+  /**
+   * Model e2b `run` for the bridge only: `start` yields the handle or rejects;
+   * a background run returns it, and a foreground run awaits its wait, as the
+   * pinned SDK does. Status and screenshot use the fixture.
+   */
+  function bridgeSandbox(start: () => Promise<ReturnType<typeof sdkHandle>>) {
+    const sandbox = fixture();
+    const run = sandbox.commands.run.getMockImplementation()!;
+    sandbox.commands.run.mockImplementation(async (command, options) => {
+      if (command !== bridgeCommand) return run(command, options);
+      const handle = await start();
+      return options?.background ? handle : handle.wait();
+    });
+    return sandbox;
+  }
+  const bridgeCalls = (sandbox: ReturnType<typeof fixture>) =>
+    sandbox.commands.run.mock.calls.filter(
+      ([command]) => command === bridgeCommand,
+    );
+  const capture = (
+    sandbox: ReturnType<typeof fixture>,
+    observed: jest.Mock,
+    {
+      requireFresh = false,
+      streamPort,
+      optIn = true,
+    }: { requireFresh?: boolean; streamPort?: number; optIn?: boolean } = {},
+  ) =>
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      requireFresh,
+      streamPort,
+      observed,
+      optIn ? { observeFrameBridgeSdkPhase: true } : undefined,
+    ).catch((error: unknown) => error);
+
+  it.each(
+    (["start", "wait"] as const).flatMap((phase) =>
+      (
+        [
+          "rpc_deadline",
+          "rpc_canceled",
+          "sandbox_unavailable",
+          "sandbox_gone",
+          "unclassified",
+        ] as const
+      ).map((origin) => [phase, origin] as const),
+    ),
+  )(
+    "records the %s rejection with its %s origin from one start and at most one wait",
+    async (phase, origin) => {
+      const error = sdkTimeout(origin);
+      const handle = sdkHandle(async () => {
+        throw error;
+      });
+      const sandbox = bridgeSandbox(async () => {
+        if (phase === "start") throw error;
+        return handle;
+      });
+      const observed = jest.fn();
+
+      expect(await capture(sandbox, observed)).toBe(error);
+      expect(observed.mock.calls).toEqual([
+        [
+          {
+            capture_stage: "frame_bridge",
+            capture_error_kind: "timeout",
+            capture_command_exit_code: "none",
+            capture_frame_bridge_sdk_phase_v1: phase,
+            capture_frame_bridge_timeout_origin_v1: origin,
+          },
+        ],
+      ]);
+      // The same command and options, only background added; no retry.
+      expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, background]]);
+      expect(handle.wait).toHaveBeenCalledTimes(phase === "wait" ? 1 : 0);
+      expect(JSON.stringify(observed.mock.calls)).not.toMatch(
+        /PRIVATE|likely due|end of life/,
+      );
+    },
+  );
+
+  it.each<[string, () => unknown, string]>([
+    ["another error", () => new Error("PRIVATE"), "other_error"],
+    ["a thrown value", () => "PRIVATE", "thrown_value"],
+    [
+      "a TimeoutError-named error",
+      () => Object.assign(new Error("PRIVATE"), { name: "TimeoutError" }),
+      "other_error",
+    ],
+  ])(
+    "records no pair for %s and rethrows it unchanged",
+    async (_case, make, kind) => {
+      for (const phase of ["start", "wait"] as const) {
+        const error = make();
+        const sandbox = bridgeSandbox(async () => {
+          if (phase === "start") throw error;
+          return sdkHandle(async () => {
+            throw error;
+          });
+        });
+        const observed = jest.fn();
+        expect(await capture(sandbox, observed)).toBe(error);
+        expect(observed).toHaveBeenCalledTimes(1);
+        expect(observed.mock.calls[0][0]).toMatchObject({
+          capture_stage: "frame_bridge",
+          capture_error_kind: kind,
+        });
+        for (const key of PAIR)
+          expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+      }
+    },
+  );
+
+  it("keeps a waited bridge exit's diagnostic and closed state without the pair", async () => {
+    const exit = (exitCode: number) =>
+      new CommandExitError({
+        exitCode,
+        stdout: JSON.stringify({
+          bridge_failure: [1, "early_close", "awaiting_frame", 1006],
+        }),
+        stderr: "PRIVATE",
+      });
+    const open = exit(6);
+    let sandbox = bridgeSandbox(async () =>
+      sdkHandle(async () => {
+        throw open;
+      }),
+    );
+    let observed = jest.fn();
+    expect(await capture(sandbox, observed)).toBe(open);
+    expect(observed.mock.calls[0][0]).toMatchObject({
+      capture_stage: "frame_bridge",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 6,
+      capture_bridge_failure: "early_close",
+    });
+    for (const key of PAIR)
+      expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+
+    // The bridge's own closed exit still becomes the existing closed state.
+    sandbox = bridgeSandbox(async () =>
+      sdkHandle(async () => {
+        throw exit(7);
+      }),
+    );
+    observed = jest.fn();
+    const closed = await capture(sandbox, observed);
+    expect(closed).toBeInstanceOf(BrowserPreviewUnavailable);
+    expect(closed).toHaveProperty("state", "closed");
+    for (const key of PAIR)
+      expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+  });
+
+  it("returns the same frame from one background start and one wait", async () => {
+    const sandbox = fixture();
+    const observed = jest.fn();
+    expect(await capture(sandbox, observed)).toEqual({
+      image: `data:image/jpeg;base64,${cached.toString("base64")}`,
+      width: 800,
+      height: 600,
+      capturedAt: 0,
+      browserSessionName: "default",
+    });
+    expect(observed).not.toHaveBeenCalled();
+    expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, background]]);
+    const handle = await sandbox.commands.run.mock.results.find(
+      (_result, index) =>
+        sandbox.commands.run.mock.calls[index][0] === bridgeCommand,
+    )!.value;
+    expect(handle.wait).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, Parameters<typeof capture>[2]]>([
+    ["no opt-in", { optIn: false }],
+    ["a fresh capture", { requireFresh: true }],
+    ["a caller-supplied port", { streamPort: 1234 }],
+  ])(
+    "keeps the legacy foreground bridge run and no pair for %s",
+    async (_case, input) => {
+      const error = sdkTimeout("rpc_deadline");
+      const sandbox = bridgeSandbox(async () =>
+        sdkHandle(async () => {
+          throw error;
+        }),
+      );
+      const observed = jest.fn();
+      expect(await capture(sandbox, observed, input)).toBe(error);
+      expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, foreground]]);
+      expect(observed.mock.calls[0][0]).toMatchObject({
+        capture_stage: "frame_bridge",
+        capture_error_kind: "timeout",
+      });
+      for (const key of PAIR)
+        expect(observed.mock.calls[0][0]).not.toHaveProperty(key);
+    },
+  );
+
+  it("keeps the legacy foreground bridge run without an observer", async () => {
+    const error = sdkTimeout("rpc_deadline");
+    const sandbox = bridgeSandbox(async () =>
+      sdkHandle(async () => {
+        throw error;
+      }),
+    );
+    await expect(
+      captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        false,
+        undefined,
+        undefined,
+        { observeFrameBridgeSdkPhase: true },
+      ),
+    ).rejects.toBe(error);
+    expect(bridgeCalls(sandbox)).toEqual([[bridgeCommand, foreground]]);
+  });
+});
+
 const completedSelectedWrapper = {
   ...startedSelectedWrapper,
   wrapper_action: "other",
@@ -5438,6 +5905,7 @@ async function observeOpenGetFailure(
     options = openGetOptions as Record<string, boolean>,
     action = "stream_status",
     exitCode = 3,
+    fresh = true,
   } = {},
 ) {
   const sandbox = fixture();
@@ -5459,7 +5927,7 @@ async function observeOpenGetFailure(
       sandbox as unknown as Sandbox,
       location,
       "default",
-      true,
+      fresh,
       undefined,
       observe,
       options,
@@ -5901,6 +6369,266 @@ describe("fresh screenshot read phase", () => {
   });
 });
 
+describe("fresh screenshot stat outcome", () => {
+  const failure = (stage: string, kind: string, group = {}) => [
+    [
+      {
+        capture_stage: stage,
+        capture_error_kind: kind,
+        capture_command_exit_code: "none",
+        ...group,
+      },
+    ],
+  ];
+  const capture = (
+    sandbox: ReturnType<typeof fixture>,
+    observed: jest.Mock,
+    { requireFresh = true, optIn = true } = {},
+  ) =>
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      requireFresh,
+      undefined,
+      observed,
+      optIn ? { observeFreshStat: true } : undefined,
+    );
+  const sdkUnavailable = () =>
+    Object.assign(new Error("PRIVATE /dev/shm/preview.jpg 1234 bytes"), {
+      name: "SandboxError",
+      statusCode: 502,
+      PRIVATE_PAYLOAD: "PRIVATE external body",
+    });
+  const fetchFailed = () =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("PRIVATE socket"), { code: "ECONNRESET" }),
+    });
+  const statOptions = { user: "root", requestTimeoutMs: 4_000 };
+  const expectStatOnlyCleanup = (sandbox: ReturnType<typeof fixture>) => {
+    const [[path, options]] = sandbox.files.getInfo.mock.calls as unknown as [
+      [string, unknown],
+    ];
+    expect(options).toEqual(statOptions);
+    expect(sandbox.files.read).not.toHaveBeenCalled();
+    expect(sandbox.files.remove.mock.calls).toEqual([[path, statOptions]]);
+  };
+  const noPrivate = (observed: jest.Mock) =>
+    expect(JSON.stringify(observed.mock.calls)).not.toMatch(
+      /PRIVATE|\/dev\/shm|1234|675/,
+    );
+
+  it.each([
+    [
+      "an SDK service error",
+      sdkUnavailable(),
+      {
+        capture_fresh_stat_error_kind: "sandbox_error",
+        capture_fresh_stat_http_status: 502,
+      },
+    ],
+    [
+      "a transport failure",
+      fetchFailed(),
+      {
+        capture_fresh_stat_error_kind: "other_error",
+        capture_fresh_stat_http_status: "none",
+        capture_fresh_stat_type_error_signal: "fetch_failed",
+        capture_fresh_stat_transport_code: "ECONNRESET",
+      },
+    ],
+  ] as const)(
+    "attributes %s rejected by the SDK stat and keeps its rejection",
+    async (_case, error, sdk) => {
+      const sandbox = fixture();
+      sandbox.files.getInfo.mockRejectedValueOnce(error);
+      const observed = jest.fn();
+      await expect(capture(sandbox, observed)).rejects.toBe(error);
+      expect(observed.mock.calls).toEqual(
+        failure("fresh_stat", "other_error", {
+          capture_fresh_stat_v1: "sdk_rejected",
+          ...sdk,
+        }),
+      );
+      expectStatOnlyCleanup(sandbox);
+      noPrivate(observed);
+    },
+  );
+
+  it.each([0, 3, 675_001])(
+    "attributes the existing size bound refusing %s bytes",
+    async (size) => {
+      const sandbox = fixture();
+      sandbox.files.getInfo.mockResolvedValueOnce({ size });
+      const observed = jest.fn();
+      await expect(capture(sandbox, observed)).rejects.toThrow(
+        "Browser preview disconnected",
+      );
+      expect(observed.mock.calls).toEqual(
+        failure("fresh_stat", "preview_unavailable", {
+          capture_fresh_stat_v1: "size_rejected",
+        }),
+      );
+      expectStatOnlyCleanup(sandbox);
+      noPrivate(observed);
+    },
+  );
+
+  it.each([4, 675_000])(
+    "leaves the size bound unchanged at %s bytes",
+    async (size) => {
+      const sandbox = fixture();
+      sandbox.files.getInfo.mockResolvedValueOnce({ size });
+      const observed = jest.fn();
+      await expect(capture(sandbox, observed)).resolves.toMatchObject({
+        image: `data:image/jpeg;base64,${fresh.toString("base64")}`,
+      });
+      expect(observed).not.toHaveBeenCalled();
+    },
+  );
+
+  const statError = sdkUnavailable();
+  const cleanupError = new Error("PRIVATE cleanup");
+  const throwing = (thrown: unknown) => () => {
+    throw thrown;
+  };
+  // A non-promise result makes the existing .catch call throw a TypeError.
+  const nonPromise = () => undefined;
+  it.each([
+    ["an SDK rejection", "sdk", throwing(cleanupError), cleanupError],
+    ["an SDK rejection", "sdk", throwing(statError), statError],
+    ["an SDK rejection", "sdk", nonPromise, TypeError],
+    ["a size refusal", "size", throwing(cleanupError), cleanupError],
+    ["a size refusal", "size", nonPromise, TypeError],
+  ] as const)(
+    "classifies only a synchronous cleanup exception replacing %s (%#)",
+    async (_case, origin, cleanup, thrown) => {
+      const sandbox = fixture();
+      if (origin === "sdk")
+        sandbox.files.getInfo.mockRejectedValueOnce(statError);
+      else sandbox.files.getInfo.mockResolvedValueOnce({ size: 3 });
+      sandbox.files.remove.mockImplementationOnce(cleanup as never);
+      const observed = jest.fn();
+      const rejection = capture(sandbox, observed);
+      // The existing finally lets this cleanup exception replace the failure.
+      if (thrown === TypeError)
+        await expect(rejection).rejects.toThrow(TypeError);
+      else await expect(rejection).rejects.toBe(thrown);
+      expect(observed.mock.calls).toEqual(
+        failure("fresh_stat", "other_error", {
+          capture_fresh_stat_v1: "cleanup_replaced",
+        }),
+      );
+      expect(sandbox.files.read).not.toHaveBeenCalled();
+      expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+      noPrivate(observed);
+    },
+  );
+
+  it("keeps an asynchronous cleanup rejection swallowed and attributed to the stat", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockRejectedValueOnce(statError);
+    sandbox.files.remove.mockRejectedValueOnce(cleanupError);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toBe(statError);
+    expect(observed.mock.calls[0][0]).toMatchObject({
+      capture_fresh_stat_v1: "sdk_rejected",
+    });
+  });
+
+  it("does not attribute a stat result the size guard cannot read", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockResolvedValueOnce(null as never);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toThrow(TypeError);
+    expect(observed.mock.calls).toEqual(failure("fresh_stat", "other_error"));
+    expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not attribute a cleanup exception at another stage", async () => {
+    const sandbox = fixture(1);
+    sandbox.files.remove.mockImplementationOnce(throwing(cleanupError));
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toBe(cleanupError);
+    expect(observed.mock.calls).toEqual(
+      failure("fresh_screenshot", "other_error"),
+    );
+    expect(sandbox.files.getInfo).not.toHaveBeenCalled();
+  });
+
+  it("leaves fresh_read attribution unchanged after a successful stat", async () => {
+    const sandbox = fixture();
+    const error = sdkUnavailable();
+    sandbox.files.read.mockRejectedValueOnce(error);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed)).rejects.toBe(error);
+    expect(observed.mock.calls).toEqual(
+      failure("fresh_read", "other_error", {
+        capture_fresh_read_diagnostic_version: 1,
+        capture_fresh_read_phase: "sdk_read",
+        capture_fresh_read_error_kind: "sandbox_error",
+        capture_fresh_read_http_status: 502,
+      }),
+    );
+  });
+
+  it("omits the group without the opt-in and for a nonfresh capture", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockRejectedValueOnce(statError);
+    const observed = jest.fn();
+    await expect(capture(sandbox, observed, { optIn: false })).rejects.toBe(
+      statError,
+    );
+    expect(observed.mock.calls).toEqual(failure("fresh_stat", "other_error"));
+
+    const nonfresh = fixture();
+    const bridgeError = new Error("PRIVATE bridge");
+    nonfresh.commands.run.mockRejectedValueOnce(bridgeError);
+    const nonfreshObserved = jest.fn();
+    await expect(
+      captureBrowserFrame(
+        nonfresh as unknown as Sandbox,
+        location,
+        "default",
+        false,
+        1234,
+        nonfreshObserved,
+        { observeFreshStat: true },
+      ),
+    ).rejects.toBe(bridgeError);
+    expect(nonfreshObserved.mock.calls).toEqual(
+      failure("frame_bridge", "other_error"),
+    );
+    expect(nonfresh.files.getInfo).not.toHaveBeenCalled();
+  });
+
+  it("returns the fresh frame unchanged with the opt-in", async () => {
+    const sandbox = fixture();
+    const observed = jest.fn();
+    const optedIn = await capture(sandbox, observed);
+    const plain = await capture(fixture(), observed, { optIn: false });
+    expect({ ...optedIn, capturedAt: 0 }).toEqual({ ...plain, capturedAt: 0 });
+    expect(observed).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stat rejection when no observer is attached", async () => {
+    const sandbox = fixture();
+    sandbox.files.getInfo.mockRejectedValueOnce(statError);
+    await expect(
+      captureBrowserFrame(
+        sandbox as unknown as Sandbox,
+        location,
+        "default",
+        true,
+        undefined,
+        undefined,
+        { observeFreshStat: true },
+      ),
+    ).rejects.toBe(statError);
+    expect(sandbox.files.remove).toHaveBeenCalledTimes(1);
+  });
+});
+
 it.each([false, true])(
   "projects a gate deadline from the exact failed pause command (SDK throws: %s)",
   async (fromSdk) => {
@@ -5949,3 +6677,885 @@ it("requires the fixed pause exception line and preserves the SDK timeout classi
     pause_http_status: "none",
   });
 });
+
+/** The failed-OPEN regime: a delivered status deadline after the selected session's sticky
+ * OPEN completed with exit 1 (no q1), beside its live STARTED other wrapper. */
+const failedOpenPacket = (override: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    deadline: [1, "awaiting_response"],
+    ...startedSelectedWrapper,
+    wrapper_action: "other",
+    w1: 3,
+    k1: 6,
+    l1: [1, 1, 1],
+    ...successfulSelectedOpen,
+    open_exit: 1,
+    close_receipt: [1, "not_observed"],
+    cv: [1, 0],
+    fq1: 3,
+    private: "PRIVATE",
+    ...override,
+  });
+
+it.each<[number, string, string, string]>([
+  [0, "empty", "lt10s", "lt10s"],
+  [1, "pending_only", "lt60s", "lt60s"],
+  [2, "held_only", "lt10s", "lt60s"],
+  [3, "mixed", "lt60s", "lt10s"],
+])(
+  "projects only the failed-OPEN listener queue %i as %s at the opted-in status deadline",
+  async (fq1, label, openAge, wrapperAge) => {
+    const ages = { open_age: openAge, wrapper_age: wrapperAge };
+    const { context, requests } = await observeOpenGetFailure(
+      failedOpenPacket({ ...ages, fq1 }),
+    );
+    const { capture_failed_open_listener_queue_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(label);
+    // The same strict rejection and context as an older helper's packet.
+    expect(rest).toEqual(
+      (
+        await observeOpenGetFailure(
+          failedOpenPacket({ ...ages, fq1: undefined }),
+        )
+      ).context,
+    );
+    expect(rest).toMatchObject({
+      capture_stage: "stream_status",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 3,
+      capture_deadline_phase: "awaiting_response",
+      capture_wrapper_action: "other",
+      capture_wrapper_phase: "started",
+      capture_wrapper_age: wrapperAge,
+      capture_wrapper_process_visibility: "same_incarnation_visible",
+      capture_open_phase: "completed",
+      capture_open_exit_code: 1,
+      capture_open_age: openAge,
+    });
+    expect(rest).not.toHaveProperty("capture_daemon_socket_queue_version");
+    expect(rest).not.toHaveProperty("capture_active_other_command_v1");
+    // One unchanged opted-in status request; no bridge, screenshot or retry.
+    expect(requests).toEqual([
+      {
+        action: "stream_status",
+        defer_wait: true,
+        defer_open: true,
+        recognize_closed: true,
+        observe_progress: true,
+      },
+    ]);
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each([4, -1, 1.5, "1", true, [1], [1, 3], null, {}])(
+  "keeps every prior field and omits the failed-OPEN queue label for the malformed code %j",
+  async (fq1) => {
+    const { context } = await observeOpenGetFailure(failedOpenPacket({ fq1 }));
+    expect(context).toEqual(
+      (await observeOpenGetFailure(failedOpenPacket({ fq1: undefined })))
+        .context,
+    );
+    expect(context).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+  },
+);
+
+it.each<[string, ObservedOpenGet]>([
+  [
+    "an older helper",
+    () => observeOpenGetFailure(failedOpenPacket({ fq1: undefined })),
+  ],
+  ...(
+    [
+      ["a successful OPEN", { open_exit: 0 }],
+      ["an OPEN that exited 2", { open_exit: 2 }],
+      ["an unclassified OPEN exit", { open_exit: "other" }],
+      ["a still-running OPEN", { open_phase: "started", open_exit: "none" }],
+      ["a lt5m OPEN", { open_age: "lt5m" }],
+      ["an older OPEN", { open_age: "older" }],
+      ["an unknown OPEN age", { open_age: "unknown" }],
+      ["another session's OPEN", { open_session_matches: false }],
+      [
+        "an unrecorded OPEN",
+        {
+          open_receipt_status: "not_observed",
+          open_phase: undefined,
+          open_exit: undefined,
+          open_session_matches: undefined,
+          open_age: undefined,
+        },
+      ],
+      ["a lt5m wrapper", { wrapper_age: "lt5m" }],
+      [
+        "a completed latest wrapper",
+        { wrapper_phase: "completed", wrapper_exit: 0 },
+      ],
+      ["another session's wrapper", { wrapper_session_matches: false }],
+      ["a changed wrapper incarnation", { w1: 2 }],
+      ["unmeasured wrapper visibility", { w1: undefined }],
+      ["a latest OPEN wrapper", { wrapper_action: "open" }],
+      ["a latest CLOSE wrapper", { wrapper_action: "close" }],
+      ["a connecting deadline", { deadline: [1, "connecting"] }],
+      ["a partial-response deadline", { deadline: [1, "partial_response"] }],
+      ["a verified queue count", { q1: [1, 1, 1] }],
+    ] as Array<[string, Record<string, unknown>]>
+  ).map(
+    ([name, override]) =>
+      [name, () => observeOpenGetFailure(failedOpenPacket(override))] as [
+        string,
+        ObservedOpenGet,
+      ],
+  ),
+  ...[2, 4, 5, 6].map(
+    (exitCode) =>
+      [
+        `a delivered exit ${exitCode}`,
+        () => observeOpenGetFailure(failedOpenPacket(), { exitCode }),
+      ] as [string, ObservedOpenGet],
+  ),
+  [
+    "a status without the OPEN opt-in",
+    () =>
+      observeOpenGetFailure(failedOpenPacket(), {
+        options: { ...openGetOptions, deferDuringOpen: false },
+      }),
+  ],
+  [
+    "the owned-port lookup",
+    async () => ({
+      context: await observeDaemonFailure(3, failedOpenPacket()),
+    }),
+  ],
+  [
+    "the fresh screenshot",
+    () => observeOpenGetFailure(failedOpenPacket(), { action: "screenshot" }),
+  ],
+])("omits the failed-OPEN queue label for %s", async (_case, observe) => {
+  const { context } = await observe();
+  expect(context).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+  expect(JSON.stringify(context)).not.toContain("PRIVATE");
+});
+
+it("omits the failed-OPEN queue label when the start request itself rejects with the packet", async () => {
+  const sandbox = fixture();
+  const error = new CommandExitError({
+    exitCode: 3,
+    stderr: "PRIVATE",
+    stdout: failedOpenPacket(),
+  });
+  // No handle is returned, so no delivered helper exit is observed.
+  sandbox.commands.run.mockRejectedValue(error);
+  const observe = jest.fn();
+  await expect(
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      observe,
+      openGetOptions,
+    ),
+  ).rejects.toBe(error);
+  const context = observe.mock.calls[0][0];
+  expect(context).toMatchObject({
+    capture_stage: "stream_status",
+    capture_command_exit_code: 3,
+    capture_open_exit_code: 1,
+  });
+  expect(context).not.toHaveProperty("capture_failed_open_listener_queue_v1");
+});
+
+it.each([544, 545])(
+  "keeps the unchanged parser cap for a %s-byte packet carrying the failed-OPEN queue code",
+  async (bytes) => {
+    const packet = failedOpenPacket();
+    expect(packet.length).toBeLessThan(544);
+    const { context } = await observeOpenGetFailure(
+      packet + " ".repeat(bytes - packet.length),
+    );
+    if (bytes === 544)
+      expect(context.capture_failed_open_listener_queue_v1).toBe("mixed");
+    // Over the cap the whole packet stays unparsed, exactly as before.
+    else
+      expect(context).toEqual({
+        capture_stage: "stream_status",
+        capture_error_kind: "command_exit",
+        capture_command_exit_code: 3,
+      });
+  },
+);
+
+it.each<[number, string | undefined]>([
+  [544, "mixed"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the failed-OPEN queue code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding = bytes - Buffer.byteLength(failedOpenPacket({ pad: "é" }));
+    const packet = failedOpenPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    expect(packet.length).toBe(bytes - 1);
+
+    const { context } = await observeOpenGetFailure(packet);
+    const { capture_failed_open_listener_queue_v1: projected, ...priorFields } =
+      context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeOpenGetFailure(failedOpenPacket({ fq1: undefined })))
+        .context,
+    );
+  },
+);
+
+/** The completed-OPEN regime: a delivered status deadline with one held beside pending
+ * connections after the selected session's older successful sticky OPEN and its latest
+ * wrapper, an older completed other command that exited 1. */
+const completedOpenPacket = (override: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    deadline: [1, "awaiting_response"],
+    ...completedSelectedWrapper,
+    wrapper_exit: 1,
+    wrapper_age: "older",
+    k1: 6,
+    l1: [1, 1, 1],
+    ...successfulSelectedOpen,
+    open_age: "older",
+    close_receipt: [1, "not_observed"],
+    q1: [1, 2, 1],
+    cv: [1, 0],
+    h: 1,
+    private: "PRIVATE",
+    ...override,
+  });
+// The Browser Preview GET's fresh observed status with no deferral negotiated.
+const observedGetOptions = {
+  recognizeClosed: true,
+  observeStatusProgress: true,
+};
+const observeCompletedOpen = (
+  packet: string,
+  settings: Parameters<typeof observeOpenGetFailure>[1] = {},
+) =>
+  observeOpenGetFailure(packet, { options: observedGetOptions, ...settings });
+
+it.each<[number, string, Record<string, boolean>, Record<string, unknown>]>([
+  [
+    1,
+    "present",
+    observedGetOptions,
+    { action: "stream_status", recognize_closed: true, observe_progress: true },
+  ],
+  [
+    2,
+    "absent",
+    observedGetOptions,
+    { action: "stream_status", recognize_closed: true, observe_progress: true },
+  ],
+  [
+    1,
+    "present",
+    openGetOptions,
+    {
+      action: "stream_status",
+      defer_wait: true,
+      defer_open: true,
+      recognize_closed: true,
+      observe_progress: true,
+    },
+  ],
+])(
+  "projects the completed-OPEN pre-connect code %i as %s at the observed status deadline",
+  async (h, label, options, request) => {
+    const { context, requests } = await observeCompletedOpen(
+      completedOpenPacket({ h }),
+      { options },
+    );
+    const { capture_completed_open_preconnect_held_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(label);
+    // The same strict rejection and context as an older helper's packet.
+    expect(rest).toEqual(
+      (
+        await observeCompletedOpen(completedOpenPacket({ h: undefined }), {
+          options,
+        })
+      ).context,
+    );
+    expect(rest).toMatchObject({
+      capture_stage: "stream_status",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 3,
+      capture_deadline_phase: "awaiting_response",
+      capture_wrapper_action: "other",
+      capture_wrapper_phase: "completed",
+      capture_wrapper_exit_code: 1,
+      capture_wrapper_age: "older",
+      capture_open_phase: "completed",
+      capture_open_exit_code: 0,
+      capture_open_age: "older",
+      capture_daemon_socket_pending_count: 2,
+      capture_daemon_socket_held_count: 1,
+    });
+    expect(rest).not.toHaveProperty("capture_open_preconnect_held_v1");
+    // One unchanged status request; no bridge, screenshot or retry.
+    expect(requests).toEqual([request]);
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each([0, 3, -1, 1.5, "1", true, [1], null, {}])(
+  "keeps every prior field and omits the completed-OPEN label for the malformed code %j",
+  async (h) => {
+    const { context } = await observeCompletedOpen(completedOpenPacket({ h }));
+    expect(context).toEqual(
+      (await observeCompletedOpen(completedOpenPacket({ h: undefined })))
+        .context,
+    );
+    expect(context).not.toHaveProperty(
+      "capture_completed_open_preconnect_held_v1",
+    );
+  },
+);
+
+it.each<[string, ObservedOpenGet]>([
+  ...(
+    [
+      ["an older helper", { h: undefined }],
+      ["a failed OPEN", { open_exit: 1, q1: undefined }],
+      ["a lt5m OPEN", { open_age: "lt5m" }],
+      ["an unknown OPEN age", { open_age: "unknown" }],
+      ["another session's OPEN", { open_session_matches: false }],
+      ["a latest wrapper that exited 0", { wrapper_exit: 0 }],
+      ["a latest wrapper that exited 2", { wrapper_exit: 2 }],
+      [
+        "a still-started latest wrapper",
+        { wrapper_phase: "started", wrapper_exit: "none" },
+      ],
+      ["a lt5m latest wrapper", { wrapper_age: "lt5m" }],
+      ["another session's wrapper", { wrapper_session_matches: false }],
+      ["a latest OPEN wrapper", { wrapper_action: "open" }],
+      ["two held connections", { q1: [1, 1, 2] }],
+      ["none pending", { q1: [1, 0, 1] }],
+      ["no queue counts", { q1: undefined }],
+      ["a connecting deadline", { deadline: [1, "connecting"] }],
+      ["a partial-response deadline", { deadline: [1, "partial_response"] }],
+    ] as Array<[string, Record<string, unknown>]>
+  ).map(
+    ([name, override]) =>
+      [name, () => observeCompletedOpen(completedOpenPacket(override))] as [
+        string,
+        ObservedOpenGet,
+      ],
+  ),
+  ...[2, 4, 5, 6].map(
+    (exitCode) =>
+      [
+        `a delivered exit ${exitCode}`,
+        () => observeCompletedOpen(completedOpenPacket(), { exitCode }),
+      ] as [string, ObservedOpenGet],
+  ),
+  [
+    "a status without the progress opt-in",
+    () =>
+      observeCompletedOpen(completedOpenPacket(), {
+        options: { recognizeClosed: true },
+      }),
+  ],
+  [
+    "the owned-port lookup",
+    () => observeCompletedOpen(completedOpenPacket(), { fresh: false }),
+  ],
+  [
+    "the fresh screenshot",
+    () => observeCompletedOpen(completedOpenPacket(), { action: "screenshot" }),
+  ],
+])("omits the completed-OPEN label for %s", async (_case, observe) => {
+  const { context } = await observe();
+  expect(context).not.toHaveProperty(
+    "capture_completed_open_preconnect_held_v1",
+  );
+  expect(JSON.stringify(context)).not.toContain("PRIVATE");
+});
+
+it("omits the completed-OPEN label when the start request itself rejects with the packet", async () => {
+  const sandbox = fixture();
+  const error = new CommandExitError({
+    exitCode: 3,
+    stderr: "PRIVATE",
+    stdout: completedOpenPacket(),
+  });
+  // No handle is returned, so no delivered helper exit is observed.
+  sandbox.commands.run.mockRejectedValue(error);
+  const observe = jest.fn();
+  await expect(
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      observe,
+      observedGetOptions,
+    ),
+  ).rejects.toBe(error);
+  const context = observe.mock.calls[0][0];
+  expect(context).toMatchObject({
+    capture_stage: "stream_status",
+    capture_command_exit_code: 3,
+    capture_daemon_socket_held_count: 1,
+  });
+  expect(context).not.toHaveProperty(
+    "capture_completed_open_preconnect_held_v1",
+  );
+});
+
+it.each<[number, string | undefined]>([
+  [544, "present"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the completed-OPEN code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding =
+      bytes - Buffer.byteLength(completedOpenPacket({ pad: "é" }));
+    const packet = completedOpenPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    expect(packet.length).toBe(bytes - 1);
+
+    const { context } = await observeCompletedOpen(packet);
+    const {
+      capture_completed_open_preconnect_held_v1: projected,
+      ...priorFields
+    } = context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeCompletedOpen(completedOpenPacket({ h: undefined })))
+        .context,
+    );
+  },
+);
+
+/** The live-other regime: a delivered status deadline with one held beside pending
+ * connections after the selected session's successful sticky OPEN, while its latest
+ * wrapper is a recent live STARTED other command of class other. */
+const liveOtherPacket = (override: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    deadline: [1, "awaiting_response"],
+    ...startedSelectedWrapper,
+    wrapper_action: "other",
+    w1: 3,
+    k1: 6,
+    l1: [1, 1, 1],
+    ...successfulSelectedOpen,
+    open_age: "older",
+    close_receipt: [1, "not_observed"],
+    q1: [1, 2, 1],
+    cv: [1, 0],
+    g: 1,
+    private: "PRIVATE",
+    ...override,
+  });
+
+it.each<
+  [number, string, Record<string, boolean>, Record<string, unknown>, string]
+>([
+  [
+    1,
+    "present",
+    observedGetOptions,
+    { action: "stream_status", recognize_closed: true, observe_progress: true },
+    "lt60s",
+  ],
+  [
+    2,
+    "absent",
+    observedGetOptions,
+    { action: "stream_status", recognize_closed: true, observe_progress: true },
+    "lt10s",
+  ],
+  [
+    1,
+    "present",
+    openGetOptions,
+    {
+      action: "stream_status",
+      defer_wait: true,
+      defer_open: true,
+      recognize_closed: true,
+      observe_progress: true,
+    },
+    "lt60s",
+  ],
+])(
+  "projects the live-other pre-connect code %i as %s at the observed status deadline",
+  async (g, label, options, request, wrapperAge) => {
+    const packet = (override: Record<string, unknown>) =>
+      liveOtherPacket({ wrapper_age: wrapperAge, ...override });
+    const { context, requests } = await observeCompletedOpen(packet({ g }), {
+      options,
+    });
+    const { capture_live_other_preconnect_held_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(label);
+    // The same strict rejection and context as an older helper's packet.
+    expect(rest).toEqual(
+      (await observeCompletedOpen(packet({ g: undefined }), { options }))
+        .context,
+    );
+    expect(rest).toMatchObject({
+      capture_stage: "stream_status",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 3,
+      capture_deadline_phase: "awaiting_response",
+      capture_wrapper_action: "other",
+      capture_wrapper_phase: "started",
+      capture_wrapper_age: wrapperAge,
+      capture_wrapper_process_visibility: "same_incarnation_visible",
+      capture_wrapper_command_class: "other",
+      capture_open_phase: "completed",
+      capture_open_exit_code: 0,
+      capture_daemon_socket_pending_count: 2,
+      capture_daemon_socket_held_count: 1,
+    });
+    for (const key of [
+      "capture_open_preconnect_held_v1",
+      "capture_completed_open_preconnect_held_v1",
+      "capture_active_other_command_v1",
+      "capture_failed_open_listener_queue_v1",
+    ])
+      expect(rest).not.toHaveProperty(key);
+    // One unchanged status request; no bridge, screenshot or retry.
+    expect(requests).toEqual([request]);
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each(["lt10s", "lt60s", "lt5m"])(
+  "projects the live-other code beside a %s sticky OPEN",
+  async (open_age) => {
+    const { context } = await observeCompletedOpen(
+      liveOtherPacket({ open_age }),
+    );
+    expect(context.capture_live_other_preconnect_held_v1).toBe("present");
+  },
+);
+
+it.each([0, 3, -1, 1.5, "1", true, [1], null, {}])(
+  "keeps every prior field and omits the live-other label for the malformed code %j",
+  async (g) => {
+    const { context } = await observeCompletedOpen(liveOtherPacket({ g }));
+    expect(context).toEqual(
+      (await observeCompletedOpen(liveOtherPacket({ g: undefined }))).context,
+    );
+    expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+  },
+);
+
+it.each<[string, ObservedOpenGet]>([
+  ...(
+    [
+      ["an older helper", { g: undefined }],
+      ["a packet that also carries the completed-OPEN code", { h: 1 }],
+      ["a failed OPEN", { open_exit: 1, q1: undefined }],
+      ["a still-started OPEN", { open_phase: "started", open_exit: "none" }],
+      ["an unknown OPEN age", { open_age: "unknown" }],
+      ["another session's OPEN", { open_session_matches: false }],
+      ["no sticky OPEN record", { open_receipt_status: "not_observed" }],
+      [
+        "a completed latest wrapper",
+        { wrapper_phase: "completed", wrapper_exit: 1 },
+      ],
+      ["a lt5m latest wrapper", { wrapper_age: "lt5m" }],
+      ["an older latest wrapper", { wrapper_age: "older" }],
+      ["another session's wrapper", { wrapper_session_matches: false }],
+      ["a latest OPEN wrapper", { wrapper_action: "open" }],
+      ["a declared WAIT", { k1: 0 }],
+      ["an unparsed command", { k1: 7 }],
+      ["no declared class", { k1: undefined }],
+      ["a wrapper no longer visible", { w1: 1 }],
+      ["a replaced wrapper incarnation", { w1: 2 }],
+      ["a zombie wrapper", { w1: 4 }],
+      ["no wrapper visibility", { w1: undefined }],
+      ["two held connections", { q1: [1, 1, 2] }],
+      ["none pending", { q1: [1, 0, 1] }],
+      ["no queue counts", { q1: undefined }],
+      ["a connecting deadline", { deadline: [1, "connecting"] }],
+      ["a partial-response deadline", { deadline: [1, "partial_response"] }],
+    ] as Array<[string, Record<string, unknown>]>
+  ).map(
+    ([name, override]) =>
+      [name, () => observeCompletedOpen(liveOtherPacket(override))] as [
+        string,
+        ObservedOpenGet,
+      ],
+  ),
+  ...[2, 4, 5, 6].map(
+    (exitCode) =>
+      [
+        `a delivered exit ${exitCode}`,
+        () => observeCompletedOpen(liveOtherPacket(), { exitCode }),
+      ] as [string, ObservedOpenGet],
+  ),
+  [
+    "a status without the progress opt-in",
+    () =>
+      observeCompletedOpen(liveOtherPacket(), {
+        options: { recognizeClosed: true },
+      }),
+  ],
+  [
+    "the owned-port lookup",
+    () => observeCompletedOpen(liveOtherPacket(), { fresh: false }),
+  ],
+  [
+    "the fresh screenshot",
+    () => observeCompletedOpen(liveOtherPacket(), { action: "screenshot" }),
+  ],
+])("omits the live-other label for %s", async (_case, observe) => {
+  const { context } = await observe();
+  expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+  expect(JSON.stringify(context)).not.toContain("PRIVATE");
+});
+
+it("omits the live-other label when the start request itself rejects with the packet", async () => {
+  const sandbox = fixture();
+  const error = new CommandExitError({
+    exitCode: 3,
+    stderr: "PRIVATE",
+    stdout: liveOtherPacket(),
+  });
+  // No handle is returned, so no delivered helper exit is observed.
+  sandbox.commands.run.mockRejectedValue(error);
+  const observe = jest.fn();
+  await expect(
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      observe,
+      observedGetOptions,
+    ),
+  ).rejects.toBe(error);
+  const context = observe.mock.calls[0][0];
+  expect(context).toMatchObject({
+    capture_stage: "stream_status",
+    capture_command_exit_code: 3,
+    capture_wrapper_phase: "started",
+    capture_daemon_socket_held_count: 1,
+  });
+  expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+});
+
+it.each<[number, string | undefined]>([
+  [544, "present"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the live-other code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding = bytes - Buffer.byteLength(liveOtherPacket({ pad: "é" }));
+    const packet = liveOtherPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    expect(packet.length).toBe(bytes - 1);
+
+    const { context } = await observeCompletedOpen(packet);
+    const { capture_live_other_preconnect_held_v1: projected, ...priorFields } =
+      context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeCompletedOpen(liveOtherPacket({ g: undefined }))).context,
+    );
+  },
+);
+
+it("keeps the completed-OPEN label exactly as before beside a stray live-other code", async () => {
+  const { context } = await observeCompletedOpen(completedOpenPacket({ g: 1 }));
+  expect(context).toEqual(
+    (await observeCompletedOpen(completedOpenPacket())).context,
+  );
+  expect(context.capture_completed_open_preconnect_held_v1).toBe("present");
+  expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+});
+
+/** The multi-held live-other regime: that same delivered status deadline and records, the
+ * selected daemon's PID recorded and visible, with none pending and two held. */
+const multiHeldPacket = (override: Record<string, unknown> = {}) =>
+  liveOtherPacket({
+    p1: [1, 3, 2],
+    q1: [1, 0, 2],
+    g: undefined,
+    m: 2,
+    ...override,
+  });
+
+it.each<[number, string, number, Record<string, boolean>]>([
+  [1, "none", 2, observedGetOptions],
+  [2, "some", 3, observedGetOptions],
+  [3, "all", 4, observedGetOptions],
+  [2, "some", 4, openGetOptions],
+])(
+  "projects the multi-held overlap code %i as %s beside %i held",
+  async (m, label, held, options) => {
+    const packet = (override: Record<string, unknown>) =>
+      multiHeldPacket({ q1: [1, 0, held], ...override });
+    const { context, requests } = await observeCompletedOpen(packet({ m }), {
+      options,
+    });
+    const { capture_multiheld_preconnect_overlap_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(label);
+    // The same strict rejection and context as an older helper's packet.
+    expect(rest).toEqual(
+      (await observeCompletedOpen(packet({ m: undefined }), { options }))
+        .context,
+    );
+    expect(rest).toMatchObject({
+      capture_command_exit_code: 3,
+      capture_deadline_phase: "awaiting_response",
+      capture_wrapper_phase: "started",
+      capture_wrapper_command_class: "other",
+      capture_open_exit_code: 0,
+      capture_daemon_pid_status: "recorded",
+      capture_daemon_process_visibility: "same_uid",
+      capture_daemon_socket_pending_count: 0,
+      capture_daemon_socket_held_count: held,
+    });
+    expect(rest).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    expect(requests).toHaveLength(1);
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it("keeps the eval declaration beside the multi-held overlap label", async () => {
+  const { context } = await observeCompletedOpen(multiHeldPacket({ e1: 1 }), {
+    options: openGetOptions,
+  });
+  expect(context).toMatchObject({
+    capture_active_other_command_v1: "eval",
+    capture_multiheld_preconnect_overlap_v1: "some",
+  });
+});
+
+it.each([0, 4, -1, 1.5, "2", true, [2], null, {}])(
+  "keeps every prior field and omits the multi-held label for the malformed code %j",
+  async (m) => {
+    const { context } = await observeCompletedOpen(multiHeldPacket({ m }));
+    expect(context).toEqual(
+      (await observeCompletedOpen(multiHeldPacket({ m: undefined }))).context,
+    );
+    expect(context).not.toHaveProperty(
+      "capture_multiheld_preconnect_overlap_v1",
+    );
+  },
+);
+
+it.each<[string, ObservedOpenGet]>([
+  ...(
+    [
+      ["an older helper", { m: undefined }],
+      ["a packet that also carries the live-other code", { g: 1 }],
+      ["a packet that also carries the completed-OPEN code", { h: 2 }],
+      ["a packet that also carries the started-OPEN code", { ph1: 1 }],
+      ["a packet that also carries the failed-OPEN code", { fq1: 2 }],
+      ["one pending", { q1: [1, 1, 2] }],
+      ["one held", { q1: [1, 0, 1] }],
+      ["five held", { q1: [1, 0, 5] }],
+      ["no queue counts", { q1: undefined }],
+      ["no daemon PID observation", { p1: undefined }],
+      ["a daemon PID not visible", { p1: [1, 3, 1] }],
+      ["another UID's daemon PID", { p1: [1, 3, 3] }],
+      ["a missing PID file", { p1: [1, 0, 0] }],
+      ["a failed OPEN", { open_exit: 1, q1: undefined }],
+      ["an unknown OPEN age", { open_age: "unknown" }],
+      [
+        "a completed latest wrapper",
+        { wrapper_phase: "completed", wrapper_exit: 1 },
+      ],
+      ["a lt5m latest wrapper", { wrapper_age: "lt5m" }],
+      ["another session's wrapper", { wrapper_session_matches: false }],
+      ["a declared WAIT", { k1: 0 }],
+      ["a replaced wrapper incarnation", { w1: 2 }],
+      ["a partial-response deadline", { deadline: [1, "partial_response"] }],
+    ] as Array<[string, Record<string, unknown>]>
+  ).map(
+    ([name, override]) =>
+      [name, () => observeCompletedOpen(multiHeldPacket(override))] as [
+        string,
+        ObservedOpenGet,
+      ],
+  ),
+  ...[2, 5, 6].map(
+    (exitCode) =>
+      [
+        `a delivered exit ${exitCode}`,
+        () => observeCompletedOpen(multiHeldPacket(), { exitCode }),
+      ] as [string, ObservedOpenGet],
+  ),
+  [
+    "a status without the progress opt-in",
+    () =>
+      observeCompletedOpen(multiHeldPacket(), {
+        options: { recognizeClosed: true },
+      }),
+  ],
+  [
+    "the owned-port lookup",
+    () => observeCompletedOpen(multiHeldPacket(), { fresh: false }),
+  ],
+  [
+    "the fresh screenshot",
+    () => observeCompletedOpen(multiHeldPacket(), { action: "screenshot" }),
+  ],
+])("omits the multi-held label for %s", async (_case, observe) => {
+  const { context } = await observe();
+  expect(context).not.toHaveProperty("capture_multiheld_preconnect_overlap_v1");
+  expect(JSON.stringify(context)).not.toContain("PRIVATE");
+});
+
+it("omits the multi-held label when the start request itself rejects with the packet", async () => {
+  const sandbox = fixture();
+  const error = new CommandExitError({
+    exitCode: 3,
+    stderr: "PRIVATE",
+    stdout: multiHeldPacket(),
+  });
+  sandbox.commands.run.mockRejectedValue(error);
+  const observe = jest.fn();
+  await expect(
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      observe,
+      observedGetOptions,
+    ),
+  ).rejects.toBe(error);
+  const context = observe.mock.calls[0][0];
+  expect(context).toMatchObject({ capture_daemon_socket_held_count: 2 });
+  expect(context).not.toHaveProperty("capture_multiheld_preconnect_overlap_v1");
+});
+
+it.each<[number, string | undefined]>([
+  [544, "some"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the multi-held code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding = bytes - Buffer.byteLength(multiHeldPacket({ pad: "é" }));
+    const packet = multiHeldPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    const { context } = await observeCompletedOpen(packet);
+    const {
+      capture_multiheld_preconnect_overlap_v1: projected,
+      ...priorFields
+    } = context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeCompletedOpen(multiHeldPacket({ m: undefined }))).context,
+    );
+  },
+);

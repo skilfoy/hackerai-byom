@@ -20,11 +20,10 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useFileUrlCacheContext } from "@/app/contexts/FileUrlCacheContext";
 import type { FilePart } from "@/types/file";
-import JSZip from "jszip";
 import { toast } from "sonner";
 import { isTauriEnvironment, openDownloadsFolder } from "@/app/hooks/useTauri";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
-import { startBlobDownload } from "@/lib/utils/file-download";
+import { startBlobDownload, titleToFileStem } from "@/lib/utils/file-download";
 
 interface AllFilesDialogProps {
   open: boolean;
@@ -365,6 +364,8 @@ const AllFilesDialog = ({
           items[0].file.part.filename ||
           "Unknown file";
       } else {
+        const { default: JSZip } = await import("jszip");
+        if (scope.signal.aborted) return;
         const zip = new JSZip();
         const usedNames = new Set<string>();
         items.forEach(({ file }, index) => {
@@ -388,10 +389,7 @@ const AllFilesDialog = ({
         });
         blob = await zip.generateAsync({ type: "blob" });
         const title = chatTitle
-          ? formatTaskTitle(chatTitle)
-              .replace(/[^a-zA-Z0-9-_ ]/g, "")
-              .replace(/\s+/g, "-")
-              .substring(0, 50)
+          ? titleToFileStem(formatTaskTitle(chatTitle), "zip")
           : "task-files";
         filename = `${title || `task-files-${new Date().toISOString().split("T")[0]}`}.zip`;
       }

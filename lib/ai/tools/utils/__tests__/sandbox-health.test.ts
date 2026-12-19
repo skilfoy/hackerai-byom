@@ -1,15 +1,18 @@
 jest.mock("@e2b/code-interpreter", () => {
   class MockE2BError extends Error {}
+  class MockTimeoutError extends MockE2BError {}
   return {
-    AuthenticationError: MockE2BError,
-    CommandExitError: MockE2BError,
-    InvalidArgumentError: MockE2BError,
-    NotEnoughSpaceError: MockE2BError,
-    NotFoundError: MockE2BError,
-    RateLimitError: MockE2BError,
-    SandboxError: MockE2BError,
-    TemplateError: MockE2BError,
-    TimeoutError: MockE2BError,
+    AuthenticationError: class AuthenticationError extends MockE2BError {},
+    CommandExitError: class CommandExitError extends MockE2BError {},
+    InvalidArgumentError: class InvalidArgumentError extends MockE2BError {},
+    NotEnoughSpaceError: class NotEnoughSpaceError extends MockE2BError {},
+    NotFoundError: class NotFoundError extends MockE2BError {},
+    RateLimitError: class RateLimitError extends MockE2BError {},
+    SandboxError: class SandboxError extends MockE2BError {},
+    SandboxNotRunningError: class SandboxNotRunningError extends MockTimeoutError {},
+    SandboxUnreachableError: class SandboxUnreachableError extends MockTimeoutError {},
+    TemplateError: class TemplateError extends MockE2BError {},
+    TimeoutError: MockTimeoutError,
   };
 });
 
@@ -25,7 +28,11 @@ import type { AnySandbox } from "@/types";
 import { phLogger } from "@/lib/posthog/server";
 import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
 import {
+  SANDBOX_METRICS_SAMPLE_INTERVAL_MS,
+  SANDBOX_READINESS_CACHE_TTL_MS,
   classifySandboxReadinessFailureReason,
+  invalidateSandboxReadiness,
+  markSandboxReady,
   observeSandboxResourceFailure,
   waitForSandboxReady,
 } from "../sandbox-health";
@@ -93,6 +100,7 @@ describe("sandbox health resource observations", () => {
         expect(sandbox.getMetrics).toHaveBeenLastCalledWith({
           start: new Date(now - 5 * 60_000),
           end: new Date(now),
+          requestTimeoutMs: 1000,
         });
       } finally {
         clock.mockRestore();
@@ -163,6 +171,7 @@ describe("sandbox health resource observations", () => {
 
     expect(sandbox.commands.run).toHaveBeenCalledWith("echo ready", {
       timeoutMs: 5000,
+      requestTimeoutMs: 5000,
       displayName: "",
     });
     expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
@@ -272,5 +281,99 @@ describe("sandbox health resource observations", () => {
         lifecycleState: "unknown",
       }),
     );
+  });
+
+  test("caches initial readiness within TTL, refreshes metrics in background, and probes on reconnect or invalidation", async () => {
+    let now = 1_700_000_000_000;
+    const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    const sandbox = makeE2BSandbox();
+    const onResourceMetrics = jest.fn();
+
+    try {
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.isRunning).toHaveBeenCalledTimes(1);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
+
+      // Within TTL: skip isRunning + echo ready + metrics.
+      now += SANDBOX_READINESS_CACHE_TTL_MS / 2;
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.isRunning).toHaveBeenCalledTimes(1);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
+
+      // Sliding readiness via markSandboxReady past the metrics interval
+      // triggers a background metrics refresh without re-running echo ready.
+      markSandboxReady(sandbox);
+      now += SANDBOX_METRICS_SAMPLE_INTERVAL_MS / 2 + 1;
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      await Promise.resolve();
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.getMetrics).toHaveBeenCalledTimes(2);
+      expect(onResourceMetrics).toHaveBeenCalledTimes(2);
+
+      // Explicit invalidation forces a fresh probe immediately.
+      invalidateSandboxReadiness(sandbox);
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(2);
+
+      // Reconnect stage always bypasses the cache.
+      await waitForSandboxReady(
+        sandbox,
+        1,
+        undefined,
+        onResourceMetrics,
+        "reconnect",
+      );
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(3);
+
+      // Expiry past TTL forces a fresh probe.
+      now += SANDBOX_READINESS_CACHE_TTL_MS + 1;
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(4);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("fails fast without retries on NotFoundError or dead SandboxNotRunningError and bounds hung metrics diagnostics", async () => {
+    const { NotFoundError, SandboxNotRunningError } = jest.requireMock<
+      typeof import("@e2b/code-interpreter")
+    >("@e2b/code-interpreter");
+
+    for (const deadError of [
+      new NotFoundError("Sandbox not found"),
+      new SandboxNotRunningError("The sandbox was killed"),
+    ]) {
+      const sandbox = makeE2BSandbox();
+      const abortController = new AbortController();
+      (sandbox.commands.run as jest.Mock).mockRejectedValue(deadError);
+      // Simulate a hung metrics RPC that would previously stall for 60s on every failed probe.
+      (sandbox.getMetrics as jest.Mock).mockReturnValue(
+        new Promise(() => undefined),
+      );
+
+      jest.useFakeTimers();
+      try {
+        const pending = waitForSandboxReady(sandbox, 5, abortController.signal);
+        const settled = expect(pending).rejects.toThrow("Sandbox not ready");
+        await jest.advanceTimersByTimeAsync(2_500);
+        await settled;
+        // Permanent dead-sandbox errors stop after attempt 1 instead of burning 5 retries.
+        expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+        expect(sandbox.isRunning).toHaveBeenCalledWith({
+          requestTimeoutMs: 5000,
+          signal: abortController.signal,
+        });
+        expect(sandbox.commands.run).toHaveBeenCalledWith("echo ready", {
+          timeoutMs: 5000,
+          requestTimeoutMs: 5000,
+          displayName: "",
+          signal: abortController.signal,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    }
   });
 });

@@ -468,8 +468,98 @@ it.each([
   },
 );
 
+it.each([
+  ["foreground", undefined, undefined],
+  ["foreground", copyOwner, undefined],
+  ["signaled", undefined, new AbortController().signal],
+  ["signaled", copyOwner, new AbortController().signal],
+] as const)(
+  "forwards a caller origin to a Centrifugo %s command with owner %s",
+  async (_mode, owner, signal) => {
+    const result = { stdout: "", stderr: "", exitCode: 0 };
+    const sandbox = {
+      sandboxKind: "centrifugo",
+      commands: { run: jest.fn(async () => result) },
+    };
+    const options = { displayName: "", timeoutMs: 30_000 };
+    await expect(
+      runAttachmentCommand(
+        sandbox as any,
+        "private command",
+        signal,
+        options,
+        owner,
+        "sandbox_setup",
+      ),
+    ).resolves.toBe(result);
+    // The owner is unchanged and the origin is its own internal argument.
+    expect(sandbox.commands.run.mock.calls).toEqual([
+      [
+        "private command",
+        signal ? { ...options, signal } : options,
+        owner,
+        "sandbox_setup",
+      ],
+    ]);
+  },
+);
+
+it.each([
+  ["foreground", undefined],
+  ["signaled", new AbortController().signal],
+] as const)(
+  "forwards a setup probe only with the setup origin to a Centrifugo %s command",
+  async (_mode, signal) => {
+    const result = { stdout: "", stderr: "", exitCode: 0 };
+    const sandbox = {
+      sandboxKind: "centrifugo",
+      commands: { run: jest.fn(async () => result) },
+    };
+    const options = { displayName: "", timeoutMs: 30_000 };
+    const runOptions = signal ? { ...options, signal } : options;
+    const run = (origin?: string, probe?: string) =>
+      runAttachmentCommand(
+        sandbox as any,
+        "private command",
+        signal,
+        options,
+        undefined,
+        origin as never,
+        probe as never,
+        "path_conversion_file_read_request_path",
+      );
+    await expect(run("sandbox_setup", "wget_version")).resolves.toBe(result);
+    await run("sandbox_setup", "shell_detection");
+    await run("sandbox_setup");
+    await run("terminal_tool", "wget_version");
+    await run(undefined, "wget_version");
+    expect(sandbox.commands.run.mock.calls).toEqual([
+      // Its own trailing argument; the SDK-facing options stay unchanged.
+      [
+        "private command",
+        runOptions,
+        undefined,
+        "sandbox_setup",
+        "wget_version",
+      ],
+      [
+        "private command",
+        runOptions,
+        undefined,
+        "sandbox_setup",
+        "shell_detection",
+        "path_conversion_file_read_request_path",
+      ],
+      // Unaffected calls keep their exact existing arity.
+      ["private command", runOptions, undefined, "sandbox_setup"],
+      ["private command", runOptions, undefined, "terminal_tool"],
+      ["private command", runOptions],
+    ]);
+  },
+);
+
 it.each([false, true])(
-  "keeps the exact E2B command options when a local-copy owner is supplied (signal=%s)",
+  "keeps the exact E2B command options when a local-copy owner, origin and setup probe are supplied (signal=%s)",
   async (withSignal) => {
     const result = { stdout: "", stderr: "", exitCode: 0 };
     const handle = {
@@ -491,6 +581,9 @@ it.each([false, true])(
         withSignal ? new AbortController().signal : undefined,
         options,
         copyOwner,
+        "sandbox_setup",
+        "shell_detection",
+        "path_conversion_file_read_request_path",
       ),
     ).resolves.toEqual(result);
     expect(sandbox.commands.run.mock.calls).toEqual([

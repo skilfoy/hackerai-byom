@@ -3,6 +3,9 @@ import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
+  isDeepSeek1017RouteServedModelId,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { isByomBillingModel } from "@/lib/ai/byom";
 /**
@@ -36,6 +39,7 @@ import type {
   Todo,
   UserCustomization,
 } from "@/types";
+import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 import {
   GLM_5_3_FLASH_SLUG,
   GLM_5_3_SLUG,
@@ -94,6 +98,12 @@ import {
   type ContextPressureSnapshot,
 } from "@/lib/chat/context-pressure";
 import { AGENT_LONG_HEARTBEAT_PART_TYPE } from "@/lib/chat/agent-long-heartbeat";
+import {
+  GLM_RECOVERY_MODEL_KEYS,
+  getPaidModelSwitchRecoveryModel,
+  isPaidDeepSeekRecoveryModel,
+  usesPaidRecoveryPolicy,
+} from "@/lib/chat/paid-deepseek-recovery";
 
 /**
  * Check if messages contain file attachments
@@ -266,6 +276,8 @@ export function sendRateLimitWarnings(
  */
 export interface TokenBucketEmitContext {
   bucketType?: "daily" | "monthly";
+  /** Free experiment policy. bucketType stays "monthly" for old clients. */
+  allowancePeriod?: FreeAllowancePeriod;
   /** Used percentage (0–100+), pre-rounding. */
   usedPercent: number;
   /** Points consumed against the monthly bucket so far. */
@@ -295,6 +307,7 @@ export function emitTokenBucketThresholdWarning(
   writeRateLimitWarning(writer, {
     warningType: "token-bucket",
     bucketType: ctx.bucketType ?? "monthly",
+    ...(ctx.allowancePeriod ? { allowancePeriod: ctx.allowancePeriod } : {}),
     remainingPercent,
     resetTime: ctx.resetTime.toISOString(),
     subscription: ctx.subscription,
@@ -452,6 +465,8 @@ export async function runSummarizationStep(options: {
   ctxMaxTokens: number;
   providerInputTokens?: number;
   preparedInputTokens?: number;
+  /** When true, preparedInputTokens is the projected send and replaces the UI estimate. */
+  preparedInputTokensAuthoritative?: boolean;
   chatSystemPrompt: string;
   tools?: ToolSet;
   providerOptions?: Record<string, Record<string, unknown>>;
@@ -483,6 +498,7 @@ export async function runSummarizationStep(options: {
     systemPromptTokens: options.systemPromptTokens,
     providerInputTokens: options.providerInputTokens ?? 0,
     preparedInputTokens: options.preparedInputTokens,
+    preparedInputTokensAuthoritative: options.preparedInputTokensAuthoritative,
     chatSystemPrompt: options.chatSystemPrompt,
     tools: options.tools,
     providerOptions: options.providerOptions,
@@ -780,20 +796,21 @@ export function createAgentCompactionReporter({
  * model's rate (response.modelId reflects what actually ran).
  *
  * DeepSeek Flash routes try GLM 5.3 Flash before the established recovery
- * models. V4 Pro 0813 remains only as a recovery model.
+ * models. V4 Pro 0813 remains only as a recovery model. Paid routes drop GLM
+ * from every chain (see lib/chat/paid-deepseek-recovery.ts).
  *
  * Keys and values are registry names (see lib/ai/providers.ts) — the actual
  * OpenRouter slugs are resolved at request-build time so this stays in sync
  * with the registry.
  */
 const GROK_4_6_FALLBACK_CHAIN = [
+  DEEPSEEK_1017_MODEL_KEY,
   "model-glm-5.3",
-  "model-kimi-k3",
 ] as const satisfies readonly ModelName[];
 
 const PRO_TEXT_FALLBACK_CHAIN = [
+  DEEPSEEK_1017_MODEL_KEY,
   "model-glm-5.3",
-  "model-kimi-k3",
 ] as const satisfies readonly ModelName[];
 
 // OpenRouter rejects requests whose `models` fallback array has more than
@@ -812,10 +829,16 @@ const GLM_FLASH_AGENT_FALLBACK_CHAIN = [
   "model-glm-5.3",
 ] as const satisfies readonly ModelName[];
 
+// Free Agent runs DeepSeek 1017 at max reasoning and falls back only to the
+// GLM Flash Agent route.
+const FREE_AGENT_FALLBACK_CHAIN = [
+  "model-glm-5.3-flash-agent",
+] as const satisfies readonly ModelName[];
+
 const GLM_FLASH_RECOVERY_FALLBACK_CHAIN = [
   "model-deepseek-v4-pro-0813",
   "model-glm-5.3",
-  "model-kimi-k3",
+  DEEPSEEK_1017_MODEL_KEY,
 ] as const satisfies readonly ModelName[];
 
 const DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN = [
@@ -826,13 +849,13 @@ const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
   "ask-model-free": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "ask-model-free-glm": GLM_FLASH_AGENT_FALLBACK_CHAIN,
   "ask-model-free-deepseek-v41": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
-  "agent-model-free": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
+  "agent-model-free": FREE_AGENT_FALLBACK_CHAIN,
   "model-glm-5.3-flash-agent": GLM_FLASH_AGENT_FALLBACK_CHAIN,
   "model-deepseek-v4-pro-0813": DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN,
   "model-grok-4.6": GROK_4_6_FALLBACK_CHAIN,
-  "model-grok-4.5": ["model-kimi-k3"],
-  "model-grok-4.5-pro": ["model-kimi-k3"],
-  "model-glm-5.3": ["model-kimi-k3"],
+  "model-grok-4.5": [DEEPSEEK_1017_MODEL_KEY],
+  "model-grok-4.5-pro": [DEEPSEEK_1017_MODEL_KEY],
+  "model-glm-5.3": [DEEPSEEK_1017_MODEL_KEY],
   "model-glm-5.3-flash": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
   "model-glm-5.3-flash-pro": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
   "model-deepseek-v4-flash-vision": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
@@ -840,7 +863,6 @@ const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
   [DEEPSEEK_1017_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "fallback-agent-model": GROK_4_6_FALLBACK_CHAIN,
   "fallback-ask-model": GROK_4_6_FALLBACK_CHAIN,
-  "model-kimi-k3": ["model-grok-4.6"],
 };
 
 const AUTO_MODEL_KEYS = new Set<string>([
@@ -925,6 +947,8 @@ type FallbackOptions = {
   requestedModelSlug?: string;
   /** Stable OpenRouter sticky-routing key for cache-capable model requests. */
   cacheSessionId?: string;
+  /** Paid routes never fall back to GLM; free routes keep their chains. */
+  subscription?: SubscriptionTier;
 };
 
 export type ProviderReasoningOverride = {
@@ -950,15 +974,49 @@ const getFallbackKeys = (
   return MODEL_FALLBACK_CHAIN[modelName as ModelName];
 };
 
+/** The route's fallback chain without GLM when the route is paid. */
+const getRecoveryFallbackKeys = (
+  modelName?: string,
+  subscription?: SubscriptionTier,
+): readonly ModelName[] | undefined => {
+  const keys = getFallbackKeys(modelName);
+  return keys && modelName && usesPaidRecoveryPolicy(modelName, subscription)
+    ? keys.filter((key) => !GLM_RECOVERY_MODEL_KEYS.has(key))
+    : keys;
+};
+
 /**
  * Returns the first app-side retry model for a failed provider route.
- * `_media` is accepted for existing callers; it no longer changes any route.
+ * Paid DeepSeek routes switch to Ergo for text, or Grok 4.6 on Bedrock with
+ * images or PDFs, and no paid route falls back to GLM.
  */
 export function getRetryFallbackModel(
   modelName: ModelName,
   mode: ChatMode,
   selectedModelOverride?: SelectedModel,
-  _media: { hasImageInputs?: boolean } = {},
+  options: { hasImageInputs?: boolean; subscription?: SubscriptionTier } = {},
+): ModelName {
+  const fallback = getRouteRetryFallbackModel(
+    modelName,
+    mode,
+    selectedModelOverride,
+  );
+  if (!usesPaidRecoveryPolicy(modelName, options.subscription)) return fallback;
+  if (
+    isPaidDeepSeekRecoveryModel(modelName, options.subscription) &&
+    fallback !== DEEPSEEK_1017_MODEL_KEY
+  ) {
+    return getPaidModelSwitchRecoveryModel(options.hasImageInputs === true);
+  }
+  return GLM_RECOVERY_MODEL_KEYS.has(fallback)
+    ? DEEPSEEK_1017_MODEL_KEY
+    : fallback;
+}
+
+function getRouteRetryFallbackModel(
+  modelName: ModelName,
+  mode: ChatMode,
+  selectedModelOverride?: SelectedModel,
 ): ModelName {
   if (isByomBillingModel(modelName)) return modelName;
   // Text-only Max Ergo keeps Grok 4.6 on Bedrock as its fallback.
@@ -976,11 +1034,11 @@ export function getRetryFallbackModel(
   ) {
     return "model-deepseek-v4-flash-vision";
   }
+  if (modelName === "agent-model-free") return "model-glm-5.3-flash-agent";
   if (
     modelName === DEEPSEEK_1017_MODEL_KEY ||
     modelName === "ask-model-free" ||
     modelName === "ask-model-free-deepseek-v41" ||
-    modelName === "agent-model-free" ||
     modelName === "model-deepseek-v4-flash-vision" ||
     modelName === "model-deepseek-v4-flash-vision-pro"
   ) {
@@ -989,19 +1047,15 @@ export function getRetryFallbackModel(
   if (modelName === "model-deepseek-v4-pro-0813") {
     return "model-glm-5.3";
   }
-  if (modelName === "model-grok-4.5" || modelName === "model-grok-4.5-pro") {
-    return "model-kimi-k3";
-  }
   if (
     modelName === "model-grok-4.6" ||
     modelName === "model-grok-4.5" ||
+    modelName === "model-grok-4.5-pro" ||
     modelName === "fallback-agent-model" ||
-    modelName === "fallback-ask-model"
+    modelName === "fallback-ask-model" ||
+    modelName === "model-glm-5.3"
   ) {
-    return "model-glm-5.3";
-  }
-  if (modelName === "model-glm-5.3") {
-    return "model-kimi-k3";
+    return DEEPSEEK_1017_MODEL_KEY;
   }
   if (
     modelName === "model-glm-5.3-flash" ||
@@ -1027,7 +1081,7 @@ export function shouldRetryAbliterationError(
 
 const CONTENT_FILTER_RETRY_CANDIDATES = [
   "model-glm-5.3",
-  "model-kimi-k3",
+  DEEPSEEK_1017_MODEL_KEY,
   "model-grok-4.6",
 ] as const satisfies readonly ModelName[];
 
@@ -1041,12 +1095,18 @@ export function getContentFilterRetryModel(
   mode: ChatMode,
   servedModel?: string,
   preferredFallbackOverride?: ModelName,
+  options: { subscription?: SubscriptionTier; hasImageInputs?: boolean } = {},
 ): ModelName {
   const preferredFallback =
-    preferredFallbackOverride ?? getRetryFallbackModel(modelName, mode);
+    preferredFallbackOverride ??
+    getRetryFallbackModel(modelName, mode, undefined, options);
   if (!servedModel) return preferredFallback;
 
-  const route = [modelName, ...(getFallbackKeys(modelName) ?? [])];
+  const paid = usesPaidRecoveryPolicy(modelName, options.subscription);
+  const route = [
+    modelName,
+    ...(getRecoveryFallbackKeys(modelName, options.subscription) ?? []),
+  ];
   const servedIndex = route.findIndex((candidate) => {
     const candidateSlug = resolveSlug(candidate);
     return (
@@ -1060,6 +1120,7 @@ export function getContentFilterRetryModel(
     ...CONTENT_FILTER_RETRY_CANDIDATES,
   ];
   const retryModel = candidates.find((candidate) => {
+    if (paid && GLM_RECOVERY_MODEL_KEYS.has(candidate)) return false;
     const candidateSlug = resolveSlug(candidate);
     return (
       candidateSlug !== undefined &&
@@ -1098,11 +1159,22 @@ export function getFallbackSlugs(
   mode?: ChatMode,
   options: FallbackOptions = {},
 ): string[] {
+  return resolveFallbackSlugs(
+    getRecoveryFallbackKeys(modelName, options.subscription),
+    mode,
+    options,
+  );
+}
+
+function resolveFallbackSlugs(
+  fallbackKeys: readonly ModelName[] | undefined,
+  mode: ChatMode | undefined,
+  options: FallbackOptions,
+): string[] {
   // Transparent fallbacks share reasoning options and can lower context capacity.
   // Max instead uses bounded, context-checked app-side recovery attempts.
   if (mode === "agent" && options.selectedModelOverride === "hackerai-max")
     return [];
-  const fallbackKeys = getFallbackKeys(modelName);
   const excludedModelSlugs = options.excludedModelSlugs ?? [];
   return (
     fallbackKeys
@@ -1120,6 +1192,9 @@ export function getFallbackSlugs(
 const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
   [DEEPSEEK_1017_SLUG]: DEEPSEEK_1017_MODEL_KEY,
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_1017_MODEL_KEY,
+  // Keep the served snapshot visible while using the same rate card.
+  [DEEPSEEK_1214_SLUG]: DEEPSEEK_1214_SLUG,
+  [DEEPSEEK_1214_CANONICAL_SLUG]: DEEPSEEK_1214_SLUG,
   "deepseek/deepseek-v4-flash": "deepseek/deepseek-v4-flash",
   "deepseek/deepseek-v4-flash-20260423": "deepseek/deepseek-v4-flash",
   // Historical provider responses keep their original rates even though the
@@ -1139,8 +1214,6 @@ const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
   // Keep historical responses separate from the active 1017 snapshot above.
   "deepseek/deepseek-v4.1-flash": "model-deepseek-v4-flash-vision",
   "deepseek/deepseek-v4.1-flash-20260910": "model-deepseek-v4-flash-vision",
-  "moonshotai/kimi-k3": "model-kimi-k3",
-  "moonshotai/kimi-k3-20260715": "model-kimi-k3",
 };
 
 function resolveOpenRouterResponseModelCostKey(
@@ -1154,6 +1227,13 @@ function areEquivalentProviderModelIds(
   secondModelId: string,
 ): boolean {
   if (firstModelId === secondModelId) return true;
+  // The transport expands the logical route. Exclude it as a unit so a
+  // content-filter retry cannot reintroduce the snapshot that just refused.
+  if (
+    isDeepSeek1017RouteServedModelId(firstModelId) &&
+    isDeepSeek1017RouteServedModelId(secondModelId)
+  )
+    return true;
   const firstKey = resolveOpenRouterResponseModelCostKey(firstModelId);
   const secondKey = resolveOpenRouterResponseModelCostKey(secondModelId);
   return firstKey !== undefined && firstKey === secondKey;
@@ -1170,6 +1250,9 @@ export function resolveServedModelForCostAccounting({
 }): string {
   if (isByomBillingModel(modelName)) return modelName;
   if (!responseModel) return modelName;
+  // Both Cyber revisions share a billing key. Keep the wire ID in response metadata.
+  if (isInferenceCyberModel(modelName) && isInferenceCyberModel(responseModel))
+    return modelName;
 
   const candidateKeys = [
     modelName as ModelName,
@@ -1204,9 +1287,11 @@ export function buildProviderOptions(
           options.selectedModelOverride === "hackerai-max" ||
           options.selectedModelOverride === "hackerai-pro"
             ? "max"
-            : "high",
+            : options.selectedModelOverride === "hackerai-fast"
+              ? "low"
+              : "high",
       },
-    } as Record<"inference", { reasoningEffort: "max" | "high" }>;
+    } as Record<"inference", { reasoningEffort: "max" | "high" | "low" }>;
   }
   const modelId =
     options.requestedModelSlug ??
@@ -1222,17 +1307,21 @@ export function buildProviderOptions(
       modelName === "ask-model-free-deepseek-v41");
   const isGrok45 = modelId === GROK_4_5_SLUG;
   const isGrok46 = modelId === GROK_4_6_SLUG;
-  // Agent DeepSeek routes default to high; paid Auto opts into max below.
+  // Agent DeepSeek routes default to high; paid Auto and free Agent opt into
+  // max below and explicit Fast uses low on the 1017 snapshot.
   const isAgentDeepSeekV4 = mode === "agent" && isDeepSeekV4;
   const usesMaxDeepSeekReasoning =
-    isAgentDeepSeekV4 && options.isPaidAutoAgentRequest === true;
+    isAgentDeepSeekV4 &&
+    (options.isPaidAutoAgentRequest === true ||
+      modelName === "agent-model-free");
   const fallbackSlugs = getFallbackSlugs(modelName, mode, options);
-  const reasoningFallbackSlugs = options.excludedModelSlugs?.length
-    ? getFallbackSlugs(modelName, mode, {
-        ...options,
-        excludedModelSlugs: undefined,
-      })
-    : fallbackSlugs;
+  // Reasoning follows the route's full chain, so excluded models and the
+  // paid GLM filter do not change the primary model's reasoning effort.
+  const reasoningFallbackSlugs = resolveFallbackSlugs(
+    getFallbackKeys(modelName),
+    mode,
+    { ...options, excludedModelSlugs: undefined },
+  );
   // OpenRouter applies one reasoning configuration to both the primary model
   // and every provider fallback. Ask GLM vision uses high, legacy Standard Grok
   // vision uses medium, and Pro/full reasoning routes remain high. Agent GLM
@@ -1253,18 +1342,34 @@ export function buildProviderOptions(
   const isExplicitPaidFlashTier =
     mode === "agent" &&
     modelName === DEEPSEEK_1017_MODEL_KEY &&
-    (modelId === DEEPSEEK_1017_SLUG ||
-      modelId === DEEPSEEK_1017_CANONICAL_SLUG) &&
-    (options.selectedModelOverride === "hackerai-standard" ||
+    isDeepSeek1017RouteServedModelId(modelId) &&
+    (options.selectedModelOverride === "hackerai-fast" ||
       options.selectedModelOverride === "hackerai-pro");
   const baseProviderRouting = modelId
     ? getOpenRouterProviderRoutingForModel(modelId, modelName)
     : undefined;
   const providerRouting = options.ignoredProviderSlugs?.length
-    ? {
-        ...baseProviderRouting,
-        ignore: [...new Set(options.ignoredProviderSlugs)],
-      }
+    ? (() => {
+        const ignore = [...new Set(options.ignoredProviderSlugs)];
+        if (baseProviderRouting && "order" in baseProviderRouting) {
+          const { order, ...restBase } = baseProviderRouting;
+          const filteredOrder = order.filter(
+            (entry) =>
+              !ignore.some(
+                (slug) => entry === slug || entry.startsWith(`${slug}/`),
+              ),
+          );
+          return {
+            ...restBase,
+            ...(filteredOrder.length > 0 ? { order: filteredOrder } : {}),
+            ignore,
+          };
+        }
+        return {
+          ...baseProviderRouting,
+          ignore,
+        };
+      })()
     : baseProviderRouting;
   // Max uses the same high effort for native Grok text and vision, including
   // continuation steps whose caller still carries an older reasoning override.
@@ -1279,7 +1384,7 @@ export function buildProviderOptions(
         ? {
             enabled: true,
             effort:
-              options.selectedModelOverride === "hackerai-pro" ? "max" : "high",
+              options.selectedModelOverride === "hackerai-pro" ? "max" : "low",
           }
         : modelName === DEEPSEEK_1017_MODEL_KEY
           ? {
@@ -1288,7 +1393,9 @@ export function buildProviderOptions(
                 mode === "agent" &&
                 options.selectedModelOverride === "hackerai-max"
                   ? "max"
-                  : "high",
+                  : options.selectedModelOverride === "hackerai-fast"
+                    ? "low"
+                    : "high",
             }
           : isTitleGeneration
             ? { enabled: true, effort: "low" }
@@ -1371,8 +1478,14 @@ const ANTHROPIC_CACHE_BREAKPOINT = {
 export function buildSystemPrompt(
   systemPrompt: string,
   modelName: string,
+  requestedModelSlug?: string,
 ): string | SystemModelMessage | SystemModelMessage[] {
-  if (!isAnthropicModel(modelName)) return systemPrompt;
+  const needsExplicitCache =
+    isAnthropicModel(modelName) ||
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+    (requestedModelSlug !== undefined &&
+      requestedModelSlug.startsWith("anthropic/"));
+  if (!needsExplicitCache) return systemPrompt;
   const boundary = systemPrompt.indexOf(SYSTEM_PROMPT_RUNTIME_BOUNDARY);
   const contents =
     boundary > 0
@@ -1681,12 +1794,20 @@ export async function applyPrepareStepReminders(
     noteInjectionOpts: NoteInjectionOpts;
   },
 ): Promise<Array<Record<string, unknown>>> {
-  // Refresh notes only after a note actually changed, never on every step.
-  if (hasSuccessfulNoteMutation(opts.toolResults)) {
-    return (await refreshNotesInModelMessages(
-      messages,
-      opts.noteInjectionOpts,
-    )) as Array<Record<string, unknown>>;
+  // Append refreshed notes as a new user turn instead of rewriting an earlier
+  // user message in place, preserving provider prompt-cache prefixes.
+  const notesUpdate = await getAppendedNotesUpdate(
+    opts.toolResults,
+    opts.noteInjectionOpts,
+  );
+  if (notesUpdate) {
+    return [
+      ...messages,
+      {
+        role: "user",
+        content: `<system-reminder>\n${notesUpdate}\n</system-reminder>`,
+      },
+    ];
   }
 
   return messages;
@@ -1850,4 +1971,44 @@ export async function estimatePreflightInputTokens(args: {
   const systemTokens = safeCountTokens(estimatedSystemPrompt);
   const toolSchemaOverhead = isAgentMode(mode) ? 1500 : 500;
   return messageTokens + systemTokens + toolSchemaOverhead;
+}
+
+/**
+ * Builds the `messageMetadata` callback for `result.toUIMessageStream(...)`,
+ * attaching consistent start/finish timing metadata across primary and retry
+ * streams in Ask and Agent-Long.
+ */
+export function createStreamMessageMetadata({
+  mode,
+  startTime,
+  recoverySourceMessageId,
+  triggerRunId,
+}: {
+  mode: ChatMode;
+  startTime: number;
+  recoverySourceMessageId?: string;
+  triggerRunId?: string;
+}) {
+  return ({ part }: { part: { type: string } }) => {
+    if (part.type === "start") {
+      return {
+        mode,
+        createdAt: startTime,
+        generationStartedAt: startTime,
+        ...(triggerRunId && { triggerRunId }),
+        ...(recoverySourceMessageId && {
+          recoverySourceMessageId,
+        }),
+      };
+    }
+
+    if (part.type === "finish") {
+      return {
+        mode,
+        createdAt: startTime,
+        generationStartedAt: startTime,
+        generationTimeMs: Date.now() - startTime,
+      };
+    }
+  };
 }

@@ -29,6 +29,7 @@ import {
   listConnectionDetails,
   getConnectionHeartbeats,
   listConnectionsForBackend,
+  isDesktopPageReplacedForBackend,
   heartbeatDesktop,
   refreshCentrifugoTokenDesktop,
   refreshCentrifugoToken,
@@ -36,6 +37,7 @@ import {
   purgeStaleDisconnectedConnections,
   resolveEnvironmentPreference,
 } from "../localSandbox";
+import { authSessionBinding } from "../../lib/auth/session-binding";
 
 const environmentId = "cafecafe-1234-4123-8123-abcdefabcdef";
 // Exercise the actual handlers against a small indexed database fixture.
@@ -49,6 +51,8 @@ function fixture() {
   };
   const readTables: string[] = [];
   let user: string | null = "user-a";
+  // The verified token's WorkOS session claim; synthetic in these tests.
+  let sid: string | undefined;
   const db = {
     query: (table: string) => {
       readTables.push(table);
@@ -102,12 +106,18 @@ function fixture() {
   return {
     ctx: {
       db,
-      auth: { getUserIdentity: async () => (user ? { subject: user } : null) },
+      auth: {
+        getUserIdentity: async () =>
+          user ? { subject: user, ...(sid !== undefined && { sid }) } : null,
+      },
     },
     rows,
     readTables,
     setUser: (next: string | null) => {
       user = next;
+    },
+    setSessionId: (next: string | undefined) => {
+      sid = next;
     },
   };
 }
@@ -460,6 +470,14 @@ it("preserves legacy fallback, scoped freshness, and anonymous/cross-user denial
   ).rejects.toThrow();
 });
 
+it("caps unbounded connectionIds in getConnectionHeartbeats to 50 unique entries", async () => {
+  const { ctx, readTables } = fixture();
+  const ids = Array.from({ length: 80 }, (_, i) => `conn-${i}`);
+  await handler(getConnectionHeartbeats)(ctx, { connectionIds: ids });
+  // Each missing ID queries heartbeats + connections = 2 reads; 50 capped IDs = 100 reads (not 160).
+  expect(readTables.length).toBe(100);
+});
+
 it("token refresh and repeated CLI readiness update freshness without changing stable metadata", async () => {
   const { ctx, rows } = fixture();
   const { connectionId } = await handler(connect)(ctx, {
@@ -509,4 +527,108 @@ it("purges heartbeat records with expired connections while retaining active ses
   expect(rows.local_sandbox_connections.map((r) => r.connection_id)).toEqual([
     b.connectionId,
   ]);
+});
+
+it("keeps a Desktop registration with the sign-in session that made it", async () => {
+  const { ctx, rows, setSessionId } = fixture();
+  setSessionId("session_fixture_a");
+  const { connectionId } = await handler(connectDesktop)(ctx, {
+    connectionName: "desktop",
+    environmentId,
+  });
+  const binding = rows.local_sandbox_connections[0].auth_session_binding;
+  expect(binding).toBe(await authSessionBinding("session_fixture_a"));
+  expect(binding).not.toBe(await authSessionBinding("session_fixture_b"));
+  expect(
+    await handler(refreshCentrifugoTokenDesktop)(ctx, { connectionId }),
+  ).toEqual({ ok: true, centrifugoToken: "test-jwt" });
+  expect(await handler(heartbeatDesktop)(ctx, { connectionId })).toEqual({
+    success: true,
+  });
+  // Never raw, and never in what clients or the backend list.
+  expect(JSON.stringify(rows.local_sandbox_connections)).not.toContain(
+    "session_fixture_a",
+  );
+  for (const listing of [
+    await handler(listConnections)(ctx, {}),
+    await handler(listConnectionDetails)(ctx, {}),
+    await handler(listConnectionsForBackend)(ctx, {
+      serviceKey: "test",
+      userId: "user-a",
+    }),
+  ]) {
+    expect(listing).toHaveLength(1);
+    expect(JSON.stringify(listing)).not.toContain(binding);
+  }
+
+  // The same account signed in again (or a client without a session) must
+  // register its own connection, not renew this one.
+  for (const later of ["session_fixture_b", undefined]) {
+    setSessionId(later);
+    expect(
+      await handler(refreshCentrifugoTokenDesktop)(ctx, { connectionId }),
+    ).toMatchObject({ ok: false, reason: "ownership_mismatch" });
+    expect(await handler(heartbeatDesktop)(ctx, { connectionId })).toEqual({
+      success: false,
+    });
+  }
+  expect(rows.local_sandbox_connections[0].status).toBe("connected");
+});
+
+it("keeps owner-only renewal for a Desktop registered without a session claim", async () => {
+  const { ctx, rows, setSessionId } = fixture();
+  const { connectionId } = await handler(connectDesktop)(ctx, {
+    connectionName: "desktop",
+    environmentId,
+  });
+  expect(rows.local_sandbox_connections[0]).not.toHaveProperty(
+    "auth_session_binding",
+  );
+
+  setSessionId("session_fixture_b");
+  expect(await handler(heartbeatDesktop)(ctx, { connectionId })).toEqual({
+    success: true,
+  });
+  expect(
+    await handler(refreshCentrifugoTokenDesktop)(ctx, { connectionId }),
+  ).toMatchObject({ ok: true });
+});
+
+it("only confirms a newer Desktop page in the same signed-in launch", async () => {
+  const { ctx, rows, setSessionId } = fixture();
+  setSessionId("session_fixture_a");
+  const register = (pageGeneration: number) =>
+    handler(connectDesktop)(ctx, {
+      connectionName: "desktop",
+      environmentId,
+      nativeSession: { launchId: "a".repeat(32), pageGeneration },
+    });
+  const { connectionId } = await register(2);
+  const replaced = (userId = "user-a") =>
+    handler(isDesktopPageReplacedForBackend)(ctx, {
+      serviceKey: "test",
+      userId,
+      connectionId,
+    });
+  expect(await replaced()).toBe(false);
+  await register(3);
+  expect(await replaced()).toBe(true);
+  expect(await replaced("user-b")).toBe(false);
+  const [old, current] = rows.local_sandbox_connections;
+  for (const change of [
+    { native_page_generation: 2 },
+    { native_page_generation: 1 },
+    { native_launch_id: "b".repeat(32) },
+    { registration_origin: "cli" },
+    { environment_id: "other" },
+    { status: "disconnected" },
+    { auth_session_binding: await authSessionBinding("session_fixture_b") },
+    { auth_session_binding: undefined },
+  ]) {
+    rows.local_sandbox_connections[1] = { ...current, ...change };
+    expect(await replaced()).toBe(false);
+  }
+  rows.local_sandbox_connections[1] = current;
+  old.disconnect_reason = "user_initiated";
+  expect(await replaced()).toBe(false);
 });

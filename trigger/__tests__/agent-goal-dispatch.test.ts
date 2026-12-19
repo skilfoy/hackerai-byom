@@ -108,7 +108,7 @@ describe("bounded goal continuation dispatch", () => {
       }),
     );
   });
-  it("does not let an automatic successor inherit a user resume", async () => {
+  it("does not inherit a user resume", async () => {
     await run({
       ...payload,
       resumeFromFinishReason: "local-connection-lost",

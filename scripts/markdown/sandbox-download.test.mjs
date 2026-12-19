@@ -504,9 +504,85 @@ test("long punctuation and entity tails stay outside bare URLs", () => {
   }
 });
 
+// Visible text plus the text of each strong, emphasis and inline code element.
+const formatting = (html) => {
+  const dom = new JSDOM(html);
+  try {
+    const { body } = dom.window.document;
+    return {
+      text: body.textContent,
+      marks: [
+        ...body.querySelectorAll('[data-streamdown="strong"], em, code'),
+      ].map((element) => [
+        element.matches("code")
+          ? "code"
+          : element.matches("em")
+            ? "em"
+            : "strong",
+        element.textContent,
+      ]),
+    };
+  } finally {
+    dom.window.close();
+  }
+};
+
+test("unpaired asterisk masks stay literal while real emphasis is still repaired", () => {
+  const strong = (text) => ["strong", text];
+  for (const [markdown, text, marks] of [
+    // Repair must not append a closer that bolds the rest of the line.
+    ["Rotate sk-****abcd now.", "Rotate sk-****abcd now.", []],
+    ["****1234", "****1234", []],
+    ["Card ****1234 expires", "Card ****1234 expires", []],
+    ["**API key:** sk-****abcd", "API key: sk-****abcd", [strong("API key:")]],
+    // Ordinary completion still closes a real opener after a mask.
+    [
+      "Use sk-****abcd, then **bold",
+      "Use sk-****abcd, then bold",
+      [strong("bold")],
+    ],
+    // Paired runs and code keep their Markdown meaning.
+    ["Masked ****x**** done", "Masked x done", [strong("x"), strong("x")]],
+    [
+      "Inline `sk-****abcd` code",
+      "Inline sk-****abcd code",
+      [["code", "sk-****abcd"]],
+    ],
+    // A typed copy of the internal placeholder disables masking instead of
+    // being restored as `*`.
+    [
+      "Keep \uFDD2 and ****x****",
+      "Keep \uFDD2 and x",
+      [strong("x"), strong("x")],
+    ],
+  ]) {
+    for (const options of renderStates) {
+      assert.deepEqual(
+        formatting(renderAssistantMarkdown(markdown, undefined, options)),
+        { text, marks },
+        `${markdown} ${JSON.stringify(options)}`,
+      );
+    }
+  }
+
+  // No streaming prefix, including a mask cut mid-run, gains formatting.
+  const markdown = "Rotate sk-****abcd and card ****1234 now.";
+  for (let end = 1; end <= markdown.length; end++) {
+    const prefix = markdown.slice(0, end);
+    assert.deepEqual(
+      formatting(
+        renderAssistantMarkdown(prefix, undefined, { isAnimating: true }),
+      ),
+      { text: prefix.trimEnd(), marks: [] },
+      prefix,
+    );
+  }
+});
+
 test("characters the repair step uses internally render as typed", () => {
-  // U+FDD0 and U+FDD1 temporarily stand in for URL delimiters during repair.
-  const internal = String.fromCharCode(0xfdd0, 0xfdd1);
+  // U+FDD0-U+FDD2 temporarily stand in for URL delimiters and asterisk masks
+  // during repair.
+  const internal = String.fromCharCode(0xfdd0, 0xfdd1, 0xfdd2);
   for (const markdown of [
     `Keep ${internal} as typed.`,
     `Keep ${internal} then https://example.com/a_`,
@@ -669,4 +745,30 @@ test("uses the complete prose block when Arabic follows a long English prefix", 
     `${"English ".repeat(600)}**${"مرحبا ".repeat(700)}**`,
   );
   assert.deepEqual(tagDirections(html, "p"), ["rtl"]);
+});
+
+test("a disclosure after multiline inline code keeps its body collapsed while streaming and when complete", () => {
+  const prefix = "Look at `foo\nbar` <details><summary>More</summary> `baz`\n\n";
+  for (const isAnimating of [true, false]) {
+    const html = renderAssistantMarkdown(
+      prefix + (isAnimating ? "Hidden body" : "Hidden body</details>"),
+      undefined,
+      { isAnimating },
+    );
+    const dom = new JSDOM(html);
+    try {
+      const { document } = dom.window;
+      const summary = document.querySelector("details > summary");
+      const details = summary.parentElement;
+      const body = [...document.querySelectorAll("p")].find(
+        (p) => p.textContent === "Hidden body",
+      );
+      assert.ok(body && details.contains(body) && !summary.contains(body), html);
+      assert.equal(details.open, false);
+      summary.click();
+      assert.equal(details.open, true);
+    } finally {
+      dom.window.close();
+    }
+  }
 });

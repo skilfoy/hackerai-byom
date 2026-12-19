@@ -33,6 +33,8 @@ const selection = readFileSync(
 const [selectionLua] = scripts(selection, "selectWorkspaceRegion");
 assert.ok(selectionLua);
 const [admitLua] = scripts(guard, "assertCloudWorkspaceAvailable");
+const [recordFailureLua] = scripts(store, "recordResumeFailure");
+const [viewEventLua] = scripts(store, "claimRecoveryViewEvent");
 const [confirmLua] = scripts(store, "decideConsent");
 const [failLua] = scripts(store, "failConsent");
 const [retryLua] = scripts(store, "retryPreflightConsent");
@@ -47,6 +49,8 @@ const [cleanupLua, cleanupFinishLua] = scripts(
 );
 for (const lua of [
   admitLua,
+  recordFailureLua,
+  viewEventLua,
   confirmLua,
   claimLua,
   finishLua,
@@ -698,6 +702,267 @@ try {
   );
   console.log(
     "PASS Miosa retirement archives fences, preserves current E2B, and rejects active recovery or concurrent changes",
+  );
+  // Resume-failure evidence decides who may be offered a restart that discards
+  // memory. Execute the production merge for every pair of classifications.
+  const failureTarget = {
+    ...target,
+    template: "template",
+    sandboxVersion: "v13",
+  };
+  const DAY = 86400;
+  // Each failure is observed after the previous one unless a case sets its
+  // observation time to model a write delayed past a newer failure.
+  let observed = 0;
+  const failed = (id, fields) =>
+    evalLua(
+      recordFailureLua,
+      [keys.resumeFailures, keys.workspace],
+      [
+        JSON.stringify({
+          ...failureTarget,
+          attempts: [id],
+          lastFailedAt: (observed += 10),
+          ...fields,
+        }),
+        id,
+      ],
+    );
+  const definite = { uncertain: false };
+  const deadline = { uncertain: true, timeoutOnly: true };
+  const unknown = { uncertain: true, timeoutOnly: false };
+  const refusal = { uncertain: false, reason: "guest_agent_unresponsive" };
+  const startIncident = () => {
+    command("FLUSHDB");
+    set(keys.workspace, restored);
+  };
+  // The stored classification after two distinct acquisitions fail in order.
+  const classify = (first, second) => {
+    startIncident();
+    assert.equal(failed("first", first), 1);
+    assert.equal(failed("second", second), 1);
+    const { attempts, uncertain, timeoutOnly, reason } = get(
+      keys.resumeFailures,
+    );
+    assert.deepEqual(attempts, ["first", "second"]);
+    return { uncertain, timeoutOnly: timeoutOnly === true, reason };
+  };
+  const recoverableByRefusal = {
+    uncertain: false,
+    timeoutOnly: false,
+    reason: "guest_agent_unresponsive",
+  };
+  const supportOnly = {
+    uncertain: true,
+    timeoutOnly: false,
+    reason: undefined,
+  };
+  for (const [label, prior] of Object.entries({
+    definite,
+    deadline,
+    unknown,
+    refusal,
+  }))
+    assert.deepEqual(
+      classify(prior, refusal),
+      recoverableByRefusal,
+      `a provider refusal is definite after ${label} evidence`,
+    );
+  // The refusal stays definite only while it is the latest evidence. Any other
+  // failure after it is merged exactly as the uncertain 409 always was.
+  for (const [label, next] of Object.entries({ definite, deadline, unknown }))
+    assert.deepEqual(
+      classify(refusal, next),
+      supportOnly,
+      `${label} evidence after a refusal needs support`,
+    );
+  // Classifications without a refusal keep their earlier merge.
+  assert.deepEqual(classify(definite, definite), {
+    uncertain: false,
+    timeoutOnly: true,
+    reason: undefined,
+  });
+  assert.deepEqual(classify(definite, deadline), {
+    uncertain: true,
+    timeoutOnly: true,
+    reason: undefined,
+  });
+  assert.deepEqual(classify(deadline, definite), {
+    uncertain: true,
+    timeoutOnly: true,
+    reason: undefined,
+  });
+  for (const [first, second] of [
+    [unknown, definite],
+    [unknown, deadline],
+    [deadline, unknown],
+    [definite, unknown],
+  ])
+    assert.deepEqual(classify(first, second), supportOnly);
+  // A third acquisition reclassifies without growing the two-attempt record.
+  startIncident();
+  failed("first", unknown);
+  failed("second", unknown);
+  assert.equal(failed("third", refusal), 1);
+  assert.deepEqual(get(keys.resumeFailures).attempts, ["first", "second"]);
+  assert.equal(get(keys.resumeFailures).reason, refusal.reason);
+  assert.equal(get(keys.resumeFailures).uncertain, false);
+  // Every newly counted failure renews the 24-hour evidence window.
+  command("EXPIRE", keys.resumeFailures, 100);
+  assert.equal(failed("fourth", refusal), 1);
+  assert.ok(command("TTL", keys.resumeFailures) > DAY - 60);
+  // SDK retries share an acquisition id: they never add an attempt and renew
+  // the window only when they change the classification.
+  startIncident();
+  failed("first", unknown);
+  command("EXPIRE", keys.resumeFailures, 100);
+  assert.equal(failed("first", unknown), 0);
+  assert.ok(command("TTL", keys.resumeFailures) <= 100);
+  assert.equal(failed("first", refusal), 0);
+  assert.deepEqual(get(keys.resumeFailures).attempts, ["first"]);
+  assert.equal(get(keys.resumeFailures).reason, refusal.reason);
+  assert.equal(get(keys.resumeFailures).uncertain, false);
+  assert.ok(command("TTL", keys.resumeFailures) > DAY - 60);
+  command("EXPIRE", keys.resumeFailures, 100);
+  assert.equal(failed("first", refusal), 0);
+  assert.ok(command("TTL", keys.resumeFailures) <= 100);
+  startIncident();
+  failed("first", definite);
+  assert.equal(failed("first", refusal), 0);
+  assert.equal(
+    get(keys.resumeFailures).reason,
+    refusal.reason,
+    "a retry that learns the reason must store it",
+  );
+  // Writes are ordered by provider observation. Rollout checks can delay an
+  // older failure's write past a newer one; that write may add uncertainty but
+  // never remove it or move the idle window back. A tie cannot be ordered.
+  const stored = () => {
+    const { attempts, uncertain, timeoutOnly, reason, lastFailedAt } = get(
+      keys.resumeFailures,
+    );
+    return {
+      attempts,
+      uncertain,
+      timeoutOnly: timeoutOnly === true,
+      reason,
+      lastFailedAt,
+    };
+  };
+  for (const [label, newer] of Object.entries({ definite, deadline, unknown }))
+    for (const [delay, at] of [
+      ["an older", 90],
+      ["a simultaneous", 100],
+    ]) {
+      startIncident();
+      failed("newer", { ...newer, lastFailedAt: 100 });
+      assert.equal(failed("delayed", { ...refusal, lastFailedAt: at }), 1);
+      assert.deepEqual(
+        stored(),
+        {
+          attempts: ["newer", "delayed"],
+          ...supportOnly,
+          lastFailedAt: 100,
+        },
+        `${delay} refusal written after ${label} evidence stays uncertain`,
+      );
+    }
+  // The delayed write cannot shorten the idle window of newer uncertainty.
+  startIncident();
+  failed("newer", { ...deadline, lastFailedAt: 100 });
+  assert.equal(failed("delayed", { ...deadline, lastFailedAt: 40 }), 1);
+  assert.deepEqual(stored(), {
+    attempts: ["newer", "delayed"],
+    uncertain: true,
+    timeoutOnly: true,
+    reason: undefined,
+    lastFailedAt: 100,
+  });
+  // A delayed copy of the same refusal leaves the newer refusal definite.
+  startIncident();
+  failed("newer", { ...refusal, lastFailedAt: 100 });
+  assert.equal(failed("delayed", { ...refusal, lastFailedAt: 90 }), 1);
+  assert.deepEqual(stored(), {
+    attempts: ["newer", "delayed"],
+    ...recoverableByRefusal,
+    lastFailedAt: 100,
+  });
+  // An SDK retry of a delayed acquisition cannot clear the stored uncertainty.
+  startIncident();
+  failed("first", { ...unknown, lastFailedAt: 100 });
+  assert.equal(failed("first", { ...refusal, lastFailedAt: 90 }), 0);
+  assert.deepEqual(stored(), {
+    attempts: ["first"],
+    ...supportOnly,
+    lastFailedAt: 100,
+  });
+  // Legitimate recovery: a refusal observed after the uncertainty still makes
+  // the record definite and starts its window at the new observation.
+  assert.equal(failed("second", { ...refusal, lastFailedAt: 110 }), 1);
+  assert.deepEqual(stored(), {
+    attempts: ["first", "second"],
+    ...recoverableByRefusal,
+    lastFailedAt: 110,
+  });
+  // Deduplicate the acquisition, but keep its latest observation for ordering.
+  startIncident();
+  failed("first", { ...unknown, lastFailedAt: 100 });
+  assert.equal(failed("first", { ...unknown, lastFailedAt: 200 }), 0);
+  assert.equal(failed("second", { ...refusal, lastFailedAt: 150 }), 1);
+  assert.deepEqual(stored(), {
+    attempts: ["first", "second"],
+    ...supportOnly,
+    lastFailedAt: 200,
+  });
+  // Older evidence for another target never replaces newer evidence; newer
+  // evidence for another target still starts a new record.
+  startIncident();
+  failed("newer", { ...unknown, sandboxVersion: "v14", lastFailedAt: 100 });
+  for (const at of [90, 100])
+    assert.equal(failed("delayed", { ...refusal, lastFailedAt: at }), 0);
+  assert.equal(get(keys.resumeFailures).sandboxVersion, "v14");
+  assert.equal(failed("later", { ...refusal, lastFailedAt: 110 }), 1);
+  assert.deepEqual(stored(), {
+    attempts: ["later"],
+    ...recoverableByRefusal,
+    lastFailedAt: 110,
+  });
+  // Evidence belongs to one workspace. A refusal for another workspace starts
+  // a new record, and an unbound workspace can never publish one.
+  startIncident();
+  failed("first", unknown);
+  set(keys.workspace, { ...restored, destinationId: "next-workspace" });
+  assert.equal(
+    failed("second", { ...refusal, sandboxId: "next-workspace" }),
+    1,
+  );
+  assert.deepEqual(get(keys.resumeFailures).attempts, ["second"]);
+  assert.equal(get(keys.resumeFailures).sandboxId, "next-workspace");
+  for (const binding of [
+    null,
+    { ...restored, destinationId: "other" },
+    { ...restored, region: "eu-central-1" },
+    { ...restored, phase: "cleanup" },
+    recovery,
+  ]) {
+    command("FLUSHDB");
+    if (binding) set(keys.workspace, binding);
+    assert.equal(failed("first", refusal), 0);
+    assert.equal(get(keys.resumeFailures), null);
+  }
+  // Status analytics report a state once, again when it changes, and again
+  // after a day so a customer who stays stuck is still counted.
+  command("FLUSHDB");
+  const reportView = (state) => evalLua(viewEventLua, ["view-event"], [state]);
+  assert.equal(reportView("support"), 1);
+  assert.equal(reportView("support"), 0);
+  assert.equal(reportView("offered"), 1);
+  assert.equal(reportView("offered"), 0);
+  assert.ok(command("TTL", "view-event") > DAY - 60);
+  command("DEL", "view-event");
+  assert.equal(reportView("offered"), 1);
+  console.log(
+    "PASS resume-failure merge: provider refusal supersedes uncertainty only while latest by observation time, delayed writes never reduce uncertainty, renewal window, workspace binding, and status-event deduplication",
   );
   console.log(
     "PASS confirmation/admission race in both orders, recovery claim/reconnect, cleanup fencing, and durable routing reset",

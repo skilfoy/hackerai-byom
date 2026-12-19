@@ -11,6 +11,35 @@ import type { Doc } from "./_generated/dataModel";
 import { SignJWT } from "jose";
 import { isEnvironmentPreference } from "../lib/sandbox/environment";
 import { readDesktopSessionIdentity } from "../lib/centrifugo/desktop-session";
+import type { UserIdentity } from "convex/server";
+import {
+  authSessionBinding,
+  sameAuthSession,
+} from "../lib/auth/session-binding";
+
+/** The verified access token's WorkOS session, as a one-way binding. */
+const identitySessionBinding = (identity: UserIdentity) =>
+  authSessionBinding((identity as { sid?: unknown }).sid);
+
+/**
+ * Whether this signed-in session may keep using a Desktop registration. A
+ * registration made under one sign-in session stays with it: a later session
+ * of the same account (after a sign-out the page never relayed) registers its
+ * own connection instead of renewing this one. Older rows carry no binding and
+ * keep the owner-only rule.
+ */
+async function sessionMayUseConnection(
+  identity: UserIdentity,
+  connection: Doc<"local_sandbox_connections">,
+) {
+  return (
+    connection.auth_session_binding === undefined ||
+    sameAuthSession(
+      connection.auth_session_binding,
+      await identitySessionBinding(identity),
+    )
+  );
+}
 
 function validatePrivateArtifactNamespace(
   capabilities:
@@ -340,6 +369,7 @@ export const connect = mutation({
         commandStdin: v.optional(v.boolean()),
         privateArtifactNamespace: v.optional(v.string()),
         operationChannels: v.optional(v.boolean()),
+        sessionRecovery: v.optional(v.boolean()),
       }),
     ),
   },
@@ -632,6 +662,7 @@ export const connectDesktop = mutation({
     const userId = identity.subject;
     validateEnvironmentId(args.environmentId);
     if (await isLocalAccessRevoked(ctx.db, userId)) localAccessRevoked();
+    const authSession = await identitySessionBinding(identity);
 
     // Disconnect stale desktop connections for this user (page reload, etc.)
     const existingDesktop = await ctx.db
@@ -675,6 +706,7 @@ export const connectDesktop = mutation({
         native_launch_id: nativeSession.launchId,
         native_page_generation: nativeSession.pageGeneration,
       }),
+      ...(authSession !== undefined && { auth_session_binding: authSession }),
     });
 
     const centrifugoToken = await generateCentrifugoToken(userId, connectionId);
@@ -716,7 +748,10 @@ export const refreshCentrifugoTokenDesktop = mutation({
       return terminatedResult("connection_not_found", connectionId, null);
     }
 
-    if (connection.user_id !== userId) {
+    if (
+      connection.user_id !== userId ||
+      !(await sessionMayUseConnection(identity, connection))
+    ) {
       return terminatedResult("ownership_mismatch", connectionId, null);
     }
 
@@ -761,6 +796,7 @@ export const heartbeatDesktop = mutation({
       connection.user_id !== identity.subject ||
       connection.registration_origin !== "desktop" ||
       connection.status !== "connected" ||
+      !(await sessionMayUseConnection(identity, connection)) ||
       (await disconnectIfRevoked(ctx, connection)).status !== "connected"
     ) {
       return { success: false };
@@ -864,6 +900,7 @@ const connectionDetailsFields = {
     commandStdin: v.optional(v.boolean()),
     privateArtifactNamespace: v.optional(v.string()),
     operationChannels: v.optional(v.boolean()),
+    sessionRecovery: v.optional(v.boolean()),
   }),
 };
 
@@ -900,6 +937,8 @@ export const listConnectionDetails = query({
 // Only selected remote Desktop sessions need reactive freshness in the UI.
 // Heartbeat ownership is immutable; membership/readiness comes from the stable
 // list. Legacy sessions fall back until their first separated heartbeat arrives.
+const MAX_CONNECTION_HEARTBEAT_LOOKUP_IDS = 50;
+
 export const getConnectionHeartbeats = query({
   args: { connectionIds: v.array(v.string()) },
   returns: v.array(
@@ -908,24 +947,33 @@ export const getConnectionHeartbeats = query({
   handler: async (ctx, { connectionIds }) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
-    const result = [];
-    for (const connectionId of new Set(connectionIds)) {
-      const heartbeat = await findHeartbeat(ctx.db, connectionId);
-      if (heartbeat) {
-        if (heartbeat.user_id === identity.subject)
-          result.push({ connectionId, lastSeen: heartbeat.last_heartbeat });
-      } else {
+    const uniqueIds = [...new Set(connectionIds)].slice(
+      0,
+      MAX_CONNECTION_HEARTBEAT_LOOKUP_IDS,
+    );
+    const entries = await Promise.all(
+      uniqueIds.map(async (connectionId) => {
+        const heartbeat = await findHeartbeat(ctx.db, connectionId);
+        if (heartbeat) {
+          return heartbeat.user_id === identity.subject
+            ? { connectionId, lastSeen: heartbeat.last_heartbeat }
+            : null;
+        }
         const connection = await ctx.db
           .query("local_sandbox_connections")
           .withIndex("by_connection_id", (q) =>
             q.eq("connection_id", connectionId),
           )
           .unique();
-        if (connection?.user_id === identity.subject)
-          result.push({ connectionId, lastSeen: connection.last_heartbeat });
-      }
-    }
-    return result;
+        return connection?.user_id === identity.subject
+          ? { connectionId, lastSeen: connection.last_heartbeat }
+          : null;
+      }),
+    );
+    return entries.filter(
+      (entry): entry is { connectionId: string; lastSeen: number } =>
+        entry !== null,
+    );
   },
 });
 
@@ -961,5 +1009,54 @@ export const listConnectionsForBackend = query({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     return connectionsWithHeartbeats(ctx.db, args.userId);
+  },
+});
+
+// A reload can tear down the relay before the page's unload notice arrives.
+// Confirm replacement without exposing the launch or sign-in binding. This
+// retires the old run only. The new page must still pass normal readiness gates.
+export const isDesktopPageReplacedForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    connectionId: v.string(),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const old = await ctx.db
+      .query("local_sandbox_connections")
+      .withIndex("by_connection_id", (q) =>
+        q.eq("connection_id", args.connectionId),
+      )
+      .unique();
+    if (
+      !old ||
+      old.user_id !== args.userId ||
+      old.registration_origin !== "desktop" ||
+      old.status !== "disconnected" ||
+      old.disconnect_reason !== "desktop_kicked_by_new_session" ||
+      !old.environment_id ||
+      !old.native_launch_id ||
+      old.native_page_generation === undefined ||
+      !old.auth_session_binding
+    )
+      return false;
+    const generation = old.native_page_generation;
+    const active = await ctx.db
+      .query("local_sandbox_connections")
+      .withIndex("by_user_and_status", (q) =>
+        q.eq("user_id", args.userId).eq("status", "connected"),
+      )
+      .collect();
+    return active.some(
+      (row) =>
+        row.registration_origin === "desktop" &&
+        row.environment_id === old.environment_id &&
+        row.native_launch_id === old.native_launch_id &&
+        row.native_page_generation !== undefined &&
+        row.native_page_generation > generation &&
+        sameAuthSession(row.auth_session_binding, old.auth_session_binding),
+    );
   },
 });

@@ -13,7 +13,7 @@
  */
 
 import { OperationChannelRouter } from "./operation-channels";
-import { ConvexHttpClient } from "convex/browser";
+import { ConvexError, ConvexHttpClient } from "./convex-http-client";
 import {
   Centrifuge,
   Subscription,
@@ -22,11 +22,14 @@ import {
 } from "centrifuge";
 import WebSocket from "ws";
 import { spawn, ChildProcess } from "child_process";
+import { randomBytes } from "crypto";
+import { StringDecoder } from "string_decoder";
 import os from "os";
+import { statSync } from "fs";
+import { commandProcessEnv } from "./command-environment";
 import { getEnvironmentId } from "./environment-identity";
 import {
   truncateOutput,
-  MAX_OUTPUT_SIZE,
   getDefaultShell,
   buildShellSpawn,
   windowsSystemExecutable,
@@ -55,10 +58,35 @@ import {
 } from "./cli-options";
 import { commandDisplayText } from "./command-display";
 import { commandIdentityFromEnvironment } from "./command-identity";
+import {
+  AcknowledgedCommandOutput,
+  type CommandOutputChunk,
+} from "./acknowledged-command-output";
+import {
+  SESSION_CHALLENGE,
+  SESSION_ENDED,
+  answerSessionChallenge,
+} from "./session-proof";
 
 const CLIENT_VERSION: string = require("../package.json").version;
 
 const DEFAULT_SHELL = getDefaultShell(os.platform());
+
+/**
+ * Reject a missing working directory before spawning: Node reports a missing
+ * `cwd` as `spawn <shell> ENOENT`, which reads as if the shell were missing.
+ */
+function assertDirectory(directory: string): void {
+  let isDirectory = false;
+  try {
+    isDirectory = statSync(directory).isDirectory();
+  } catch {
+    // Reported below with the requested path.
+  }
+  if (!isDirectory) {
+    throw new Error(`Working directory not found: ${directory}`);
+  }
+}
 
 // Idle timeout: auto-terminate after 1 hour without commands
 const IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
@@ -67,11 +95,31 @@ const IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 const IDLE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
 // Presence sweeps retire a registered connection that is missing from the
-// relay once its last heartbeat is older than two minutes. Refresh it while
+// relay once its last heartbeat is old enough that no run can still be waiting
+// for it (LOCAL_SANDBOX_RETIRE_AFTER_MS, four minutes). Refresh it while
 // subscribed (matching Desktop's cadence) so a brief WebSocket drop on a
 // long-lived connection stays inside the reconnect grace window.
 const RELAY_HEARTBEAT_INTERVAL_MS = 30 * 1000;
 const RELAY_HEARTBEAT_TIMEOUT_MS = 10_000;
+
+// A run waits two minutes for this client to return after a relay drop. The
+// SDK's default backoff grows to 20 seconds between attempts, which can spend
+// most of that window idle.
+const RELAY_MAX_RECONNECT_DELAY_MS = 5_000;
+
+// Centrifugo marks a connection stale (3502) without SDK auto-reconnect.
+// Mirror Desktop's bounded same-connection retry before exiting.
+const CENTRIFUGO_STALE_DISCONNECT_CODE = 3502;
+const STALE_RECONNECT_LIMIT = 3;
+const IGNORE_RELAY_ERROR = () => {};
+
+// How long finished output stays replayable after a command's own timeout,
+// matching the receiver's delivery window.
+const COMMAND_OUTPUT_DELIVERY_GRACE_MS = 30_000;
+
+// An intentional shutdown tells a waiting run to stop now instead of waiting
+// out its recovery window. Never delay shutdown on an unreachable relay.
+const SESSION_ENDED_PUBLISH_TIMEOUT_MS = 1_000;
 
 // Production Convex URL - hardcoded for the published package
 const PRODUCTION_CONVEX_URL = "https://convex.haiusercontent.com";
@@ -116,6 +164,12 @@ interface ClientCapabilities {
   commandStdin: boolean;
   privateArtifactNamespace?: string;
   operationChannels: boolean;
+  /**
+   * This client answers session challenges, retains command output until it
+   * is acknowledged, and announces an intentional shutdown. A run may then
+   * wait for it to return after a relay drop instead of stopping at once.
+   */
+  sessionRecovery: boolean;
 }
 
 interface CentrifugoCommandMessage {
@@ -129,6 +183,16 @@ interface CentrifugoCommandMessage {
   timeout?: number;
   background?: boolean;
   displayName?: string;
+  targetConnectionId: string;
+  /** Requested only on an operation channel; see handleCommand. */
+  outputProtocol?: "ack-v1";
+}
+
+/** The receiver's cumulative output cursor for one retained command. */
+interface CentrifugoCommandOutputCursorMessage {
+  type: "command_output_ack" | "command_output_resume";
+  commandId: string;
+  sequence: number;
   targetConnectionId: string;
 }
 
@@ -210,7 +274,11 @@ type CentrifugoPtyIncomingMessage =
 type TargetedIncomingMessage =
   | CentrifugoCommandMessage
   | CentrifugoCommandCancelMessage
+  | CentrifugoCommandOutputCursorMessage
   | CentrifugoPtyIncomingMessage;
+
+/** Where one command's output goes: straight to the relay, or retained. */
+type CommandOutputSink = (chunk: CommandOutputChunk) => Promise<void>;
 
 function isTargetedIncomingMessage(
   message: unknown,
@@ -226,6 +294,8 @@ function isTargetedIncomingMessage(
     typeof targetConnectionId === "string" &&
     (type === "command" ||
       type === "command_cancel" ||
+      type === "command_output_ack" ||
+      type === "command_output_resume" ||
       type === "pty_create" ||
       type === "pty_input" ||
       type === "pty_resize" ||
@@ -312,6 +382,15 @@ function isInvalidTokenError(error: unknown): boolean {
   return (data as { code?: string }).code === "UNAUTHORIZED";
 }
 
+// `ready` rejects with exactly this ConvexError data, before any update, once
+// the registration can no longer be refreshed (token, row, owner or status).
+function isConnectionInactiveError(error: unknown): boolean {
+  return (
+    error instanceof ConvexError &&
+    error.data === "Connection is no longer active"
+  );
+}
+
 type LocalSandboxClientOptions = {
   onExitRequested?: (code: number, error: Error) => void;
 };
@@ -329,11 +408,17 @@ export class LocalSandboxClient {
   private processRunner: ProcessRunner;
   private readonly commandIdentity = commandIdentityFromEnvironment();
   private activeStreamCommands: Map<string, ChildProcess> = new Map();
+  /** This process's identity in session proofs; a restart mints another. */
+  private readonly launchId = randomBytes(16).toString("hex");
+  /** Output this process can still replay, by command. */
+  private acknowledgedOutputs = new Map<string, AcknowledgedCommandOutput>();
   private publishQueue?: CentrifugoPublishQueue;
   private operationRouter?: OperationChannelRouter<Subscription>;
   private incomingReassembler = new CentrifugoMessageReassembler();
   private cleanupPromise?: Promise<void>;
   private exitRequested = false;
+  private disconnectingForExit = false;
+  private staleReconnects = 0;
   private relayTransport: string | null = null;
   private privateArtifactStorageReady = false;
   private privateArtifactNamespace?: string;
@@ -341,6 +426,8 @@ export class LocalSandboxClient {
   private heartbeatInFlight = false;
   private heartbeatRequested = false;
   private heartbeatFailing = false;
+  /** The server rejected this registration; reset by the next registration. */
+  private heartbeatInactive = false;
 
   constructor(
     private config: Config,
@@ -359,6 +446,18 @@ export class LocalSandboxClient {
     this.lastActivityTime = Date.now();
     this.processRunner = new ProcessRunner(this.commandIdentity);
     this.setupProcessRunnerListeners();
+  }
+
+  private disconnectForExit(): void {
+    // Disconnect Centrifuge synchronously before requestExit()/cleanup() awaits
+    // slow teardown (up to 5s) so re-throwing from getToken() cannot trigger
+    // Centrifuge retry storms against Convex.
+    this.disconnectingForExit = true;
+    try {
+      this.centrifuge?.disconnect();
+    } finally {
+      this.disconnectingForExit = false;
+    }
   }
 
   private requestExit(code: number, error: Error): void {
@@ -424,18 +523,22 @@ export class LocalSandboxClient {
       console.error(
         chalk.red(`[PTY] Session ${sessionId} error: ${error.message}`),
       );
-      this.publishToChannel({
-        type: "pty_error",
-        sessionId,
-        message: error.message,
-      }).catch((err: unknown) => {
-        if (err instanceof RelayOutputOverflowError) return;
-        console.error(
-          chalk.red(
-            `[PTY] Failed to publish error for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
-          ),
-        );
-      });
+      this.publishPtyError(sessionId, error.message);
+    });
+  }
+
+  private publishPtyError(sessionId: string, message: string): void {
+    this.publishToChannel({
+      type: "pty_error",
+      sessionId,
+      message,
+    }).catch((err: unknown) => {
+      if (err instanceof RelayOutputOverflowError) return;
+      console.error(
+        chalk.red(
+          `[PTY] Failed to publish error for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
     });
   }
 
@@ -490,6 +593,7 @@ export class LocalSandboxClient {
         privateArtifactNamespace: this.privateArtifactNamespace,
       }),
       operationChannels: true,
+      sessionRecovery: true,
     };
   }
 
@@ -519,6 +623,7 @@ export class LocalSandboxClient {
 
       this.userId = result.userId;
       this.connectionId = result.connectionId;
+      this.heartbeatInactive = false;
 
       console.log(chalk.green("✓ Authenticated"));
       console.log(chalk.blue("Connecting to command relay..."));
@@ -569,10 +674,12 @@ export class LocalSandboxClient {
     wsUrl: string,
     initialToken: string,
   ): Promise<void> {
+    this.staleReconnects = 0;
     const transportConfig = buildCentrifugoTransportConfig(wsUrl);
-    this.centrifuge = new Centrifuge(transportConfig.endpoints, {
+    const centrifuge = new Centrifuge(transportConfig.endpoints, {
       websocket: WebSocket as unknown as typeof globalThis.WebSocket,
       emulationEndpoint: transportConfig.emulationEndpoint,
+      maxReconnectDelay: RELAY_MAX_RECONNECT_DELAY_MS,
       token: initialToken,
       getToken: async (): Promise<string> => {
         if (!this.connectionId) {
@@ -593,9 +700,7 @@ export class LocalSandboxClient {
             console.error(
               chalk.yellow("Please regenerate your token in Settings."),
             );
-            // cleanup() synchronously calls centrifuge.disconnect() before any
-            // awaits, so by the time we re-throw below Centrifuge is in a
-            // terminal state and won't invoke getToken again.
+            this.disconnectForExit();
             this.requestExit(1, new Error("Centrifugo token was rejected"));
           } else {
             console.error(
@@ -635,10 +740,9 @@ export class LocalSandboxClient {
             }),
           ),
         );
-        // Stop the Centrifuge retry loop and exit. cleanup() synchronously
-        // calls centrifuge.disconnect() before any awaits, so by the time we
-        // throw below Centrifuge is in a terminal state and won't invoke
-        // getToken again.
+        // Disconnect Centrifuge synchronously before cleanup awaits slow
+        // shutdown work so re-throwing below cannot restart token refresh.
+        this.disconnectForExit();
         this.requestExit(
           1,
           new Error(`Centrifugo refresh aborted: ${result.reason}`),
@@ -646,9 +750,14 @@ export class LocalSandboxClient {
         throw new Error(`Centrifugo refresh aborted: ${result.reason}`);
       },
     });
+    this.centrifuge = centrifuge;
 
     const channel = `sandbox:connection:${this.connectionId}#${this.userId}`;
-    this.subscription = this.centrifuge.newSubscription(channel);
+    const subscription = centrifuge.newSubscription(channel);
+    this.subscription = subscription;
+    subscription.on("subscribed", () => {
+      if (this.subscription === subscription) this.staleReconnects = 0;
+    });
     this.publishQueue = new CentrifugoPublishQueue(async (message) => {
       if (!this.subscription) {
         throw new Error("Cannot publish: no active subscription");
@@ -658,6 +767,11 @@ export class LocalSandboxClient {
 
     const handleIncoming = (message: unknown) => {
       if (this.isShuttingDown) return;
+
+      if ((message as { type?: unknown } | null)?.type === SESSION_CHALLENGE) {
+        this.answerSessionChallenge(message);
+        return;
+      }
 
       if (!isTargetedIncomingMessage(message)) {
         return;
@@ -678,6 +792,18 @@ export class LocalSandboxClient {
               console.error(chalk.red(`Error handling command: ${errorMsg}`));
             },
           );
+          break;
+
+        case "command_output_ack":
+          this.acknowledgedOutputs
+            .get(message.commandId)
+            ?.acknowledge(message.sequence);
+          break;
+
+        case "command_output_resume":
+          this.acknowledgedOutputs
+            .get(message.commandId)
+            ?.resume(message.sequence);
           break;
 
         case "command_cancel":
@@ -743,30 +869,72 @@ export class LocalSandboxClient {
         });
     });
 
-    this.centrifuge.on("disconnected", (ctx) => {
-      if (!this.isShuttingDown) {
-        const isConnectionLimit =
-          ctx.reason?.includes("connection limit") || ctx.code === 4503;
-        if (isConnectionLimit) {
-          console.error(
-            chalk.red(
-              "❌ Connection limit reached. The server has too many active connections.",
-            ),
-          );
-          console.error(
-            chalk.yellow("Please try again later or contact support."),
-          );
-          this.requestExit(1, new Error("Centrifugo connection limit reached"));
-        } else {
-          console.log(
-            chalk.yellow(`⚠️  Disconnected from Centrifugo: ${ctx.reason}`),
-          );
-        }
+    centrifuge.on("disconnected", (ctx) => {
+      if (
+        this.isShuttingDown ||
+        this.exitRequested ||
+        this.disconnectingForExit ||
+        this.centrifuge !== centrifuge
+      ) {
+        return;
       }
+
+      if (
+        ctx.code === CENTRIFUGO_STALE_DISCONNECT_CODE &&
+        this.staleReconnects < STALE_RECONNECT_LIMIT
+      ) {
+        this.staleReconnects += 1;
+        console.log(
+          chalk.yellow(
+            `⚠️  Relay connection marked stale (${ctx.code}); reconnecting (${this.staleReconnects}/${STALE_RECONNECT_LIMIT})...`,
+          ),
+        );
+        centrifuge.connect();
+        return;
+      }
+
+      const isConnectionLimit =
+        ctx.reason?.includes("connection limit") || ctx.code === 4503;
+      if (isConnectionLimit) {
+        console.error(
+          chalk.red(
+            "❌ Connection limit reached. The server has too many active connections.",
+          ),
+        );
+        console.error(
+          chalk.yellow("Please try again later or contact support."),
+        );
+        this.requestExit(1, new Error("Centrifugo connection limit reached"));
+        return;
+      }
+
+      const detail = ctx.reason
+        ? `${ctx.reason} (code ${ctx.code})`
+        : `code ${ctx.code}`;
+      console.error(chalk.red(`❌ Disconnected from Centrifugo: ${detail}`));
+      this.requestExit(1, new Error(`Disconnected from Centrifugo: ${detail}`));
+    });
+
+    // The SDK reconnects on its own and keeps this connection's identity, so
+    // a waiting run can resume. Say so: a silent drop looks like a hang.
+    let relayInterrupted = false;
+    let relayConnectedOnce = false;
+    this.centrifuge.on("connecting", () => {
+      if (this.isShuttingDown || !relayConnectedOnce || relayInterrupted)
+        return;
+      relayInterrupted = true;
+      console.log(
+        chalk.yellow("⚠️  Relay connection interrupted; reconnecting..."),
+      );
     });
 
     this.centrifuge.on("connected", (ctx) => {
       this.relayTransport = ctx.transport;
+      relayConnectedOnce = true;
+      if (relayInterrupted && !this.isShuttingDown) {
+        console.log(chalk.green("✓ Relay connection restored"));
+      }
+      relayInterrupted = false;
     });
 
     const ready = new Promise<void>((resolve, reject) => {
@@ -819,7 +987,98 @@ export class LocalSandboxClient {
     }
   }
 
+  /**
+   * Answer the run observer with this process's identity and the commands it
+   * can still replay output for. Never starts or repeats an execution.
+   */
+  private answerSessionChallenge(message: unknown): void {
+    const connectionId = this.connectionId;
+    const queue = this.publishQueue;
+    if (!connectionId || !queue) return;
+    const proof = answerSessionChallenge(message, {
+      connectionId,
+      launchId: this.launchId,
+      retainsOutput: (commandId) =>
+        this.acknowledgedOutputs.get(commandId)?.resumable === true,
+    });
+    if (!proof) return;
+    queue.publish(proof).catch(() => {
+      // The observer asks again within its own fixed window.
+    });
+  }
+
   private async handleCommand(msg: CentrifugoCommandMessage): Promise<void> {
+    const { commandId } = msg;
+    const router = this.operationRouter;
+    // Retain output only when the receiver asked for it and the command has
+    // its own channel; otherwise keep the existing unsequenced stream.
+    if (
+      msg.outputProtocol !== "ack-v1" ||
+      !router?.retainCommandOutput(commandId)
+    ) {
+      return this.runCommand(msg, this.relayOutput(commandId));
+    }
+
+    const stream = new AcknowledgedCommandOutput(
+      commandId,
+      Date.now() + (msg.timeout ?? 30_000) + COMMAND_OUTPUT_DELIVERY_GRACE_MS,
+      (frame) => router.publish(frame as unknown as Record<string, unknown>),
+      () => !this.isShuttingDown && this.operationRouter === router,
+      (settlement) => {
+        // A receiver that stays away while output keeps arriving fills the
+        // window. As with an unretained stream, stop the producer.
+        const proc = this.activeStreamCommands.get(commandId);
+        if (settlement.reason === "buffer_limit" && proc)
+          this.terminateProcessTree(proc);
+      },
+    );
+    this.acknowledgedOutputs.set(commandId, stream);
+    try {
+      await this.runCommand(msg, async (chunk) => stream.append(chunk));
+      // The process has ended; its output may still be in flight. A relay
+      // drop replays the retained frames, never the command.
+      await stream.delivered;
+    } catch (error: unknown) {
+      // A cancellation or this client's own shutdown has nothing to report.
+      if (stream.canceled || this.isShuttingDown) return;
+      console.warn(
+        chalk.yellow(`[CMD] Output delivery incomplete for ${commandId}`),
+      );
+      // Report completeness as unknown; never a synthesized exit or a rerun.
+      if (this.operationRouter === router && !this.isShuttingDown) {
+        await router
+          .publish({
+            type: "command_output_unavailable",
+            commandId,
+            message:
+              error instanceof Error
+                ? error.message
+                : "Command output recovery failed",
+          })
+          .catch(() => {});
+      }
+    } finally {
+      stream.stop();
+      this.acknowledgedOutputs.delete(commandId);
+      // After a cancellation the route stays until its own deadline, so a
+      // lost cancellation reply can still be answered on retry.
+      if (!stream.canceled) router.closeCommand(commandId);
+    }
+  }
+
+  /** Unretained output: published once, as it is produced. */
+  private relayOutput(commandId: string): CommandOutputSink {
+    return (chunk) =>
+      this.publishToChannel({
+        ...chunk,
+        commandId,
+      } as CentrifugoOutgoingMessage);
+  }
+
+  private async runCommand(
+    msg: CentrifugoCommandMessage,
+    emit: CommandOutputSink,
+  ): Promise<void> {
     const {
       commandId,
       command,
@@ -843,56 +1102,29 @@ export class LocalSandboxClient {
     }
 
     try {
-      let fullCommand = command;
+      const fullCommand = command;
 
-      // Detect whether the default shell is cmd.exe so we emit the
-      // correct syntax for cd and environment variable injection.
-      const shellBase =
-        DEFAULT_SHELL.shell
-          .toLowerCase()
-          .replace(/\\/g, "/")
-          .split("/")
-          .pop() ?? "";
-      const useCmd = shellBase === "cmd" || shellBase === "cmd.exe";
-
-      if (cwd && cwd.trim() !== "") {
-        fullCommand = useCmd
-          ? `cd /d "${cwd}" && ${fullCommand}`
-          : `cd "${cwd}" 2>/dev/null && ${fullCommand}`;
-      }
-
-      if (env) {
-        const envString = Object.entries(env)
-          .map(([k, v]) => {
-            if (useCmd) {
-              // cmd.exe: use `set` with no trailing space inside quotes
-              const escaped = v.replace(/%/g, "%%").replace(/"/g, '""');
-              return `set "${k}=${escaped}"`;
-            }
-            const escaped = v
-              .replace(/\\/g, "\\\\")
-              .replace(/"/g, '\\"')
-              .replace(/\$/g, "\\$")
-              .replace(/`/g, "\\`");
-            return `export ${k}="${escaped}"`;
-          })
-          .join(useCmd ? " && " : "; ");
-        fullCommand = useCmd
-          ? `${envString} && ${fullCommand}`
-          : `${envString}; ${fullCommand}`;
-      }
+      // Start the shell in the directory instead of prefixing `cd "<cwd>"`.
+      // No shell parses the path, so spaces, quotes, `$` and a trailing
+      // backslash (which escapes Bash's closing quote) cannot break it.
+      const workingDirectory = cwd && cwd.trim() !== "" ? cwd : undefined;
+      if (workingDirectory) assertDirectory(workingDirectory);
+      const processEnv = commandProcessEnv(
+        process.env,
+        env,
+        this.commandIdentity?.home,
+      );
 
       if (background) {
         if (stdin !== undefined) {
           throw new Error("Background commands do not accept stdin");
         }
-        const pid = await this.spawnBackground(fullCommand);
-        await this.publishToChannel({
-          type: "exit",
-          commandId,
-          exitCode: 0,
-          pid,
-        });
+        const pid = await this.spawnBackground(
+          fullCommand,
+          workingDirectory,
+          processEnv,
+        );
+        await emit({ type: "exit", exitCode: 0, pid });
         console.log(
           chalk.green(`✓ Background process started with PID: ${pid}`),
         );
@@ -910,14 +1142,13 @@ export class LocalSandboxClient {
           : stdinEncoding === "base64"
             ? Buffer.from(stdin, "base64")
             : stdin,
+        workingDirectory,
+        processEnv,
+        emit,
       );
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      await this.publishToChannel({
-        type: "error",
-        commandId,
-        message: truncateOutput(message),
-      });
+      await emit({ type: "error", message: truncateOutput(message) });
       console.log(chalk.red(`✗ ${displayText}: ${message}`));
     }
   }
@@ -939,6 +1170,8 @@ export class LocalSandboxClient {
       commandId: msg.commandId,
       canceled,
     });
+    // A confirmed cancellation has no output left to deliver.
+    if (canceled) this.acknowledgedOutputs.get(msg.commandId)?.cancel();
   }
 
   private terminateProcessTree(proc: ChildProcess): void {
@@ -1010,6 +1243,9 @@ export class LocalSandboxClient {
     shouldShow: boolean,
     displayText: string,
     stdin?: string | Buffer,
+    cwd?: string,
+    processEnv?: NodeJS.ProcessEnv,
+    emit: CommandOutputSink = this.relayOutput(commandId),
   ): Promise<void> {
     const startTime = Date.now();
     const commandTimeout = timeout ?? 30000;
@@ -1023,14 +1259,18 @@ export class LocalSandboxClient {
         DEFAULT_SHELL.shellFlag,
         fullCommand,
       );
+      const env =
+        processEnv ??
+        commandProcessEnv(process.env, undefined, this.commandIdentity?.home);
       const proc = spawn(DEFAULT_SHELL.shell, spawnSpec.args, {
+        cwd,
         stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         detached: os.platform() !== "win32",
         ...(this.commandIdentity && {
           uid: this.commandIdentity.uid,
           gid: this.commandIdentity.gid,
-          env: { ...process.env, HOME: this.commandIdentity.home },
         }),
+        ...(env && { env }),
         ...spawnSpec.options,
       });
       this.activeStreamCommands.set(commandId, proc);
@@ -1051,14 +1291,14 @@ export class LocalSandboxClient {
       }
 
       let accumulatedStderr = "";
+      // Pipe reads can end inside a multibyte UTF-8 character; decode each
+      // stream incrementally so split characters are not replaced with U+FFFD.
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
 
-      proc.stdout?.on("data", (data: Buffer) => {
-        const chunk = data.toString();
-        this.publishToChannel({
-          type: "stdout",
-          commandId,
-          data: chunk,
-        }).catch((err: unknown) => {
+      const publishStdout = (chunk: string) => {
+        if (!chunk) return;
+        emit({ type: "stdout", data: chunk }).catch((err: unknown) => {
           if (err instanceof RelayOutputOverflowError) return;
           console.error(
             chalk.red(
@@ -1066,17 +1306,13 @@ export class LocalSandboxClient {
             ),
           );
         });
-      });
+      };
 
-      proc.stderr?.on("data", (data: Buffer) => {
-        const chunk = data.toString();
+      const publishStderr = (chunk: string) => {
+        if (!chunk) return;
         // Retain only a bounded diagnostic tail for the local exit display.
         accumulatedStderr = (accumulatedStderr + chunk).slice(-64 * 1024);
-        this.publishToChannel({
-          type: "stderr",
-          commandId,
-          data: chunk,
-        }).catch((err: unknown) => {
+        emit({ type: "stderr", data: chunk }).catch((err: unknown) => {
           if (err instanceof RelayOutputOverflowError) return;
           console.error(
             chalk.red(
@@ -1084,19 +1320,27 @@ export class LocalSandboxClient {
             ),
           );
         });
-      });
+      };
+
+      proc.stdout?.on("data", (data: Buffer) =>
+        publishStdout(stdoutDecoder.write(data)),
+      );
+      proc.stderr?.on("data", (data: Buffer) =>
+        publishStderr(stderrDecoder.write(data)),
+      );
 
       proc.on("close", async (code, signal) => {
         if (timeoutId) clearTimeout(timeoutId);
         this.activeStreamCommands.delete(commandId);
+        publishStdout(stdoutDecoder.end());
+        publishStderr(stderrDecoder.end());
 
         const duration = Date.now() - startTime;
         const exitCode = killed ? 124 : (code ?? 1);
 
         if (killed) {
-          this.publishToChannel({
+          emit({
             type: "stderr",
-            commandId,
             data: "\n[Command timed out and was terminated]",
           }).catch((err: unknown) => {
             if (err instanceof RelayOutputOverflowError) return;
@@ -1108,11 +1352,7 @@ export class LocalSandboxClient {
           });
         }
 
-        await this.publishToChannel({
-          type: "exit",
-          commandId,
-          exitCode,
-        }).catch((err: unknown) => {
+        await emit({ type: "exit", exitCode }).catch((err: unknown) => {
           if (err instanceof RelayOutputOverflowError) return;
           console.error(
             chalk.red(
@@ -1165,23 +1405,17 @@ export class LocalSandboxClient {
       proc.on("error", async (error) => {
         if (timeoutId) clearTimeout(timeoutId);
         this.activeStreamCommands.delete(commandId);
-        this.publishToChannel({
-          type: "error",
-          commandId,
-          message: error.message,
-        }).catch((err: unknown) => {
-          if (err instanceof RelayOutputOverflowError) return;
-          console.error(
-            chalk.red(
-              `[ERROR] Failed to publish error message: ${err instanceof Error ? err.message : String(err)}`,
-            ),
-          );
-        });
-        await this.publishToChannel({
-          type: "exit",
-          commandId,
-          exitCode: 1,
-        }).catch((err: unknown) => {
+        emit({ type: "error", message: error.message }).catch(
+          (err: unknown) => {
+            if (err instanceof RelayOutputOverflowError) return;
+            console.error(
+              chalk.red(
+                `[ERROR] Failed to publish error message: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+            );
+          },
+        );
+        await emit({ type: "exit", exitCode: 1 }).catch((err: unknown) => {
           if (err instanceof RelayOutputOverflowError) return;
           console.error(
             chalk.red(
@@ -1194,20 +1428,28 @@ export class LocalSandboxClient {
     });
   }
 
-  private async spawnBackground(fullCommand: string): Promise<number> {
+  private async spawnBackground(
+    fullCommand: string,
+    cwd?: string,
+    processEnv?: NodeJS.ProcessEnv,
+  ): Promise<number> {
     const spawnSpec = buildShellSpawn(
       DEFAULT_SHELL.shell,
       DEFAULT_SHELL.shellFlag,
       fullCommand,
     );
+    const env =
+      processEnv ??
+      commandProcessEnv(process.env, undefined, this.commandIdentity?.home);
     const child = spawn(DEFAULT_SHELL.shell, spawnSpec.args, {
+      cwd,
       detached: os.platform() !== "win32",
       stdio: "ignore",
       ...(this.commandIdentity && {
         uid: this.commandIdentity.uid,
         gid: this.commandIdentity.gid,
-        env: { ...process.env, HOME: this.commandIdentity.home },
       }),
+      ...(env && { env }),
       ...spawnSpec.options,
     });
     child.unref();
@@ -1260,9 +1502,20 @@ export class LocalSandboxClient {
 
   private handlePtyInput(msg: PtyInputMessage): void {
     const { sessionId, data } = msg;
-    const ok = this.processRunner.write(sessionId, data);
-    if (!ok) {
-      console.warn(chalk.yellow(`[PTY] Write to unknown session ${sessionId}`));
+    try {
+      const ok = this.processRunner.write(sessionId, data);
+      if (!ok) {
+        console.warn(
+          chalk.yellow(`[PTY] Write to unknown session ${sessionId}`),
+        );
+        this.publishPtyError(sessionId, `PTY session ${sessionId} not found`);
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(
+        chalk.red(`[PTY] Failed to write to session ${sessionId}: ${message}`),
+      );
+      this.publishPtyError(sessionId, message);
     }
   }
 
@@ -1283,9 +1536,20 @@ export class LocalSandboxClient {
         `[PTY] Killing session ${sessionId}${signal ? ` (signal: ${signal})` : ""}`,
       ),
     );
-    const ok = this.processRunner.stop(sessionId, signal);
-    if (!ok) {
-      console.warn(chalk.yellow(`[PTY] Kill for unknown session ${sessionId}`));
+    try {
+      const ok = this.processRunner.stop(sessionId, signal);
+      if (!ok) {
+        console.warn(
+          chalk.yellow(`[PTY] Kill for unknown session ${sessionId}`),
+        );
+        this.publishPtyError(sessionId, `PTY session ${sessionId} not found`);
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(
+        chalk.red(`[PTY] Failed to kill session ${sessionId}: ${message}`),
+      );
+      this.publishPtyError(sessionId, message);
     }
   }
 
@@ -1308,7 +1572,7 @@ export class LocalSandboxClient {
   }
 
   private scheduleHeartbeat(): void {
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown || this.heartbeatInactive) return;
     if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
     this.heartbeatTimer = setTimeout(() => {
       this.heartbeatTimer = undefined;
@@ -1319,7 +1583,7 @@ export class LocalSandboxClient {
   // Serialized: at most one heartbeat in flight; a request that arrives
   // meanwhile runs once after it settles.
   private requestHeartbeat(): void {
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown || this.heartbeatInactive) return;
     if (this.heartbeatInFlight) {
       this.heartbeatRequested = true;
       return;
@@ -1335,6 +1599,7 @@ export class LocalSandboxClient {
       return;
     }
     this.heartbeatInFlight = true;
+    const connectionId = this.connectionId;
     void this.markReady()
       .then(
         () => {
@@ -1344,7 +1609,16 @@ export class LocalSandboxClient {
           this.heartbeatFailing = false;
         },
         (error: unknown) => {
-          if (this.isShuttingDown || this.heartbeatFailing) return;
+          if (this.isShuttingDown) return;
+          if (isConnectionInactiveError(error)) {
+            // Retrying cannot succeed and only repeats the server error.
+            // Keep the process and its commands running; a restart
+            // registers a new connection.
+            if (connectionId === this.connectionId)
+              this.stopInactiveHeartbeat();
+            return;
+          }
+          if (this.heartbeatFailing) return;
           this.heartbeatFailing = true;
           const message =
             error instanceof Error ? error.message : String(error);
@@ -1368,8 +1642,31 @@ export class LocalSandboxClient {
     this.heartbeatRequested = false;
   }
 
+  private stopInactiveHeartbeat(): void {
+    this.heartbeatInactive = true;
+    this.stopHeartbeat();
+    console.error(
+      chalk.red(
+        "\n❌ HackerAI no longer accepts this connection. Relay heartbeats stopped.",
+      ),
+    );
+    console.error(
+      chalk.yellow(
+        "Restart HackerAI Local to reconnect. If you regenerated your token, rerun with the new token.",
+      ),
+    );
+  }
+
   private startIdleCheck(): void {
     this.idleCheckInterval = setInterval(() => {
+      if (
+        this.activeStreamCommands.size > 0 ||
+        this.acknowledgedOutputs.size > 0 ||
+        this.processRunner.hasActiveSessions?.()
+      ) {
+        this.lastActivityTime = Date.now();
+        return;
+      }
       const idleTime = Date.now() - this.lastActivityTime;
       if (idleTime >= IDLE_TIMEOUT_MS) {
         const idleMinutes = Math.floor(idleTime / 60000);
@@ -1391,6 +1688,33 @@ export class LocalSandboxClient {
     }
   }
 
+  /**
+   * Tell a run waiting on this connection that it left on purpose. Without
+   * it, a run that could recover a relay drop would wait out its whole window
+   * after Ctrl+C. A crash or kill sends nothing and is bounded by that window.
+   */
+  private async publishSessionEnded(): Promise<void> {
+    const subscription = this.subscription;
+    const connectionId = this.connectionId;
+    if (
+      !subscription ||
+      !connectionId ||
+      subscription.state !== SubscriptionState.Subscribed
+    )
+      return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      // Shutdown continues whether or not the notice could be sent.
+      Promise.resolve()
+        .then(() => subscription.publish({ type: SESSION_ENDED, connectionId }))
+        .catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, SESSION_ENDED_PUBLISH_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
   async cleanup(): Promise<void> {
     if (this.cleanupPromise) return this.cleanupPromise;
     this.cleanupPromise = this.performCleanup().catch((error) => {
@@ -1406,6 +1730,10 @@ export class LocalSandboxClient {
     this.isShuttingDown = true;
     this.stopIdleCheck();
     this.stopHeartbeat();
+    // Before anything slow: a run waiting on this client should stop now.
+    await this.publishSessionEnded();
+    for (const stream of this.acknowledgedOutputs.values()) stream.stop();
+    this.acknowledgedOutputs.clear();
 
     // Stop all PTY sessions
     this.processRunner.stopAll();
@@ -1414,9 +1742,13 @@ export class LocalSandboxClient {
     await this.terminateActiveStreamCommands();
 
     // Disconnect Centrifugo
-    if (this.subscription) {
-      this.subscription.unsubscribe();
-      this.subscription = undefined;
+    const subscription = this.subscription;
+    this.subscription = undefined;
+    if (subscription) {
+      subscription.unsubscribe();
+      subscription.removeAllListeners();
+      subscription.on("error", IGNORE_RELAY_ERROR);
+      this.centrifuge?.removeSubscription(subscription);
     }
     this.publishQueue?.close();
     this.publishQueue = undefined;
@@ -1424,6 +1756,8 @@ export class LocalSandboxClient {
     this.operationRouter = undefined;
     if (this.centrifuge) {
       this.centrifuge.disconnect();
+      this.centrifuge.removeAllListeners();
+      this.centrifuge.on("error", IGNORE_RELAY_ERROR);
       this.centrifuge = undefined;
     }
 
@@ -1528,19 +1862,23 @@ ${chalk.cyan("Auto-termination:")}
     }
   });
 
-  process.on("SIGTERM", async () => {
-    try {
-      await client.cleanup();
-      process.exit(0);
-    } catch (error) {
-      console.error(
-        chalk.red(
-          `Cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      );
-      process.exit(1);
-    }
-  });
+  // SIGHUP: the terminal window was closed. Without a handler the process
+  // dies silently and a waiting run cannot tell that from a relay drop.
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, async () => {
+      try {
+        await client.cleanup();
+        process.exit(0);
+      } catch (error) {
+        console.error(
+          chalk.red(
+            `Cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
+        process.exit(1);
+      }
+    });
+  }
 
   client.start().catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);

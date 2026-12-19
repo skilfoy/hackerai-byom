@@ -49,18 +49,69 @@ export const setPredictionPreference = mutation({
   },
 });
 
-export const getPredictionPreferenceForBackend = query({
+const cloudWorkspaceSize = v.union(
+  v.literal("standard"),
+  v.literal("performance"),
+);
+
+export const getCloudWorkspaceSize = query({
+  args: {},
+  returns: v.union(v.null(), v.object({ size: cloudWorkspaceSize })),
+  handler: async (ctx) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity || (await isUserDeletionFenced(ctx.db, identity.subject)))
+      return null;
+    const row = await ctx.db
+      .query("user_customization")
+      .withIndex("by_user_id", (q) => q.eq("user_id", identity.subject))
+      .first();
+    return { size: row?.cloud_workspace_size ?? "standard" };
+  },
+});
+
+export const setCloudWorkspaceSize = mutation({
+  args: { size: cloudWorkspaceSize },
+  returns: v.null(),
+  handler: async (ctx, { size }) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity)
+      throw new ConvexError({
+        code: "UNAUTHORIZED",
+        message: "Sign in to update this preference.",
+      });
+    if (await isUserDeletionFenced(ctx.db, identity.subject))
+      throw new ConvexError({
+        code: "ACCOUNT_DELETING",
+        message: "This account is being deleted.",
+      });
+    const row = await ctx.db
+      .query("user_customization")
+      .withIndex("by_user_id", (q) => q.eq("user_id", identity.subject))
+      .first();
+    if ((row?.cloud_workspace_size ?? "standard") === size) return null;
+    const patch = { cloud_workspace_size: size, updated_at: Date.now() };
+    if (row) await ctx.db.patch(row._id, patch);
+    else
+      await ctx.db.insert("user_customization", {
+        user_id: identity.subject,
+        ...patch,
+      });
+    return null;
+  },
+});
+
+export const getCloudWorkspaceSizeForBackend = query({
   args: { serviceKey: v.string(), userId: v.string() },
-  returns: v.object({ enabled: v.boolean() }),
+  returns: v.object({ size: cloudWorkspaceSize }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     if (await isUserDeletionFenced(ctx.db, args.userId))
-      return { enabled: false };
+      return { size: "standard" as const };
     const row = await ctx.db
       .query("user_customization")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
       .first();
-    return { enabled: row?.predictions_enabled ?? true };
+    return { size: row?.cloud_workspace_size ?? "standard" };
   },
 });
 

@@ -9,9 +9,12 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { useAccessToken, useAuth } from "@workos-inc/authkit-nextjs/components";
+import { useMutation } from "convex/react";
+import { api } from "@/convex/_generated/api";
 import { SHARED_TOKEN_KEY } from "@/lib/auth/shared-token";
 
 let mockDesktopBridgeActive = false;
+let mockHasPendingComposerWork: (() => boolean) | undefined;
 
 jest.mock("@/app/hooks/useSandboxPreference", () => {
   const setSandboxPreference = jest.fn();
@@ -19,17 +22,29 @@ jest.mock("@/app/hooks/useSandboxPreference", () => {
   const resetSandboxPreference = jest.fn();
 
   return {
-    useSandboxPreference: () => ({
-      sandboxPreference: "e2b",
-      hasExplicitSandboxPreference: false,
-      setSandboxPreference,
-      resetSandboxPreference,
-      desktopBridgeActive: mockDesktopBridgeActive,
-      desktopBridgeStatus: mockDesktopBridgeActive ? "connected" : "idle",
-      retryDesktopBridge,
-    }),
+    useSandboxPreference: (
+      _authenticated: boolean,
+      _ownerId: string | undefined,
+      hasPendingComposerWork?: () => boolean,
+    ) => {
+      mockHasPendingComposerWork = hasPendingComposerWork;
+      return {
+        sandboxPreference: "e2b",
+        hasExplicitSandboxPreference: false,
+        setSandboxPreference,
+        resetSandboxPreference,
+        desktopBridgeActive: mockDesktopBridgeActive,
+        desktopBridgeStatus: mockDesktopBridgeActive ? "connected" : "idle",
+        retryDesktopBridge,
+      };
+    },
   };
 });
+
+let mockDetectedPlatform: { platform: string } | null = { platform: "macos" };
+jest.mock("@/app/download/DownloadSection", () => ({
+  useDetectedPlatform: () => mockDetectedPlatform,
+}));
 
 const { GlobalStateProvider, useGlobalState, useGlobalStateActions } =
   jest.requireActual<typeof import("../GlobalState")>("../GlobalState");
@@ -79,6 +94,22 @@ function GlobalStateProbe() {
       <div data-testid="sandbox-preference">{sandboxPreference}</div>
       <div data-testid="selected-model">{selectedModel}</div>
       <div data-testid="subscription">{subscription}</div>
+    </>
+  );
+}
+
+function FreeAgentGateProbe() {
+  const { chatMode, freeAgentGateActive, freeAskAwaitsAdmission, setChatMode } =
+    useGlobalState();
+
+  return (
+    <>
+      <div data-testid="gate-chat-mode">{chatMode}</div>
+      <div data-testid="free-agent-gate">{String(freeAgentGateActive)}</div>
+      <div data-testid="awaits-admission">{String(freeAskAwaitsAdmission)}</div>
+      <button type="button" onClick={() => setChatMode("ask")}>
+        Choose Ask
+      </button>
     </>
   );
 }
@@ -140,6 +171,8 @@ describe("GlobalStateProvider agent defaults", () => {
     jest.clearAllMocks();
     jest.useRealTimers();
     mockDesktopBridgeActive = false;
+    mockHasPendingComposerWork = undefined;
+    mockDetectedPlatform = { platform: "macos" };
     delete window.__TAURI_INTERNALS__;
     window.history.pushState({}, "", "/");
     window.localStorage.clear();
@@ -153,6 +186,111 @@ describe("GlobalStateProvider agent defaults", () => {
     ) as unknown as typeof fetch;
     mockAuthUser([]);
   });
+
+  it("prevents a reconnect reload while attachments or local follow-ups exist", async () => {
+    const observations: (boolean | undefined)[] = [];
+    const check = () => observations.push(mockHasPendingComposerWork?.());
+    function ComposerWorkProbe() {
+      const { setUploadedFiles, queueMessage, clearQueue } = useGlobalState();
+      return (
+        <button
+          onClick={() => {
+            check();
+            setUploadedFiles([
+              {
+                file: new File(["draft"], "draft.txt"),
+                storage: "local-desktop",
+                uploading: false,
+                uploaded: true,
+              },
+            ]);
+            check();
+            setUploadedFiles([]);
+            check();
+            queueMessage("A local follow-up");
+            check();
+            clearQueue();
+            check();
+          }}
+        >
+          Check composer work
+        </button>
+      );
+    }
+
+    await act(async () => {
+      render(
+        <GlobalStateProvider>
+          <ComposerWorkProbe />
+        </GlobalStateProvider>,
+      );
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Check composer work" }),
+      );
+    });
+    expect(observations).toEqual([false, true, false, true, false]);
+  });
+
+  it.each(["succeeds", "fails"] as const)(
+    "protects a follow-up from another chat when its server write %s",
+    async (outcome) => {
+      let finishWrite!: () => void;
+      const enqueue = jest.mocked(useMutation(api.queuedMessages.enqueue));
+      enqueue.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finishWrite = () =>
+              outcome === "succeeds"
+                ? resolve(null)
+                : reject(new Error("offline"));
+          }),
+      );
+
+      function QueueProbe() {
+        const { queueMessage, selectMessageQueue } = useGlobalState();
+        useEffect(
+          () => selectMessageQueue("original-chat"),
+          [selectMessageQueue],
+        );
+        return (
+          <>
+            <button onClick={() => queueMessage("A follow-up before rollout")}>
+              Queue follow-up
+            </button>
+            <button onClick={() => selectMessageQueue("other-chat")}>
+              Open another chat
+            </button>
+          </>
+        );
+      }
+
+      await act(async () => {
+        render(
+          <GlobalStateProvider>
+            <QueueProbe />
+          </GlobalStateProvider>,
+        );
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Queue follow-up" }));
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Open another chat" }),
+        );
+      });
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: "original-chat",
+          text: "A follow-up before rollout",
+        }),
+      );
+      expect(mockHasPendingComposerWork?.()).toBe(true);
+
+      await act(async () => finishWrite());
+      expect(mockHasPendingComposerWork?.()).toBe(outcome === "fails");
+    },
+  );
 
   it("does not rerender an action-only consumer for unrelated state", () => {
     const onRender = jest.fn();
@@ -1356,6 +1494,177 @@ describe("GlobalStateProvider agent defaults", () => {
         "false",
       );
       expect(screen.getByTestId("paid-agent-only")).toHaveTextContent("true");
+    });
+  });
+
+  describe("free Agent activation gate", () => {
+    const STATUS_PATH = "/api/experiments/free-agent-activation";
+    // Free access waits for /api/entitlements to confirm the Free tier.
+    const freeFetch = (
+      statusResponse: () => Promise<unknown>,
+      organizationId?: string,
+    ) =>
+      jest.fn((input) =>
+        String(input) === STATUS_PATH
+          ? statusResponse()
+          : String(input) === "/api/entitlements"
+            ? Promise.resolve({
+                ok: true,
+                json: () =>
+                  Promise.resolve({ entitlements: [], organizationId }),
+              })
+            : Promise.resolve({ ok: false }),
+      ) as unknown as typeof fetch;
+    const statusFetch = (status: unknown, organizationId?: string) =>
+      freeFetch(
+        () =>
+          Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ status }),
+          }),
+        organizationId,
+      );
+    const gatedStatus = {
+      variant: "test",
+      completedAskResponses: 3,
+      introLimit: 3,
+      requiresAgent: true,
+    };
+    const renderGate = () =>
+      render(
+        <GlobalStateProvider>
+          <FreeAgentGateProbe />
+        </GlobalStateProvider>,
+      );
+    const statusRequests = () =>
+      jest
+        .mocked(global.fetch)
+        .mock.calls.filter(([input]) => String(input) === STATUS_PATH);
+
+    beforeEach(() => {
+      window.localStorage.setItem("chat_mode", "ask");
+      mockAuthUser([], { organizationId: undefined });
+    });
+
+    it("makes a gated free web user Agent-only and ignores switching back to Ask", async () => {
+      global.fetch = statusFetch(gatedStatus);
+      renderGate();
+
+      await waitFor(() => {
+        expect(screen.getByTestId("free-agent-gate")).toHaveTextContent("true");
+        expect(screen.getByTestId("gate-chat-mode")).toHaveTextContent("agent");
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Choose Ask" }));
+      expect(screen.getByTestId("gate-chat-mode")).toHaveTextContent("agent");
+    });
+
+    it.each([
+      [
+        "the control variant",
+        { ...gatedStatus, variant: "control", requiresAgent: false },
+        "false",
+      ],
+      [
+        "introductory replies remain",
+        { ...gatedStatus, completedAskResponses: 2, requiresAgent: false },
+        "true",
+      ],
+      ["the user is not enrolled", null, "false"],
+    ])("keeps Ask available for %s", async (_, status, awaitsAdmission) => {
+      global.fetch = statusFetch(status);
+      renderGate();
+
+      await waitFor(() => expect(statusRequests()).toHaveLength(1));
+      await waitFor(() =>
+        expect(screen.getByTestId("awaits-admission")).toHaveTextContent(
+          awaitsAdmission,
+        ),
+      );
+      expect(statusRequests()).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "Choose Ask" }));
+      expect(screen.getByTestId("free-agent-gate")).toHaveTextContent("false");
+      expect(screen.getByTestId("gate-chat-mode")).toHaveTextContent("ask");
+    });
+
+    it("keeps Ask open but protects the draft when status cannot be loaded", async () => {
+      global.fetch = freeFetch(() =>
+        Promise.reject(new TypeError("Network error")),
+      );
+      renderGate();
+
+      await waitFor(() => expect(statusRequests()).toHaveLength(1));
+      fireEvent.click(screen.getByRole("button", { name: "Choose Ask" }));
+      // No stale gate, but the server may still refuse: await its admission.
+      expect(screen.getByTestId("free-agent-gate")).toHaveTextContent("false");
+      expect(screen.getByTestId("gate-chat-mode")).toHaveTextContent("ask");
+      expect(screen.getByTestId("awaits-admission")).toHaveTextContent("true");
+    });
+
+    it("re-checks a new account instead of reusing a known answer", async () => {
+      global.fetch = statusFetch(null);
+      const { rerender } = renderGate();
+      await waitFor(() => expect(statusRequests()).toHaveLength(1));
+      await waitFor(() =>
+        expect(screen.getByTestId("awaits-admission")).toHaveTextContent(
+          "false",
+        ),
+      );
+
+      global.fetch = freeFetch(() => new Promise(() => {}));
+      mockAuthUser([], {
+        organizationId: undefined,
+        user: { id: "user_new" },
+      });
+      rerender(
+        <GlobalStateProvider>
+          <FreeAgentGateProbe />
+        </GlobalStateProvider>,
+      );
+
+      await waitFor(() => expect(statusRequests()).toHaveLength(1));
+      expect(screen.getByTestId("awaits-admission")).toHaveTextContent("true");
+    });
+
+    it("checks a Free account whose checkout created an organization", async () => {
+      // Opening checkout and leaving must not lift the gate.
+      mockAuthUser([], { organizationId: "org_checkout" });
+      global.fetch = statusFetch(gatedStatus, "org_checkout");
+      renderGate();
+
+      await waitFor(() => {
+        expect(screen.getByTestId("free-agent-gate")).toHaveTextContent("true");
+      });
+    });
+
+    it.each([
+      [
+        "phones and tablets",
+        () => {
+          mockDetectedPlatform = { platform: "ios" };
+        },
+      ],
+      [
+        "native Desktop",
+        () => {
+          window.__TAURI_INTERNALS__ = {};
+        },
+      ],
+      [
+        "paid users",
+        () => mockAuthUser(["pro-plan"], { organizationId: undefined }),
+      ],
+    ])("never requests experiment status for %s", async (_, arrange) => {
+      arrange();
+      global.fetch = statusFetch(gatedStatus);
+      renderGate();
+
+      await waitFor(() => {
+        expect(screen.getByTestId("free-agent-gate")).toHaveTextContent(
+          "false",
+        );
+      });
+      expect(statusRequests()).toHaveLength(0);
+      expect(screen.getByTestId("awaits-admission")).toHaveTextContent("false");
     });
   });
 

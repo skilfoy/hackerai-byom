@@ -21,6 +21,7 @@ import {
 import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
 import { getE2BConnectConflictMessageSignal } from "@/lib/ai/tools/utils/e2b-errors";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
+import { E2B_TIMEOUT_ORIGINS } from "@/lib/ai/tools/utils/e2b-timeout-origin";
 import { accessCloudWorkspaceFiles } from "@/lib/sandbox/cloud-workspace-files";
 import {
   RECOVERY_WORKSPACE_PHASES,
@@ -28,6 +29,7 @@ import {
   workspaceRequest,
   WorkspaceFileError,
   type WorkspaceAccessProgress,
+  type WorkspaceRequest,
 } from "@/lib/sandbox/workspace-files";
 
 export const maxDuration = 60;
@@ -37,6 +39,35 @@ const headers = {
 };
 const json = (body: unknown, status = 200) =>
   NextResponse.json(body, { status, headers });
+
+function encodeRfc5987Value(value: string): string {
+  const wellFormed = Buffer.from(value, "utf8").toString("utf8");
+  return encodeURIComponent(wellFormed).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/** Build an ASCII-safe RFC 5987 Content-Disposition header so Unicode filenames never fail Response construction. */
+function buildAttachmentContentDisposition(rawFilename: string): string {
+  const cleaned =
+    Array.from(rawFilename, (char) => {
+      const code = char.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f ? "_" : char;
+    })
+      .join("")
+      .trim() || "download";
+  const asciiFallback =
+    Array.from(cleaned, (char) => {
+      const code = char.charCodeAt(0);
+      return code < 0x20 || code > 0x7e || char === '"' || char === "\\"
+        ? "_"
+        : char;
+    })
+      .join("")
+      .trim() || "download";
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeRfc5987Value(cleaned)}`;
+}
 
 type Stage =
   | "request"
@@ -188,10 +219,33 @@ function describeLocalReaderDispatch(error: unknown): Diagnostics {
   }
 }
 
+const TARGET_FINGERPRINT = /^[a-f0-9]{64}$/;
+
+/** Hash of the validated, fenced sandbox the adapter passed to connect. A
+ * reader failure or unexpected value drops only this field. */
+function describeCloudTarget(
+  field: "connect_target_fingerprint" | "cloud_reader_target_fingerprint_v1",
+  read: () => string | null | undefined,
+): Diagnostics {
+  try {
+    const fingerprint = read();
+    return typeof fingerprint === "string" &&
+      TARGET_FINGERPRINT.test(fingerprint)
+      ? { [field]: fingerprint }
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 /** Closed SDK/transport labels for an unexpected Cloud resume connect
  * rejection. The status is the error's reported statusCode, not an observed
- * response; the conflict signal exists only for an SDK 409. */
-function describeCloudConnect(error: unknown): Diagnostics {
+ * response; the conflict signal exists only for an SDK 409. Only an SDK 409
+ * guest-agent conflict includes a fingerprint for correlation with Agent connects. */
+function describeCloudConnect(
+  error: unknown,
+  access: WorkspaceAccess,
+): Diagnostics {
   try {
     const context = checkpointCloudErrorContext(error);
     const conflict = getE2BConnectConflictMessageSignal(error);
@@ -207,7 +261,45 @@ function describeCloudConnect(error: unknown): Diagnostics {
               : { connect_transport_code: context.cloud_transport_code }),
           }),
       ...(conflict ? { connect_conflict_message_signal: conflict } : {}),
+      ...(conflict === "guest_agent_unresponsive"
+        ? describeCloudTarget("connect_target_fingerprint", () =>
+            access.connectTargetFingerprint?.(),
+          )
+        : {}),
     };
+  } catch {
+    // Optional detail must not drop the existing rejection fields.
+    return {};
+  }
+}
+
+const READER_SDK_PHASES = new Set<string>(["start", "wait"]);
+const TIMEOUT_ORIGINS = new Set<string>(E2B_TIMEOUT_ORIGINS);
+
+/** Which pinned-SDK call (start or wait) rejected an unexpected Cloud list or
+ * resume reader run with this exact SDK TimeoutError, and its closed origin
+ * hint. Any other rejection, or an unreadable record, omits both fields. */
+function describeCloudReaderTimeout(
+  error: unknown,
+  access: WorkspaceAccess,
+): Diagnostics {
+  try {
+    const timeout = access.cloudReaderTimeout?.(error);
+    if (!timeout) return {};
+    const { phase, timeoutOrigin } = timeout;
+    return READER_SDK_PHASES.has(phase) && TIMEOUT_ORIGINS.has(timeoutOrigin)
+      ? {
+          cloud_reader_sdk_phase_v1: phase,
+          cloud_reader_timeout_origin_v1: timeoutOrigin,
+          // Correlate repeated start cancellations without treating them as
+          // proof of a missing workspace or a command that never ran.
+          ...(phase === "start" && timeoutOrigin === "rpc_canceled"
+            ? describeCloudTarget("cloud_reader_target_fingerprint_v1", () =>
+                timeout.targetFingerprint(),
+              )
+            : {}),
+        }
+      : {};
   } catch {
     // Optional detail must not drop the existing rejection fields.
     return {};
@@ -231,6 +323,38 @@ function logRejection(
     );
   } catch {
     // Diagnostics must preserve the original failure response.
+  }
+}
+
+/** Snapshot a pending POST before the platform deadline. Vercel provides
+ * the request metadata for correlation. A streamed body after the handler
+ * returns or an event loop stalled past the deadline is outside this scope. */
+const PENDING_WARNING_MS = 45_000;
+
+function logPending(
+  stage: Stage,
+  action: WorkspaceRequest["action"] | undefined,
+  access: WorkspaceAccess | undefined,
+) {
+  try {
+    console.warn(
+      JSON.stringify({
+        event: "workspace_files_request_pending",
+        diagnostic_version: 1,
+        stage,
+        action,
+        ...(stage === "workspace" && access
+          ? {
+              reader: access.reader,
+              ...(access.step && ACCESS_STEPS.has(access.step)
+                ? { step: access.step }
+                : {}),
+            }
+          : {}),
+      }),
+    );
+  } catch {
+    // A timer callback must never throw or affect the pending request.
   }
 }
 
@@ -287,8 +411,9 @@ function describeFailure(
   }
   if (error instanceof WorkspaceFileError)
     return {
-      // Allow-listed by filesystemListDiagnostics; present only for reader list
-      // not_found/unreadable_path, never auth or sandbox lookup failures.
+      // Allow-listed by filesystemListDiagnostics (reader list not_found/
+      // unreadable_path) or a local list reader's closed delivered-exit label;
+      // never auth or sandbox lookup failures, and never in the response.
       ...error.diagnostics,
       reason: "workspace_file_error",
       stage,
@@ -334,7 +459,12 @@ function describeFailure(
           ...(access.reader === "cloud" &&
           access.step === "connect" &&
           action === "resume"
-            ? describeCloudConnect(error)
+            ? describeCloudConnect(error, access)
+            : {}),
+          ...(access.reader === "cloud" &&
+          access.step === "run_reader" &&
+          (action === "list" || action === "resume")
+            ? describeCloudReaderTimeout(error, access)
             : {}),
         }
       : {}),
@@ -392,13 +522,18 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  let action: string | undefined;
+  let action: WorkspaceRequest["action"] | undefined;
   const progress: { stage: Stage } = { stage: "request" };
   let access: WorkspaceAccess | undefined;
   const reject = (error: string, status: number, fields: Rejection) => {
     logRejection(status, action, fields);
     return json({ error }, status);
   };
+  // One-shot and request-local; reads the progress current when it fires.
+  const pending = setTimeout(
+    () => logPending(progress.stage, action, access),
+    PENDING_WARNING_MS,
+  );
   try {
     // Cookie-authenticated actions are same-origin, including explicit resume.
     const origin = req.headers.get("origin");
@@ -469,6 +604,11 @@ export async function POST(req: NextRequest) {
       : {};
     progress.stage = "workspace";
     access = { reader: local ? "local" : "cloud" };
+    const streamCloudDownload =
+      !local &&
+      input.action === "download" &&
+      input.byteOffset === 0 &&
+      req.headers.get("accept")?.includes("application/octet-stream") === true;
     const result = local
       ? await accessLocalWorkspaceFiles(
           userId,
@@ -477,13 +617,41 @@ export async function POST(req: NextRequest) {
           project.workingDirectory,
           access,
         )
-      : await accessCloudWorkspaceFiles(
-          userId,
-          getExecutionRegionForVercelRequest(req),
-          input,
-          access,
-        );
+      : streamCloudDownload
+        ? await accessCloudWorkspaceFiles(
+            userId,
+            getExecutionRegionForVercelRequest(req),
+            input,
+            access,
+            { streamDownload: true, signal: req.signal },
+          )
+        : await accessCloudWorkspaceFiles(
+            userId,
+            getExecutionRegionForVercelRequest(req),
+            input,
+            access,
+          );
     access = undefined;
+    if (
+      result &&
+      typeof result === "object" &&
+      "kind" in result &&
+      result.kind === "binary_stream"
+    ) {
+      const rawFilename = input.path.split("/").pop() || "download";
+      return new Response(result.stream, {
+        status: 200,
+        headers: {
+          ...headers,
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": buildAttachmentContentDisposition(rawFilename),
+          "Content-Length": String(result.size),
+          "X-Workspace-Size": String(result.size),
+          "X-Workspace-Revision": result.revision,
+          "X-Workspace-Sandbox-Id": result.sandboxId,
+        },
+      });
+    }
     return json(result);
   } catch (error) {
     // Only a local reader reached after authorization can return a connection
@@ -501,5 +669,7 @@ export async function POST(req: NextRequest) {
       describeFailure(error, progress.stage, workspaceDiagnostics, action),
     );
     return response;
+  } finally {
+    clearTimeout(pending);
   }
 }

@@ -53,6 +53,11 @@ jest.mock("../cloud-workspace-guard", () => ({
   })),
 }));
 
+jest.mock("../e2b-temp-storage-guard", () => ({
+  guardWorkspaceTempStorage: jest.fn(async () => {}),
+}));
+import { guardWorkspaceTempStorage } from "../e2b-temp-storage-guard";
+
 jest.mock("../cloud-workspace-identity", () => ({
   ...jest.requireActual("../cloud-workspace-identity"),
   listWorkspaceInventory: jest.fn(async () => []),
@@ -62,6 +67,12 @@ jest.mock("../cloud-workspace-identity", () => ({
   })),
   finishWorkspaceCreation: jest.fn(async () => {}),
 }));
+import {
+  finishWorkspaceCreation,
+  listWorkspaceInventory,
+  startWorkspaceCreation,
+  workspaceBinding,
+} from "../cloud-workspace-identity";
 import { readCloudWorkspaceState } from "../cloud-workspace-guard";
 import { readNetworkSettings } from "@/lib/cloud-network/service";
 import {
@@ -85,7 +96,10 @@ import {
   startE2BSandboxLeaseHeartbeat,
   withE2BSandboxLeaseHeartbeat,
 } from "../sandbox";
-import { CloudAcquisitionBudget } from "../cloud-acquisition-budget";
+import {
+  CloudAcquisitionBudget,
+  CloudAcquisitionTimeoutError,
+} from "../cloud-acquisition-budget";
 import { DefaultSandboxManager } from "../sandbox-manager";
 import { E2BRegionUnavailableError } from "../e2b-cluster";
 
@@ -477,6 +491,108 @@ describe("E2B sandbox lease lifecycle", () => {
     await Promise.all([firstRun, secondRun]);
   });
 
+  it("skips redundant foreground lease heartbeat when an active run heartbeat covers the same sandbox", async () => {
+    jest.useFakeTimers();
+    const sandbox = {
+      sandboxId: "sandbox-dedup",
+      setTimeout: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+    const otherSandbox = {
+      sandboxId: "sandbox-other",
+      setTimeout: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+
+    const runHeartbeat = startE2BSandboxLeaseHeartbeat(
+      () => sandbox,
+      "run_heartbeat",
+    );
+    try {
+      let finishForeground!: () => void;
+      const foreground = withE2BSandboxLeaseHeartbeat(
+        sandbox,
+        () =>
+          new Promise<void>((resolve) => {
+            finishForeground = resolve;
+          }),
+      );
+      await jest.advanceTimersByTimeAsync(
+        E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS * 2,
+      );
+      // Only the run heartbeat refreshes — not a duplicate foreground timer.
+      expect(sandbox.setTimeout).toHaveBeenCalledTimes(2);
+      finishForeground();
+      await foreground;
+
+      // A different sandbox still gets its own foreground heartbeat.
+      let finishOther!: () => void;
+      const otherForeground = withE2BSandboxLeaseHeartbeat(
+        otherSandbox,
+        () =>
+          new Promise<void>((resolve) => {
+            finishOther = resolve;
+          }),
+      );
+      await jest.advanceTimersByTimeAsync(
+        E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(otherSandbox.setTimeout).toHaveBeenCalledTimes(1);
+      finishOther();
+      await otherForeground;
+    } finally {
+      await runHeartbeat.stop();
+    }
+
+    // Once the run heartbeat stops, foreground operations resume their own timer.
+    (sandbox.setTimeout as jest.Mock).mockClear();
+    let finishAfterStop!: () => void;
+    const afterStop = withE2BSandboxLeaseHeartbeat(
+      sandbox,
+      () =>
+        new Promise<void>((resolve) => {
+          finishAfterStop = resolve;
+        }),
+    );
+    await jest.advanceTimersByTimeAsync(
+      E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS,
+    );
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(1);
+    finishAfterStop();
+    await afterStop;
+  });
+
+  it("debounces cached manager lease refreshes within 60s and refreshes again after TTL or idle release", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_700_000_000_000);
+    const manager = new DefaultSandboxManager("user-1", jest.fn());
+    const sandbox = {
+      sandboxId: "sandbox-debounce",
+      setTimeout: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+    manager.setSandbox(sandbox);
+
+    await manager.getSandbox();
+    await manager.getSandbox();
+    await jest.advanceTimersByTimeAsync(
+      E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS - 1_000,
+    );
+    await manager.getSandbox();
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(1_000);
+    await manager.getSandbox();
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(2);
+
+    // Releasing the idle lease invalidates freshness so the next access restores 7m.
+    await releaseE2BSandboxIdleLeaseBestEffort(sandbox);
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(3);
+    await manager.getSandbox();
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(4);
+    expect(sandbox.setTimeout).toHaveBeenLastCalledWith(
+      BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
+      { requestTimeoutMs: E2B_SANDBOX_LEASE_REQUEST_TIMEOUT_MS },
+    );
+  });
+
   it("uses the renewable cloud lease when reconnecting a paused sandbox", async () => {
     const connectedSandbox = { sandboxId: "sandbox-1" } as unknown as Sandbox;
     listSandbox({ state: "paused" });
@@ -495,6 +611,10 @@ describe("E2B sandbox lease lifecycle", () => {
       retries: 0,
     });
     expect(setSandbox).toHaveBeenCalledWith(connectedSandbox);
+    expect(guardWorkspaceTempStorage).toHaveBeenCalledWith(
+      "user-1",
+      connectedSandbox,
+    );
   });
 
   it.each(["v12", "v13"])(
@@ -529,6 +649,7 @@ describe("E2B sandbox lease lifecycle", () => {
       expect(setSandbox).toHaveBeenCalledWith(pinned);
       expect(getE2BSandboxVersion(pinned)).toBe(version);
       expect(Template.getTags).not.toHaveBeenCalled();
+      expect(guardWorkspaceTempStorage).toHaveBeenCalledWith("user-1", pinned);
     },
   );
 
@@ -779,6 +900,163 @@ describe("E2B sandbox lease lifecycle", () => {
         metadata: expect.objectContaining({ sandboxVersion: "v12" }),
       }),
     );
+    // A new workspace comes from the current image, so there is nothing to bound.
+    expect(guardWorkspaceTempStorage).not.toHaveBeenCalled();
+  });
+
+  describe("create step observations", () => {
+    const reason = "PRIVATE_ABORT_REASON";
+    const created = { sandboxId: "sandbox-2" } as unknown as Sandbox;
+    let controller: AbortController;
+    const abort = () => controller.abort(reason);
+    const acquire = (reportCreateStep?: (step: string) => void) =>
+      ensureSandboxConnection(
+        { userID: "user-1", setSandbox: jest.fn() },
+        { signal: controller.signal, reportCreateStep },
+      );
+    let log: jest.SpyInstance;
+
+    beforeEach(() => {
+      controller = new AbortController();
+      sandboxApi.list.mockReturnValue({ nextItems: jest.fn(async () => []) });
+      // Like fetch, an already-aborted signal rejects with its reason.
+      sandboxApi.create.mockImplementation(async (_template, { signal }) => {
+        signal.throwIfAborted();
+        return created;
+      });
+      log = jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => log.mockRestore());
+
+    it.each([
+      {
+        abortedDuring: "the inventory recheck",
+        arrange: () =>
+          jest
+            .mocked(listWorkspaceInventory)
+            .mockImplementationOnce(async () => {
+              abort();
+              return [];
+            }),
+        steps: [],
+        creates: 0,
+        finalizes: 0,
+      },
+      {
+        abortedDuring: "the reservation transition",
+        arrange: () =>
+          jest
+            .mocked(startWorkspaceCreation)
+            .mockImplementationOnce(async (_user, reserved) => {
+              abort();
+              return { ...reserved, step: "creating" };
+            }),
+        steps: ["reservation_transition", "create_invoked_signal_aborted"],
+        creates: 1,
+        finalizes: 0,
+      },
+      {
+        abortedDuring: "the wait for create",
+        arrange: () =>
+          sandboxApi.create.mockImplementationOnce(
+            async (_template, { signal }) => {
+              abort();
+              throw signal.reason;
+            },
+          ),
+        steps: ["reservation_transition", "create_invoked_signal_live"],
+        creates: 1,
+        finalizes: 0,
+      },
+      {
+        abortedDuring: "a rejected binding persistence",
+        arrange: () =>
+          jest
+            .mocked(finishWorkspaceCreation)
+            .mockImplementationOnce(async () => {
+              abort();
+              throw new Error("PRIVATE_STORE_DETAIL");
+            }),
+        steps: [
+          "reservation_transition",
+          "create_invoked_signal_live",
+          "binding_finalize",
+        ],
+        creates: 1,
+        finalizes: 1,
+      },
+      {
+        abortedDuring: "a binding persistence that then succeeded",
+        arrange: () =>
+          jest
+            .mocked(finishWorkspaceCreation)
+            .mockImplementationOnce(async () => {
+              abort();
+              return workspaceBinding(
+                "sandbox-2",
+                "us-east-1",
+                "created",
+                "test-token",
+              );
+            }),
+        steps: [
+          "reservation_transition",
+          "create_invoked_signal_live",
+          "binding_finalize",
+          "binding_persisted",
+        ],
+        creates: 1,
+        finalizes: 1,
+      },
+    ])(
+      "labels an abort during $abortedDuring without another attempt",
+      async ({ arrange, steps, creates, finalizes }) => {
+        arrange();
+        const reported: string[] = [];
+        await expect(acquire((step) => reported.push(step))).rejects.toBe(
+          reason,
+        );
+        expect(reported).toEqual(steps);
+        expect(sandboxApi.create).toHaveBeenCalledTimes(creates);
+        if (creates)
+          expect(sandboxApi.create.mock.calls[0][1].signal).toBe(
+            controller.signal,
+          );
+        expect(startWorkspaceCreation).toHaveBeenCalledTimes(creates);
+        expect(finishWorkspaceCreation).toHaveBeenCalledTimes(finalizes);
+      },
+    );
+
+    it("keeps create arguments and the result when reporting throws", async () => {
+      await expect(acquire()).resolves.toEqual({ sandbox: created });
+      const unobserved = sandboxApi.create.mock.calls[0];
+      sandboxApi.create.mockClear();
+      const report = jest.fn(() => {
+        throw new Error("diagnostic sink failed");
+      });
+
+      await expect(acquire(report)).resolves.toEqual({ sandbox: created });
+      expect(report.mock.calls).toEqual([
+        ["reservation_transition"],
+        ["create_invoked_signal_live"],
+        ["binding_finalize"],
+        ["binding_persisted"],
+      ]);
+      expect(sandboxApi.create.mock.calls).toEqual([unobserved]);
+      expect(finishWorkspaceCreation).toHaveBeenLastCalledWith(
+        "user-1",
+        expect.objectContaining({ step: "creating" }),
+        "sandbox-2",
+      );
+    });
+
+    it("reports no create step on the reuse path", async () => {
+      listSandbox();
+      sandboxApi.connect.mockResolvedValue({ sandboxId: "sandbox-1" });
+      const report = jest.fn();
+      await acquire(report);
+      expect(report).not.toHaveBeenCalled();
+    });
   });
 
   it("creates a new workspace with its stored network restrictions already applied", async () => {
@@ -800,7 +1078,7 @@ describe("E2B sandbox lease lifecycle", () => {
 
   it.each(["fresh"])(
     "logs the failing E2B create phase after %s selection without connect identity or a response body",
-    async (selection) => {
+    async (_selection) => {
       const errorLog = jest
         .spyOn(console, "error")
         .mockImplementation(() => {});
@@ -1910,6 +2188,200 @@ describe("E2B sandbox lease lifecycle", () => {
       expect(sandboxApi.list).not.toHaveBeenCalled();
       expect(sandboxApi.create).not.toHaveBeenCalled();
       expect(sandboxApi.kill).not.toHaveBeenCalled();
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("records E2B's refusal to restore hung memory as a definite failure that retrying cannot fix", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const setSandbox = jest.fn();
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "paused",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    // The provider's documented refusal for a snapshot of a hung guest agent.
+    sandboxApi.connect.mockRejectedValue(
+      Object.assign(
+        new SandboxError(
+          "409: Sandbox 'private-workspace-id' cannot be resumed with its memory: its snapshot was taken while the sandbox guest agent was not responding, and resuming the memory would bring that back. Resume it without memory (memory: false) to cold-boot it from its disk",
+        ),
+        { statusCode: 409 },
+      ),
+    );
+    try {
+      const failure = await ensureSandboxConnection(
+        { userID: "user-1", setSandbox },
+        {
+          destinationId: "private-workspace-id",
+          acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+          triggerRegion: "us-east-1",
+        },
+      ).catch((error) => error);
+      expect(recordResumeFailure).toHaveBeenCalledTimes(1);
+      expect(recordResumeFailure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sandboxId: "private-workspace-id",
+          reason: "guest_agent_unresponsive",
+          uncertain: false,
+        }),
+      );
+      expect(failure.diagnostics).toMatchObject({
+        e2b_http_status: 409,
+        e2b_connect_conflict_message_signal: "guest_agent_unresponsive",
+      });
+      // The customer is told what is true: recovery, not a short retry.
+      expect(failure.message).toContain("needs recovery");
+      expect(failure.message).toContain("saved to its disk are preserved");
+      expect(failure.message).not.toMatch(/temporarily|retry shortly/i);
+      expect(failure.message).not.toContain("private-workspace-id");
+      // Nothing may restart, replace or remove the workspace automatically.
+      expect(sandboxApi.connect).toHaveBeenCalledTimes(1);
+      expect(sandboxApi.connect.mock.calls[0][1]).not.toHaveProperty(
+        "onResume",
+      );
+      expect(setSandbox).not.toHaveBeenCalled();
+      expect(sandboxApi.list).not.toHaveBeenCalled();
+      expect(sandboxApi.create).not.toHaveBeenCalled();
+      expect(sandboxApi.kill).not.toHaveBeenCalled();
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("records the refusal once when the workspace paused after the lookup saw it running", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "running",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    sandboxApi.connect.mockRejectedValue(
+      Object.assign(
+        new SandboxError(
+          "409: snapshot was taken while the sandbox guest agent was not responding",
+        ),
+        { statusCode: 409 },
+      ),
+    );
+    try {
+      await ensureSandboxConnection(
+        { userID: "user-1", setSandbox: jest.fn() },
+        {
+          destinationId: "private-workspace-id",
+          acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+          triggerRegion: "us-east-1",
+        },
+      ).catch((error) => error);
+      // Without the record, recovery is never offered for this refusal.
+      expect(recordResumeFailure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sandboxId: "private-workspace-id",
+          reason: "guest_agent_unresponsive",
+          uncertain: false,
+        }),
+      );
+      // Every retry would send another resume request for the same refusal.
+      expect(sandboxApi.connect).toHaveBeenCalledTimes(1);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("keeps the refusal when recording it outlasts the acquisition deadline", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const controller = new AbortController();
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "running",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    sandboxApi.connect.mockRejectedValue(
+      Object.assign(
+        new SandboxError(
+          "409: snapshot was taken while the sandbox guest agent was not responding",
+        ),
+        { statusCode: 409 },
+      ),
+    );
+    jest.mocked(recordResumeFailure).mockImplementationOnce(async () => {
+      controller.abort(new CloudAcquisitionTimeoutError("connect"));
+    });
+    try {
+      const failure = await ensureSandboxConnection(
+        { userID: "user-1", setSandbox: jest.fn() },
+        {
+          signal: controller.signal,
+          destinationId: "private-workspace-id",
+          acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+          triggerRegion: "us-east-1",
+        },
+      ).catch((error) => error);
+      // A timeout here would cool down and send another restore request.
+      expect(failure).not.toBeInstanceOf(CloudAcquisitionTimeoutError);
+      expect(failure.message).toContain("needs recovery");
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("records a canceled acquisition as uncertain even when the refusal arrived", async () => {
+    process.env.E2B_TEMPLATE = "terminal-agent-sandbox";
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const controller = new AbortController();
+    sandboxApi.getInfo.mockResolvedValue({
+      sandboxId: "private-workspace-id",
+      state: "paused",
+      metadata: {
+        userID: "user-1",
+        sandboxVersion: "v12",
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+      },
+    });
+    sandboxApi.connect.mockImplementation(async () => {
+      controller.abort(new Error("canceled"));
+      throw Object.assign(
+        new SandboxError(
+          "409: snapshot was taken while the sandbox guest agent was not responding",
+        ),
+        { statusCode: 409 },
+      );
+    });
+    try {
+      await expect(
+        ensureSandboxConnection(
+          { userID: "user-1", setSandbox: jest.fn() },
+          {
+            signal: controller.signal,
+            destinationId: "private-workspace-id",
+            acquisitionId: "7ad19af5-4d14-4d4b-aab7-90734610a6da",
+            triggerRegion: "us-east-1",
+          },
+        ),
+      ).rejects.toThrow("canceled");
+      const [recorded] = jest.mocked(recordResumeFailure).mock.calls[0];
+      expect(recorded).toMatchObject({ uncertain: true });
+      expect(recorded).not.toHaveProperty("reason");
     } finally {
       errorLog.mockRestore();
     }

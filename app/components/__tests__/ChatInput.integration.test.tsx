@@ -82,9 +82,13 @@ const setNavigatorOnline = (isOnline: boolean) => {
 };
 
 const originalMatchMedia = window.matchMedia;
-const mockPredictionCapability = (capable: boolean) => {
+const mockPredictionCapability = (capability: "tab" | "space" | false) => {
   window.matchMedia = ((query: string) => ({
-    matches: capable && query === "(min-width: 768px) and (any-pointer: fine)",
+    matches:
+      (capability === "tab" &&
+        query === "(min-width: 768px) and (any-pointer: fine)") ||
+      (capability === "space" &&
+        query === "(max-width: 767px), (any-pointer: coarse)"),
     media: query,
     onchange: null,
     addListener: () => {},
@@ -96,16 +100,12 @@ const mockPredictionCapability = (capable: boolean) => {
 };
 
 // Keep real providers; stub external services and sandbox lifecycle snapshots.
-jest.mock("react-hotkeys-hook", () => ({
-  useHotkeys: jest.fn(),
-}));
-
 // Mock Convex hooks used by useFileUpload
 jest.mock("convex/react", () => ({
   useAuth: () => ({ user: null, entitlements: [] }),
   useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
-  useMutation: () => jest.fn(),
-  useAction: () => jest.fn(),
+  useMutation: () => jest.fn().mockResolvedValue(undefined),
+  useAction: () => jest.fn().mockResolvedValue(undefined),
   useQuery: (...args: unknown[]) => mockUseQuery(...args),
 }));
 
@@ -220,6 +220,33 @@ const StableAttachmentSubmitHarness = () => {
       onStop={jest.fn()}
       status="streaming"
       chatId="stable-attachment"
+    />
+  );
+};
+
+// One browser tab's chat: an accepted send clears its own composer, as the
+// chat handler does, before the composer sees the result.
+const SharedChatTab = ({
+  settle,
+}: {
+  settle: (goalInput?: string) => Promise<boolean>;
+}) => {
+  const { clearUploadedFiles } = useGlobalState();
+  const { clearInput } = useComposerActions();
+  return (
+    <ChatInput
+      chatId="shared-chat"
+      onSubmit={async (_event, goalInput) => {
+        const accepted = await settle(goalInput);
+        if (accepted) {
+          clearInput();
+          clearUploadedFiles();
+        }
+        return accepted;
+      }}
+      onStop={jest.fn()}
+      onSendNow={jest.fn()}
+      status="ready"
     />
   );
 };
@@ -778,6 +805,197 @@ describe("ChatInput - Integration Tests", () => {
     });
   });
 
+  describe("Free Agent activation gate", () => {
+    afterEach(() => jest.restoreAllMocks());
+    const ui = () => (
+      <TestWrapper>
+        <ChatInput
+          onSubmit={mockOnSubmit}
+          onStop={mockOnStop}
+          status="ready"
+          chatId="gate-chat"
+        />
+      </TestWrapper>
+    );
+
+    beforeEach(() => {
+      jest.mocked(useAuth).mockReturnValue({
+        user: { id: "user_123" },
+        entitlements: [],
+      } as ReturnType<typeof useAuth>);
+      mockSandboxState = {
+        chatMode: "agent",
+        subscription: "free",
+        isCheckingProPlan: false,
+        freeDesktopAgentOnlyActive: false,
+        freeAgentGateActive: true,
+        freeAgentActivationStatus: {
+          variant: "test",
+          completedAskResponses: 3,
+          introLimit: 3,
+          requiresAgent: true,
+        },
+        sandboxPreference: "e2b",
+        defaultLocalSandboxPreference: null,
+        localConnections: [],
+        hasLocalSandbox: false,
+      };
+    });
+
+    it("keeps the draft and blocks sending until a computer is selected", async () => {
+      const setChatMode = jest.fn();
+      mockSandboxState = { ...mockSandboxState, setChatMode };
+      const { rerender } = render(ui());
+      const textarea = await screen.findByRole("textbox");
+      fireEvent.change(textarea, { target: { value: "Scan my lab host" } });
+
+      expect(
+        screen.getByRole("region", {
+          name: "You've used your 3 free Ask replies",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeDisabled();
+      fireEvent.keyDown(textarea, { key: "Enter", code: "Enter" });
+      expect(mockOnSubmit).not.toHaveBeenCalled();
+
+      // Connecting a computer selects it; nothing is sent automatically.
+      mockSandboxState = {
+        ...mockSandboxState,
+        sandboxPreference: "runner-kali",
+        localConnections: [
+          {
+            connectionId: "runner-kali",
+            name: "kali-vm",
+            isDesktop: false,
+            capabilities: { commands: true, pty: true },
+          },
+        ],
+        hasLocalSandbox: true,
+      };
+      rerender(ui());
+
+      expect(
+        screen.queryByTestId("free-agent-gate-notice"),
+      ).not.toBeInTheDocument();
+      expect(textarea).toHaveValue("Scan my lab host");
+      expect(mockOnSubmit).not.toHaveBeenCalled();
+      expect(setChatMode).not.toHaveBeenCalledWith("ask");
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeEnabled();
+      fireEvent.keyDown(textarea, { key: "Enter", code: "Enter" });
+      await waitFor(() => expect(mockOnSubmit).toHaveBeenCalledTimes(1));
+    });
+
+    it("keeps setup open through the connection, then hands back the draft", async () => {
+      const { rerender } = render(ui());
+      const textarea = await screen.findByRole("textbox");
+      fireEvent.change(textarea, { target: { value: "Scan my lab host" } });
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Continue with Agent" }),
+      );
+      expect(
+        screen.getByRole("dialog", { name: "Continue with Agent" }),
+      ).toBeInTheDocument();
+
+      mockSandboxState = {
+        ...mockSandboxState,
+        sandboxPreference: "runner-kali",
+        localConnections: [
+          {
+            connectionId: "runner-kali",
+            name: "kali-vm",
+            isDesktop: false,
+            capabilities: { commands: true, pty: true },
+          },
+        ],
+        hasLocalSandbox: true,
+      };
+      rerender(ui());
+
+      // The tab is gone, but setup finishes on the genuine connected state.
+      expect(
+        screen.queryByTestId("free-agent-gate-notice"),
+      ).not.toBeInTheDocument();
+      const connected = screen.getByRole("dialog", {
+        name: "Your computer is connected",
+      });
+      fireEvent.click(
+        within(connected).getByRole("button", { name: "Use Agent" }),
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+      );
+      expect(textarea).toHaveValue("Scan my lab host");
+      expect(mockOnSubmit).not.toHaveBeenCalled();
+    });
+
+    it("does not fall back to Ask when the gated user's computer disconnects", async () => {
+      const setChatMode = jest.fn();
+      mockSandboxState = {
+        ...mockSandboxState,
+        setChatMode,
+        sandboxPreference: "runner-kali",
+        localConnections: [
+          {
+            connectionId: "runner-kali",
+            name: "kali-vm",
+            isDesktop: false,
+            capabilities: { commands: true, pty: true },
+          },
+        ],
+        hasLocalSandbox: true,
+      };
+      const { rerender } = render(ui());
+      const textarea = await screen.findByRole("textbox");
+      fireEvent.change(textarea, { target: { value: "Keep this draft" } });
+
+      mockSandboxState = {
+        ...mockSandboxState,
+        localConnections: [],
+        hasLocalSandbox: false,
+      };
+      rerender(ui());
+
+      expect(setChatMode).not.toHaveBeenCalledWith("ask");
+      expect(textarea).toHaveValue("Keep this draft");
+      expect(
+        await screen.findByText("Your selected computer is disconnected."),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeDisabled();
+    });
+
+    // Ungated free web Agent switches to Ask on this exact transition.
+    it("stays in Agent with the setup notice when an unselected computer goes away", async () => {
+      jest.spyOn(toast, "info").mockReturnValue(0);
+      const setChatMode = jest.fn();
+      mockSandboxState = {
+        ...mockSandboxState,
+        setChatMode,
+        hasLocalSandbox: true,
+      };
+      const { rerender } = render(ui());
+      const textarea = await screen.findByRole("textbox");
+      fireEvent.change(textarea, { target: { value: "Keep this draft" } });
+
+      mockSandboxState = { ...mockSandboxState, hasLocalSandbox: false };
+      rerender(ui());
+
+      expect(setChatMode).not.toHaveBeenCalledWith("ask");
+      expect(toast.info).not.toHaveBeenCalledWith(
+        "Local sandbox disconnected. Switched to Ask mode.",
+        expect.anything(),
+      );
+      expect(textarea).toHaveValue("Keep this draft");
+      expect(screen.getByTestId("free-agent-gate-notice")).toBeInTheDocument();
+    });
+  });
+
   describe("Ask Mode Integration", () => {
     it("leaves the unrestricted file picker accept list unset", () => {
       render(
@@ -1294,6 +1512,85 @@ describe("ChatInput - Integration Tests", () => {
         entitlements: [],
       } as ReturnType<typeof useAuth>);
     });
+    it.each(["steer", "queue"] as const)(
+      "swaps Stop for the selected %s action and passes modifier clicks through to submission",
+      async (queueBehavior) => {
+        mockSandboxState = {
+          chatMode: "agent",
+          subscription: "pro",
+          queueBehavior,
+        };
+        render(
+          <TestWrapper>
+            <ChatInput
+              onSubmit={mockOnSubmit}
+              onStop={mockOnStop}
+              status="streaming"
+              hasActiveAgentRun
+            />
+          </TestWrapper>,
+        );
+
+        const input = await screen.findByRole("textbox");
+        const primary =
+          queueBehavior === "steer" ? "Steer message" : "Queue message";
+        const alternate =
+          queueBehavior === "steer" ? "Queue message" : "Steer message";
+        const type = (value: string) =>
+          fireEvent.change(input, { target: { value } });
+        expect(screen.getByLabelText("Stop generation")).toBeEnabled();
+        type("Use the second example");
+        expect(
+          screen.queryByLabelText("Stop generation"),
+        ).not.toBeInTheDocument();
+        expect(screen.getByLabelText(primary)).toBeEnabled();
+        type("  ");
+        expect(screen.getByLabelText("Stop generation")).toBeEnabled();
+        type("Check the dates");
+        fireEvent.keyDown(input, { key: "Meta", metaKey: true });
+        expect(screen.getByLabelText(alternate)).toBeEnabled();
+        fireEvent.keyUp(input, { key: "Meta" });
+        expect(screen.getByLabelText(primary)).toBeEnabled();
+        fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
+        expect(screen.getByLabelText(alternate)).toBeEnabled();
+        const modified = queueBehavior === "queue";
+        // Returning with Control held does not deliver another keydown.
+        fireEvent.blur(window);
+        const button = screen.getByLabelText(primary);
+        fireEvent.mouseEnter(button, { ctrlKey: true });
+        expect(button).toHaveAccessibleName(alternate);
+        fireEvent.mouseDown(button, { ctrlKey: modified });
+        expect(button).toHaveAccessibleName("Steer message");
+        fireEvent.click(screen.getByLabelText("Steer message"), {
+          ctrlKey: modified,
+        });
+        await waitFor(() => expect(mockOnSubmit).toHaveBeenCalledTimes(1));
+        expect(mockOnSubmit.mock.calls[0][0]).toMatchObject({
+          ctrlKey: modified,
+        });
+        expect(mockOnStop).not.toHaveBeenCalled();
+      },
+    );
+
+    it("queues until the Agent can be steered and keeps Escape available with a draft", async () => {
+      mockSandboxState = { chatMode: "agent", subscription: "pro" };
+      render(
+        <TestWrapper>
+          <ChatInput
+            onSubmit={mockOnSubmit}
+            onStop={mockOnStop}
+            status="submitted"
+          />
+        </TestWrapper>,
+      );
+      const input = await screen.findByRole("textbox");
+      fireEvent.change(input, { target: { value: "One more thing" } });
+      expect(screen.getByLabelText("Queue message")).toBeEnabled();
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(mockOnStop).toHaveBeenCalledTimes(1);
+      expect(mockOnSubmit).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["desktop", []],
       ["missing-remote", []],
@@ -3828,13 +4125,21 @@ describe("ChatInput - Integration Tests", () => {
       preference: true,
       requests: 0,
     },
-    // A large touch-only screen, or a browser without `any-pointer`, never
-    // matches the combined capability query.
+    // A phone or touch-only tablet is eligible with Space.
     {
       hasActiveGoalRun: false,
       pauseGoalOnSend: false,
       preference: true,
-      capable: false,
+      capable: "space" as const,
+      requests: 1,
+    },
+    // A large screen matching neither query, such as a browser without
+    // `any-pointer`, stays ineligible.
+    {
+      hasActiveGoalRun: false,
+      pauseGoalOnSend: false,
+      preference: true,
+      capable: false as const,
       requests: 0,
     },
   ])(
@@ -3844,7 +4149,7 @@ describe("ChatInput - Integration Tests", () => {
       pauseGoalOnSend,
       requests,
       preference,
-      capable = true,
+      capable = "tab",
     }) => {
       mockPredictionCapability(capable);
       mockUseQuery.mockImplementation((query) =>
@@ -3897,7 +4202,7 @@ describe("ChatInput - Integration Tests", () => {
     },
   );
 
-  it("hides a suggestion while offline or attached and restores the same batch without regeneration", async () => {
+  async function hidesAndRestoresSuggestion(capability: "tab" | "space") {
     const suggestion = "Show me the response headers.";
     const attachment: UploadedFileState = {
       file: new File(["pasted"], "pasted-text.txt", { type: "text/plain" }),
@@ -3906,7 +4211,7 @@ describe("ChatInput - Integration Tests", () => {
       storage: "s3",
       fileId: "file_pasted",
     };
-    mockPredictionCapability(true);
+    mockPredictionCapability(capability);
     const observerDescriptor = Object.getOwnPropertyDescriptor(
       window,
       "IntersectionObserver",
@@ -4001,7 +4306,18 @@ describe("ChatInput - Integration Tests", () => {
 
       expect(predictionCalls("POST")).toHaveLength(1);
       expect(predictionCalls("DELETE")).toHaveLength(0);
-      fireEvent.keyDown(input, { key: "Tab" });
+      expect(
+        screen.getByText(capability === "space" ? "Space to use" : "⇥ Tab"),
+      ).toBeInTheDocument();
+      if (capability === "space") {
+        fireEvent.input(input, {
+          target: { value: " " },
+          inputType: "insertText",
+          data: " ",
+        });
+      } else {
+        fireEvent.keyDown(input, { key: "Tab" });
+      }
       expect(input).toHaveValue(suggestion);
       expect(mockOnSubmit).not.toHaveBeenCalled();
     } finally {
@@ -4013,7 +4329,11 @@ describe("ChatInput - Integration Tests", () => {
         );
       else Reflect.deleteProperty(window, "IntersectionObserver");
     }
-  });
+  }
+  it.each(["tab", "space"] as const)(
+    "hides a suggestion while offline or attached and restores the same batch without regeneration (%s)",
+    hidesAndRestoresSuggestion,
+  );
 
   it.each([false, true])(
     "restores a goal draft on reload and submits it as a goal (mobile=%s)",
@@ -4115,17 +4435,11 @@ describe("ChatInput - Integration Tests", () => {
       isCheckingProPlan: true,
       chatModeAccessResolved: false,
     };
-    let resolveGoal: (value: unknown) => void = () => {};
-    const goalResponse = new Promise((resolve) => {
-      resolveGoal = resolve;
-    });
-    mockFetch.mockImplementation((url) =>
-      url === "/api/agent-goal"
-        ? goalResponse
-        : Promise.resolve({
-            ok: true,
-            json: async () => ({ assignment: null }),
-          }),
+    mockFetch.mockImplementation(() =>
+      Promise.resolve({
+        ok: true,
+        json: async () => ({ assignment: null }),
+      }),
     );
     window.localStorage.setItem(
       CONVERSATION_DRAFTS_STORAGE_KEY,
@@ -4159,15 +4473,14 @@ describe("ChatInput - Integration Tests", () => {
       chatModeAccessResolved: true,
     };
     rerender(ui());
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
-    expect(mockOnSubmit).not.toHaveBeenCalled();
-    await act(async () => {
-      resolveGoal({ ok: true, json: async () => ({ enabled: true }) });
-    });
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Send message" }),
       ).toBeEnabled(),
+    );
+    expect(mockFetch).not.toHaveBeenCalledWith(
+      "/api/agent-goal",
+      expect.anything(),
     );
     expect(screen.getByRole("textbox")).toHaveAttribute(
       "placeholder",
@@ -4306,6 +4619,189 @@ describe("ChatInput - Integration Tests", () => {
       });
       expect(getDraftContentById("departing-goal")).toBe(
         newerDraft ? "Newer goal draft" : null,
+      );
+    },
+  );
+
+  // Two tabs share one saved draft per chat. Tab A's send is accepted and tab
+  // B's is refused (409). Whichever tab saved last and whichever result
+  // arrives first, B's draft must survive a reload with its own text, file
+  // and Goal mode, and nothing is sent again.
+  it.each([
+    { lastSaved: "A", firstSettled: "A" },
+    { lastSaved: "A", firstSettled: "B" },
+    { lastSaved: "B", firstSettled: "A" },
+    { lastSaved: "B", firstSettled: "B" },
+  ] as const)(
+    "keeps a refused tab's whole draft when another tab's send is accepted (last saved $lastSaved, first settled $firstSettled)",
+    async ({ lastSaved, firstSettled }) => {
+      jest.mocked(useAuth).mockReturnValue({
+        user: { id: "two-tab-user" },
+        entitlements: [],
+      } as ReturnType<typeof useAuth>);
+      mockSandboxState = {
+        chatMode: "agent",
+        subscription: "pro",
+        isCheckingProPlan: false,
+        chatModeAccessResolved: true,
+      };
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true }),
+      });
+      const results = new Map<string, (accepted: boolean) => void>();
+      const settleFor = (tab: string) =>
+        jest.fn(
+          (_goalInput?: string) =>
+            new Promise<boolean>((resolve) => results.set(tab, resolve)),
+        );
+      const settle = { A: settleFor("A"), B: settleFor("B") };
+      const tabFile = (tab: "A" | "B"): UploadedFileState => ({
+        file: new File([`Tab ${tab} notes`], `tab-${tab}.txt`, {
+          type: "text/plain",
+        }),
+        uploading: false,
+        uploaded: true,
+        storage: "s3",
+        fileId: `tab-${tab}-file`,
+      });
+      const tabs = {
+        A: render(
+          <TestWrapper>
+            <UploadedFilesSetter files={[tabFile("A")]} label="Attach" />
+            <SharedChatTab settle={settle.A} />
+          </TestWrapper>,
+        ),
+        B: render(
+          <TestWrapper>
+            <UploadedFilesSetter files={[tabFile("B")]} label="Attach" />
+            <SharedChatTab settle={settle.B} />
+          </TestWrapper>,
+        ),
+      };
+      const tab = (name: "A" | "B") => within(tabs[name].container);
+
+      for (const name of lastSaved === "A"
+        ? (["B", "A"] as const)
+        : (["A", "B"] as const)) {
+        fireEvent.change(tab(name).getByRole("textbox"), {
+          target: { value: `Tab ${name} objective /goal` },
+        });
+        fireEvent.click(
+          await tab(name).findByRole("button", {
+            name: "Goal Set a goal to keep pursuing",
+          }),
+        );
+        fireEvent.click(tab(name).getByRole("button", { name: "Attach" }));
+        expect(await tab(name).findByText(`tab-${name}.txt`)).toBeVisible();
+      }
+      for (const name of ["A", "B"] as const) {
+        await waitFor(() =>
+          expect(
+            tab(name).getByRole("button", { name: "Send message" }),
+          ).toBeEnabled(),
+        );
+        fireEvent.keyDown(tab(name).getByRole("textbox"), { key: "Enter" });
+        await waitFor(() =>
+          expect(settle[name]).toHaveBeenCalledWith(
+            `/goal start Tab ${name} objective`,
+          ),
+        );
+      }
+      for (const name of firstSettled === "A"
+        ? (["A", "B"] as const)
+        : (["B", "A"] as const)) {
+        await act(async () => results.get(name)!(name === "A"));
+      }
+
+      expect(tab("A").getByRole("textbox")).toHaveValue("");
+      expect(
+        tab("A").queryByRole("button", { name: "Exit goal mode" }),
+      ).not.toBeInTheDocument();
+      expect(tab("A").queryByText("tab-A.txt")).not.toBeInTheDocument();
+      expect(tab("B").getByRole("textbox")).toHaveValue("Tab B objective");
+      expect(
+        tab("B").getByRole("button", { name: "Exit goal mode" }),
+      ).toBeVisible();
+      expect(tab("B").getByText("tab-B.txt")).toBeVisible();
+
+      tabs.A.unmount();
+      tabs.B.unmount();
+      const reloadSettle = settleFor("reload");
+      render(
+        <TestWrapper>
+          <SharedChatTab settle={reloadSettle} />
+        </TestWrapper>,
+      );
+      expect(await screen.findByRole("textbox")).toHaveValue("Tab B objective");
+      expect(
+        screen.getByRole("button", { name: "Exit goal mode" }),
+      ).toBeVisible();
+      expect(screen.getByText("tab-B.txt")).toBeVisible();
+      expect(screen.queryByText("tab-A.txt")).not.toBeInTheDocument();
+      await act(async () => {});
+      expect(settle.A).toHaveBeenCalledTimes(1);
+      expect(settle.B).toHaveBeenCalledTimes(1);
+      expect(reloadSettle).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["new edit", "account switch", "logout"])(
+    "does not restore a stale goal after %s while admission is pending",
+    async (change) => {
+      const signIn = (id: string) =>
+        jest.mocked(useAuth).mockReturnValue({
+          user: { id },
+          entitlements: [],
+        } as ReturnType<typeof useAuth>);
+      signIn("first-owner");
+      mockSandboxState = {
+        chatMode: "agent",
+        subscription: "pro",
+        isCheckingProPlan: false,
+        chatModeAccessResolved: true,
+      };
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true }),
+      });
+      let refuse!: (result: boolean) => void;
+      const settle = jest.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            refuse = resolve;
+          }),
+      );
+      const view = () => (
+        <TestWrapper>
+          <SharedChatTab settle={settle} />
+        </TestWrapper>
+      );
+      const { rerender } = render(view());
+      const input = await screen.findByRole("textbox");
+      fireEvent.change(input, {
+        target: { value: "Original objective /goal" },
+      });
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Goal Set a goal to keep pursuing",
+        }),
+      );
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(settle).toHaveBeenCalledTimes(1));
+      if (change === "new edit") {
+        upsertDraft("shared-chat", "Newer objective");
+      } else {
+        window.localStorage.removeItem(CONVERSATION_DRAFTS_STORAGE_KEY);
+        if (change === "account switch") {
+          signIn("second-owner");
+          upsertDraft("other-chat", "Other owner");
+          rerender(view());
+        }
+      }
+      await act(async () => refuse(false));
+      expect(getDraftContentById("shared-chat")).toBe(
+        change === "new edit" ? "Newer objective" : null,
       );
     },
   );
@@ -5004,25 +5500,19 @@ describe("ChatInput - Integration Tests", () => {
   );
 
   it.each([
-    { mobile: false, subscription: "free", chatMode: "agent", enabled: true },
-    { mobile: false, subscription: "pro", chatMode: "ask", enabled: true },
-    { mobile: false, subscription: "pro", chatMode: "agent", enabled: false },
-    { mobile: true, subscription: "free", chatMode: "agent", enabled: true },
-    { mobile: true, subscription: "pro", chatMode: "ask", enabled: true },
-    { mobile: true, subscription: "pro", chatMode: "agent", enabled: false },
+    { mobile: false, subscription: "free", chatMode: "agent" },
+    { mobile: false, subscription: "pro", chatMode: "ask" },
+    { mobile: true, subscription: "free", chatMode: "agent" },
+    { mobile: true, subscription: "pro", chatMode: "ask" },
   ] as const)(
     "keeps the existing attachment action outside eligible Agent: %j",
-    async ({ mobile, subscription, chatMode, enabled }) => {
+    async ({ mobile, subscription, chatMode }) => {
       mockIsMobile = mobile;
       jest.mocked(useAuth).mockReturnValue({
         user: { id: "goal-menu-user" },
         entitlements: [],
       } as ReturnType<typeof useAuth>);
       mockSandboxState = { subscription, chatMode, isCheckingProPlan: false };
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({ enabled }),
-      });
       render(
         <TestWrapper>
           <ChatInput
@@ -5039,6 +5529,10 @@ describe("ChatInput - Integration Tests", () => {
       expect(
         screen.queryByRole("button", { name: "Add files or pursue a goal" }),
       ).not.toBeInTheDocument();
+      expect(mockFetch).not.toHaveBeenCalledWith(
+        "/api/agent-goal",
+        expect.anything(),
+      );
     },
   );
 
@@ -5241,28 +5735,18 @@ describe("ChatInput - Integration Tests", () => {
     );
   });
 
-  it.each(["chat", "ask", "free"])(
-    "ignores a late availability response after changing %s",
+  it.each(["ask", "free"] as const)(
+    "immediately disables goal availability without fetching after changing to %s",
     async (change) => {
       mockSandboxState = {
         chatMode: "agent",
         subscription: "pro",
         isCheckingProPlan: false,
       };
-      let resolveAvailability!: (value: { enabled: boolean }) => void;
-      const availability = new Promise<{ enabled: boolean }>((resolve) => {
-        resolveAvailability = resolve;
-      });
-      const readAvailability = jest.fn(() => availability);
-      mockFetch.mockResolvedValueOnce({ ok: true, json: readAvailability });
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: async () => ({ enabled: false }),
-      });
-      const ui = (chatId: string) => (
+      const ui = () => (
         <TestWrapper>
           <ChatInput
-            chatId={chatId}
+            chatId="first-chat"
             onSubmit={mockOnSubmit}
             onStop={mockOnStop}
             onSendNow={jest.fn()}
@@ -5270,14 +5754,12 @@ describe("ChatInput - Integration Tests", () => {
           />
         </TestWrapper>
       );
-      const { rerender } = render(ui("first-chat"));
-      await waitFor(() => expect(readAvailability).toHaveBeenCalled());
+      const { rerender } = render(ui());
       if (change === "ask")
         mockSandboxState = { ...mockSandboxState, chatMode: "ask" };
       if (change === "free")
         mockSandboxState = { ...mockSandboxState, subscription: "free" };
-      rerender(ui(change === "chat" ? "second-chat" : "first-chat"));
-      await act(async () => resolveAvailability({ enabled: true }));
+      rerender(ui());
       fireEvent.change(screen.getByRole("textbox"), {
         target: { value: "Create a marker /goal" },
       });
@@ -5289,6 +5771,10 @@ describe("ChatInput - Integration Tests", () => {
       expect(screen.getByRole("textbox")).not.toHaveAttribute(
         "placeholder",
         "Describe your goal, define measurable outcomes for best results",
+      );
+      expect(mockFetch).not.toHaveBeenCalledWith(
+        "/api/agent-goal",
+        expect.anything(),
       );
     },
   );

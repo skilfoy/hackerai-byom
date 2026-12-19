@@ -5,6 +5,7 @@ import {
 } from "./lib/chatHistoryAccess";
 import { retireSavedSteers, withoutWithdrawnSteers } from "./lib/agentSteers";
 import { retireQueuedMessage } from "./lib/queuedMessages";
+import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "../lib/chat/local-connection-stop";
 import { defaultGoalCriterion, validGoalStart } from "../lib/goals/contracts";
 import { extractPreviewFileIdsFromParts } from "../lib/utils/file-preview-ids";
 import {
@@ -12,15 +13,15 @@ import {
   stripClientAbliterationRouting,
 } from "../lib/experiments/abliteration-history";
 import { query, mutation, internalQuery } from "./lib/serviceFunctions";
-import type { MutationCtx } from "./lib/serviceFunctions";
+import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import {
   v,
   ConvexError,
   getConvexSize,
   getDocumentSize,
+  type Infer,
   type Value,
 } from "convex/values";
-import { internal } from "./_generated/api";
 import type { DataModel, Doc, Id } from "./_generated/dataModel";
 import {
   paginationOptsValidator,
@@ -28,19 +29,35 @@ import {
   type PaginationOptions,
 } from "convex/server";
 import { validateServiceKey, copyChatSummary } from "./lib/utils";
+import {
+  getConvexErrorCode,
+  getConvexErrorData,
+  getErrorMessage,
+  getErrorName,
+} from "../lib/utils/convex-error-helpers";
 import { fileCountAggregate } from "./fileAggregate";
 import { convexLogger } from "./lib/logger";
 import type { RetainedTailDoc } from "./lib/retainedTail";
-import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import {
+  assertUserCanAccessChatHistory,
+  isUserBlockedFromChatHistory,
+} from "./lib/suspensionGuards";
+import { nextActionsStateValidator } from "./lib/nextActionsState";
+import { buildPredictionSources } from "../lib/chat/next-actions/sources";
+import { stripBackendUiOnlyParts } from "../lib/chat/backend-message-part-sanitizer";
 import {
   getVisibleSharedChatByShareId,
   listVisibleSharedMessages,
   sharedMessageValidator,
 } from "./lib/sharedChatSnapshot";
-import { stripOpenRouterReasoningMetadataFromParts } from "../lib/chat/provider-metadata-sanitizer";
+import { stripProviderMetadataFromParts } from "../lib/chat/provider-metadata-sanitizer";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { invalidateModelHistory } from "./modelHistory";
+import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
+import { scheduleUntrackedFileObjectDeletion } from "./lib/fileDeletion";
+import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import {
+  buildMessageSearchSnippet,
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
 } from "../lib/utils/message-search";
@@ -108,7 +125,23 @@ export const getSavedFilesByChatId = query({
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return { page: [], isDone: true, continueCursor: "" };
     await assertUserCanAccessChatHistory(ctx, identity.subject);
-    await assertChatHistoryOwner(ctx, args.chatId, identity.subject);
+    try {
+      await assertChatHistoryOwner(ctx, args.chatId, identity.subject);
+    } catch (error) {
+      if (
+        !(error instanceof ConvexError) ||
+        error.data?.code !== "CHAT_NOT_FOUND"
+      ) {
+        throw error;
+      }
+      // A live Files subscription can outlast its chat. Finish pagination
+      // without reading messages or files if neither owner record exists.
+      convexLogger.info("saved_files_chat_missing", {
+        page_kind:
+          args.paginationOpts.cursor === null ? "initial" : "continuation",
+      });
+      return { page: [], isDone: true, continueCursor: "" };
+    }
     const result = await ctx.db
       .query("messages")
       .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
@@ -388,27 +421,6 @@ class MessageFileValidationError extends Error {
   }
 }
 
-const getErrorName = (error: unknown): string =>
-  error instanceof Error ? error.name : typeof error;
-
-const getErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
-const getConvexErrorData = (error: unknown): Value | undefined => {
-  if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : (data as Value);
-};
-
-const getConvexErrorCode = (data: Value | undefined): string | undefined => {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return undefined;
-  }
-
-  const code = (data as Record<string, unknown>).code;
-  return typeof code === "string" ? code : undefined;
-};
-
 /**
  * Helper function to check if deleted messages invalidate the chat summary
  * Clears latest_summary_id if the summary's cutoff message was deleted
@@ -624,6 +636,23 @@ export const verifyChatOwnership = internalQuery({
     return true;
   },
 });
+
+async function findOwnedChat(
+  ctx: { db: GenericDatabaseReader<DataModel> },
+  chatId: string,
+  userId: string,
+): Promise<Doc<"chats"> | null> {
+  const chat = await ctx.db
+    .query("chats")
+    .withIndex("by_chat_id", (q) => q.eq("id", chatId))
+    .first();
+
+  if (!chat || chat.user_id !== userId) {
+    return null;
+  }
+
+  return chat;
+}
 
 async function loadOwnedChat(
   ctx: { db: GenericDatabaseReader<DataModel> },
@@ -891,14 +920,14 @@ export const saveMessage = mutation({
 
         // The retained server stream is authoritative over an earlier browser
         // snapshot of this same interrupted run. Never replace a final answer.
-        if (
+        const replacesPartialAnswer =
           existingMessage.role === "assistant" &&
           args.triggerRunId &&
           existingMessage.trigger_run_id === args.triggerRunId &&
           !args.clientSnapshot &&
           (!existingMessage.finish_reason ||
-            existingMessage.finish_reason === "trigger_crashed_client_saved")
-        ) {
+            existingMessage.finish_reason === "trigger_crashed_client_saved");
+        if (replacesPartialAnswer) {
           const base = {
             ...existingMessage,
             ...patch,
@@ -926,7 +955,8 @@ export const saveMessage = mutation({
           };
         }
 
-        // Update metrics if provided and not already set
+        // Fill missing metrics. When the server replaces a partial answer,
+        // its timing also supersedes the browser's estimate for that run.
         if (args.model && !existingMessage.model) {
           patch.model = args.model;
         }
@@ -935,13 +965,15 @@ export const saveMessage = mutation({
         }
         if (
           typeof args.generationStartedAt === "number" &&
-          typeof existingMessage.generation_started_at !== "number"
+          (replacesPartialAnswer ||
+            typeof existingMessage.generation_started_at !== "number")
         ) {
           patch.generation_started_at = args.generationStartedAt;
         }
         if (
           typeof args.generationTimeMs === "number" &&
-          typeof existingMessage.generation_time_ms !== "number"
+          (replacesPartialAnswer ||
+            typeof existingMessage.generation_time_ms !== "number")
         ) {
           patch.generation_time_ms = args.generationTimeMs;
         }
@@ -1333,6 +1365,8 @@ export const getMessagesByChatId = query({
         generation_started_at: v.optional(v.number()),
         mode: v.optional(v.union(v.literal("agent"), v.literal("ask"))),
         user_stopped: v.optional(v.boolean()),
+        trigger_run_id: v.optional(v.string()),
+        local_continuation_run_id: v.optional(v.string()),
         fileDetails: v.optional(
           v.array(
             v.object({
@@ -1405,12 +1439,44 @@ export const getMessagesByChatId = query({
       // user messages, so reading those potentially large file rows is waste.
       const fileIdArray = Array.from(allFileIds);
       const feedbackIdArray = Array.from(allFeedbackIds);
-      const [files, feedbackDocs] = await Promise.all([
+      // Keep the relationship after the active run detaches. Only connection
+      // stops need an indexed read, including those at a page boundary.
+      const stoppedRunIds = new Set(
+        visiblePage.flatMap((message) =>
+          message.role === "assistant" &&
+          message.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON &&
+          message.trigger_run_id
+            ? [message.trigger_run_id]
+            : [],
+        ),
+      );
+      const [files, feedbackDocs, continuations] = await Promise.all([
         Promise.all(fileIdArray.map((fileId) => ctx.db.get(fileId))),
         Promise.all(
           feedbackIdArray.map((feedbackId) => ctx.db.get(feedbackId)),
         ),
+        Promise.all(
+          Array.from(stoppedRunIds, (id) =>
+            ctx.db
+              .query("agent_local_auto_continues")
+              .withIndex("by_stopped_run_id", (q) => q.eq("stopped_run_id", id))
+              .unique(),
+          ),
+        ),
       ]);
+      const successorByRun = new Map<string, string>();
+      for (const row of continuations) {
+        // Cancellation can race a successful start. settleStart retains the
+        // actual run ID even if the subsequent Stop never reached the worker.
+        if (
+          (row?.state === "started" || row?.state === "cancelled") &&
+          row.user_id === user.subject &&
+          row.chat_id === args.chatId &&
+          row.continued_run_id
+        ) {
+          successorByRun.set(row.stopped_run_id, row.continued_run_id);
+        }
+      }
 
       // Step 3: Build file details lookup map for O(1) access
       // DON'T generate URLs here - they expire and get cached with the query!
@@ -1461,11 +1527,19 @@ export const getMessagesByChatId = query({
             .filter((detail) => detail !== undefined);
         }
 
+        const runId =
+          message.role === "assistant" ? message.trigger_run_id : undefined;
+        const successor =
+          runId && message.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON
+            ? successorByRun.get(runId)
+            : undefined;
         enhancedMessages.push({
+          ...(runId && runId !== message.id ? { trigger_run_id: runId } : {}),
+          ...(successor ? { local_continuation_run_id: successor } : {}),
           id: message.id,
           chat_id: message.chat_id,
           role: message.role,
-          parts: message.parts,
+          parts: stripProviderMetadataFromParts(message.parts),
           created_at: message._creationTime,
           source_message_id: message.source_message_id,
           feedback,
@@ -1556,18 +1630,8 @@ export const saveAssistantMessage = mutation({
         return null;
       }
 
-      // Verify chat ownership
-      const chatExists: boolean = await ctx.runQuery(
-        internal.messages.verifyChatOwnership,
-        {
-          chatId: args.chatId,
-          userId: user.subject,
-        },
-      );
-
-      if (!chatExists) {
-        throw new Error("Chat not found");
-      }
+      // Verify chat ownership in the same transaction without a nested runQuery
+      await loadOwnedChat(ctx, args.chatId, user.subject);
 
       // Save parts as-is - fixing happens at read time in chat-processor.ts,
       // except a steer the client already withdrew back to its queue.
@@ -1630,6 +1694,145 @@ export const saveAssistantMessage = mutation({
   },
 });
 
+const regenerateTodosValidator = v.optional(
+  v.array(
+    v.object({
+      id: v.string(),
+      content: v.string(),
+      status: v.union(
+        v.literal("pending"),
+        v.literal("in_progress"),
+        v.literal("completed"),
+        v.literal("cancelled"),
+      ),
+      sourceMessageId: v.optional(v.string()),
+    }),
+  ),
+);
+
+type RegenerateTodos = NonNullable<Infer<typeof regenerateTodosValidator>>;
+
+// Matched by lib/db/actions.ts to refuse a raced regeneration.
+const REGENERATE_CHAIN_MISMATCH_CODE = "REGENERATE_CHAIN_MISMATCH";
+const MAX_EXPECTED_REGENERATE_IDS = 256;
+const MAX_EXPECTED_REGENERATE_ID_LENGTH = 128;
+// Service-path tail walk bound (assistant + hidden continuation records).
+const MAX_REGENERATE_TAIL_RECORDS = 1024;
+
+/**
+ * Walk backwards from the newest message and collect the entire trailing
+ * chain: assistant messages + hidden (auto-continue) user messages. Stop at
+ * the first non-hidden user message so regenerate targets the original
+ * request. Do not load the rest of a long conversation for its tail.
+ */
+type MessageReaderCtx = { db: GenericDatabaseReader<DataModel> };
+
+function readTrailingResponseChain(
+  ctx: MessageReaderCtx,
+  chatId: string,
+): Promise<Doc<"messages">[]>;
+function readTrailingResponseChain(
+  ctx: MessageReaderCtx,
+  chatId: string,
+  maxRecords: number,
+): Promise<Doc<"messages">[] | "over_bound">;
+async function readTrailingResponseChain(
+  ctx: MessageReaderCtx,
+  chatId: string,
+  maxRecords = Number.POSITIVE_INFINITY,
+): Promise<Doc<"messages">[] | "over_bound"> {
+  const trailingMessages = ctx.db
+    .query("messages")
+    .withIndex("by_chat_id", (q) => q.eq("chat_id", chatId))
+    .order("desc");
+  const chain: Doc<"messages">[] = [];
+  for await (const msg of trailingMessages) {
+    if (msg.role === "assistant") {
+      chain.push(msg);
+    } else if (msg.role === "user" && msg.is_hidden) {
+      chain.push(msg);
+    } else {
+      break;
+    }
+    if (chain.length > maxRecords) return "over_bound";
+  }
+  return chain;
+}
+
+/**
+ * Shared deletion for a verified trailing chain: model-history and summary
+ * invalidation, then file, feedback and message cleanup.
+ */
+async function deleteTrailingResponseChain(
+  ctx: MutationCtx,
+  chatId: string,
+  messagesToDelete: Doc<"messages">[],
+  resetSummary: boolean | undefined,
+  /** Files still referenced by a kept message; never deleted here. */
+  protectedFileIds: ReadonlySet<string> = new Set(),
+): Promise<void> {
+  await invalidateModelHistory(ctx, chatId);
+  if (resetSummary) {
+    await clearChatSummaries(ctx, chatId);
+  } else {
+    // Check summary invalidation for all messages being deleted
+    await checkAndInvalidateSummary(
+      ctx,
+      chatId,
+      messagesToDelete.map((m) => ({
+        id: m.id,
+        creationTime: m._creationTime,
+      })),
+    );
+  }
+
+  // Delete files and messages
+  for (const msg of messagesToDelete) {
+    if (msg.file_ids && msg.file_ids.length > 0) {
+      for (const fileId of msg.file_ids) {
+        if (protectedFileIds.has(fileId)) continue;
+        try {
+          const file = await ctx.db.get(fileId);
+          if (file) {
+            await scheduleUntrackedFileObjectDeletion(ctx, file);
+            await fileCountAggregate.deleteIfExists(ctx, file);
+            await ctx.db.delete(file._id);
+          }
+        } catch (error) {
+          console.error(`Failed to delete file ${fileId}:`, error);
+        }
+      }
+    }
+    if (msg.feedback_id) {
+      try {
+        await ctx.db.delete(msg.feedback_id);
+      } catch (error) {
+        console.error(`Failed to delete feedback ${msg.feedback_id}:`, error);
+      }
+    }
+    await deleteLoadedDocument(ctx.db, "messages", msg);
+  }
+}
+
+/** Update todos in the same transaction, only for the chat's owner. */
+async function patchOwnedChatTodos(
+  ctx: MutationCtx,
+  chatId: string,
+  userId: string,
+  todos: RegenerateTodos,
+): Promise<void> {
+  const chat = await ctx.db
+    .query("chats")
+    .withIndex("by_chat_id", (q) => q.eq("id", chatId))
+    .first();
+
+  if (chat && chat.user_id === userId) {
+    await ctx.db.patch(chat._id, {
+      todos,
+    });
+  }
+}
+
 /**
  * Delete the last assistant message from a chat
  */
@@ -1637,21 +1840,7 @@ export const deleteLastAssistantMessage = mutation({
   args: {
     chatId: v.string(),
     resetSummary: v.optional(v.boolean()),
-    todos: v.optional(
-      v.array(
-        v.object({
-          id: v.string(),
-          content: v.string(),
-          status: v.union(
-            v.literal("pending"),
-            v.literal("in_progress"),
-            v.literal("completed"),
-            v.literal("cancelled"),
-          ),
-          sourceMessageId: v.optional(v.string()),
-        }),
-      ),
-    ),
+    todos: regenerateTodosValidator,
   },
   returns: v.null(),
   handler: async (ctx, args) => {
@@ -1663,25 +1852,11 @@ export const deleteLastAssistantMessage = mutation({
     await assertUserCanAccessChatHistory(ctx, user.subject);
 
     try {
-      // Walk backwards from newest message and collect the entire trailing chain:
-      // assistant messages + hidden (auto-continue) user messages.
-      // Stop at the first non-hidden user message so regenerate targets the original request.
-      const trailingMessages = ctx.db
-        .query("messages")
-        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
-        .order("desc");
-
-      // Do not load the rest of a long conversation just to regenerate its tail.
-      const messagesToDelete: Doc<"messages">[] = [];
-      for await (const msg of trailingMessages) {
-        if (msg.role === "assistant") {
-          messagesToDelete.push(msg);
-        } else if (msg.role === "user" && msg.is_hidden) {
-          messagesToDelete.push(msg);
-        } else {
-          break;
-        }
-      }
+      // The legacy client path keeps its walk to the first visible user turn.
+      const messagesToDelete = await readTrailingResponseChain(
+        ctx,
+        args.chatId,
+      );
 
       if (messagesToDelete.length > 0) {
         const firstMsg = messagesToDelete[0];
@@ -1690,87 +1865,20 @@ export const deleteLastAssistantMessage = mutation({
             "Unauthorized: User not allowed to delete this message",
           );
         } else {
-          // Verify chat ownership
-          const chatExists: boolean = await ctx.runQuery(
-            internal.messages.verifyChatOwnership,
-            {
-              chatId: args.chatId,
-              userId: user.subject,
-            },
-          );
-
-          if (!chatExists) {
-            throw new Error("Chat not found");
-          }
+          // Verify chat ownership in the same transaction without a nested runQuery
+          await loadOwnedChat(ctx, args.chatId, user.subject);
         }
 
-        await invalidateModelHistory(ctx, args.chatId);
-        if (args.resetSummary) {
-          await clearChatSummaries(ctx, args.chatId);
-        } else {
-          // Check summary invalidation for all messages being deleted
-          await checkAndInvalidateSummary(
-            ctx,
-            args.chatId,
-            messagesToDelete.map((m) => ({
-              id: m.id,
-              creationTime: m._creationTime,
-            })),
-          );
-        }
-
-        // Delete files and messages
-        for (const msg of messagesToDelete) {
-          if (msg.file_ids && msg.file_ids.length > 0) {
-            for (const fileId of msg.file_ids) {
-              try {
-                const file = await ctx.db.get(fileId);
-                if (file) {
-                  if (file.s3_key) {
-                    await ctx.scheduler.runAfter(
-                      0,
-                      internal.s3Cleanup.deleteS3ObjectAction,
-                      {
-                        s3Key: file.s3_key,
-                        ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-                        ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-                      },
-                    );
-                  }
-                  await fileCountAggregate.deleteIfExists(ctx, file);
-                  await ctx.db.delete(file._id);
-                }
-              } catch (error) {
-                console.error(`Failed to delete file ${fileId}:`, error);
-              }
-            }
-          }
-          if (msg.feedback_id) {
-            try {
-              await ctx.db.delete(msg.feedback_id);
-            } catch (error) {
-              console.error(
-                `Failed to delete feedback ${msg.feedback_id}:`,
-                error,
-              );
-            }
-          }
-          await ctx.db.delete(msg._id);
-        }
+        await deleteTrailingResponseChain(
+          ctx,
+          args.chatId,
+          messagesToDelete,
+          args.resetSummary,
+        );
       }
 
-      // Update todos in the same transaction if provided
       if (args.todos !== undefined) {
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
-          .first();
-
-        if (chat && chat.user_id === user.subject) {
-          await ctx.db.patch(chat._id, {
-            todos: args.todos,
-          });
-        }
+        await patchOwnedChatTodos(ctx, args.chatId, user.subject, args.todos);
       }
 
       return null;
@@ -1778,6 +1886,214 @@ export const deleteLastAssistantMessage = mutation({
       console.error("Failed to delete last assistant message:", error);
       throw error;
     }
+  },
+});
+
+const regenerateChainMismatch = (message: string) =>
+  new ConvexError({ code: REGENERATE_CHAIN_MISMATCH_CODE, message });
+
+const isValidRegenerateId = (id: string) =>
+  id.trim().length > 0 && id.length <= MAX_EXPECTED_REGENERATE_ID_LENGTH;
+
+/** Bounded, unique, non-empty expected old assistant IDs. */
+function expectedRegenerateIds(ids: string[]): Set<string> {
+  const expected = new Set(ids);
+  if (
+    ids.length === 0 ||
+    ids.length > MAX_EXPECTED_REGENERATE_IDS ||
+    expected.size !== ids.length ||
+    !ids.every(isValidRegenerateId)
+  ) {
+    throw regenerateChainMismatch("Invalid regeneration chain");
+  }
+  return expected;
+}
+
+/** Same ownership, deletion and history-access fences for both phases. */
+async function assertRegenerateChainAccess(
+  ctx: QueryCtx | MutationCtx,
+  chatId: string,
+  userId: string,
+): Promise<void> {
+  const chat = await loadOwnedChat(ctx, chatId, userId);
+  if (
+    chat.deletion_started_at !== undefined ||
+    (await isUserDeletionFenced(ctx.db, userId))
+  ) {
+    throw new ConvexError({
+      code: "CHAT_NOT_FOUND",
+      message: "This chat doesn't exist",
+    });
+  }
+  await assertUserCanAccessChatHistory(ctx, userId);
+}
+
+/**
+ * The old chain is exactly the expected assistants, all owned by the user.
+ * `supersededId` is the same request's own earlier attempt, which may
+ * (but need not) also be present.
+ */
+function oldChainMatches(
+  chain: Doc<"messages">[],
+  expected: Set<string>,
+  userId: string,
+  supersededId?: string,
+): boolean {
+  const assistantIds = chain
+    .filter((msg) => msg.role === "assistant" && msg.id !== supersededId)
+    .map((msg) => msg.id);
+  return (
+    chain.every((msg) => msg.user_id === undefined || msg.user_id === userId) &&
+    assistantIds.length === expected.size &&
+    assistantIds.every((id) => expected.has(id))
+  );
+}
+
+/**
+ * Deferred free Ask regeneration, phase 1 (read-only). Before the provider
+ * starts, confirm the trailing chain is exactly the one the client is
+ * replacing. Nothing is deleted or changed here: the saved answer survives
+ * every setup, provider, cancellation and persistence failure.
+ */
+export const validateRegenerateChainForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    chatId: v.string(),
+    userId: v.string(),
+    expectedAssistantIds: v.array(v.string()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const expected = expectedRegenerateIds(args.expectedAssistantIds);
+    await assertRegenerateChainAccess(ctx, args.chatId, args.userId);
+    const chain = await readTrailingResponseChain(
+      ctx,
+      args.chatId,
+      MAX_REGENERATE_TAIL_RECORDS,
+    );
+    if (chain === "over_bound") {
+      throw regenerateChainMismatch(
+        "This conversation's latest answer is too long to replace",
+      );
+    }
+    if (!oldChainMatches(chain, expected, args.userId)) {
+      throw regenerateChainMismatch(
+        "This conversation changed before the answer was replaced",
+      );
+    }
+    return null;
+  },
+});
+
+/**
+ * Deferred free Ask regeneration, phase 2 (commit). Runs only after the
+ * replacement reply was durably saved. Requires that replacement to be the
+ * newest saved assistant in this user's chat, followed by exactly the
+ * expected old chain plus, optionally, `supersededAssistantId` (the same
+ * request's own primary attempt, supplied only by the server after a
+ * successful provider retry). Deletes only that chain and its hidden
+ * continuations, never the replacement, its files, or newer/unrelated work.
+ * Any mismatch preserves everything. Repeating a completed commit is a no-op.
+ */
+export const deleteRegenerateChainForBackend = mutation({
+  args: {
+    serviceKey: v.string(),
+    chatId: v.string(),
+    userId: v.string(),
+    expectedAssistantIds: v.array(v.string()),
+    replacementAssistantId: v.string(),
+    supersededAssistantId: v.optional(v.string()),
+    resetSummary: v.optional(v.boolean()),
+    todos: regenerateTodosValidator,
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const expected = expectedRegenerateIds(args.expectedAssistantIds);
+    if (
+      !isValidRegenerateId(args.replacementAssistantId) ||
+      expected.has(args.replacementAssistantId)
+    ) {
+      throw regenerateChainMismatch("Invalid replacement answer");
+    }
+    const superseded = args.supersededAssistantId;
+    if (
+      superseded !== undefined &&
+      (!isValidRegenerateId(superseded) ||
+        superseded === args.replacementAssistantId ||
+        expected.has(superseded))
+    ) {
+      throw regenerateChainMismatch("Invalid superseded attempt");
+    }
+    await assertRegenerateChainAccess(ctx, args.chatId, args.userId);
+
+    // One extra record for the replacement at the head of the chain.
+    const chain = await readTrailingResponseChain(
+      ctx,
+      args.chatId,
+      MAX_REGENERATE_TAIL_RECORDS + 1,
+    );
+    if (chain === "over_bound") {
+      throw regenerateChainMismatch(
+        "This conversation's latest answer is too long to replace",
+      );
+    }
+    const [replacement, ...oldChain] = chain;
+    if (
+      !replacement ||
+      replacement.role !== "assistant" ||
+      replacement.id !== args.replacementAssistantId ||
+      replacement.user_id !== args.userId
+    ) {
+      throw regenerateChainMismatch(
+        "The replacement answer is not the latest saved answer",
+      );
+    }
+
+    if (
+      !oldChain.some((msg) => msg.role === "assistant" && msg.id !== superseded)
+    ) {
+      // Already committed: the old IDs must be gone everywhere, not merely
+      // outside the trailing chain. A superseded attempt left behind without
+      // its old chain is not a state this commit produces; preserve it.
+      if (oldChain.some((msg) => msg.role === "assistant")) {
+        throw regenerateChainMismatch(
+          "This conversation changed before the answer was replaced",
+        );
+      }
+      for (const id of expected) {
+        const stillSaved = await ctx.db
+          .query("messages")
+          .withIndex("by_message_id", (q) => q.eq("id", id))
+          .first();
+        if (stillSaved) {
+          throw regenerateChainMismatch(
+            "This conversation changed before the answer was replaced",
+          );
+        }
+      }
+      return null;
+    }
+    if (!oldChainMatches(oldChain, expected, args.userId, superseded)) {
+      throw regenerateChainMismatch(
+        "This conversation changed before the answer was replaced",
+      );
+    }
+
+    // Attempts in one request can share artifact files; the replacement's
+    // files stay even when an old or superseded row also references them.
+    await deleteTrailingResponseChain(
+      ctx,
+      args.chatId,
+      oldChain,
+      args.resetSummary,
+      new Set<string>(replacement.file_ids ?? []),
+    );
+    if (args.todos !== undefined) {
+      await patchOwnedChatTodos(ctx, args.chatId, args.userId, args.todos);
+    }
+    return null;
   },
 });
 
@@ -1815,12 +2131,8 @@ export const getLastAssistantMessage = query({
     validateServiceKey(args.serviceKey);
 
     try {
-      const chatExists: boolean = await ctx.runQuery(
-        internal.messages.verifyChatOwnership,
-        { chatId: args.chatId, userId: args.userId },
-      );
-
-      if (!chatExists) return null;
+      const ownedChat = await findOwnedChat(ctx, args.chatId, args.userId);
+      if (!ownedChat) return null;
 
       const message = await ctx.db
         .query("messages")
@@ -1860,6 +2172,383 @@ export const getLastAssistantMessage = query({
   },
 });
 
+const isBackendVisibleMessage = (message: {
+  is_hidden?: boolean;
+  is_browser_handoff?: boolean;
+}): boolean =>
+  message.is_hidden !== true || message.is_browser_handoff === true;
+
+/**
+ * Projected context query for POST /api/chat/next-actions.
+ *
+ * Replaces up to 5 separate backend queries (prediction preference, full chat
+ * document, 6 full messages, full last-assistant message, and saved next
+ * actions) with one projected read. Computes bounded prediction sources (<=12k
+ * chars) inside Convex and skips reading older messages completely on
+ * restoreOnly / saved-hit / expired / control-arm requests.
+ */
+export const getNextActionsContextForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    messageId: v.string(),
+    restoreOnly: v.optional(v.boolean()),
+    includeSaved: v.optional(v.boolean()),
+    includeSources: v.optional(v.boolean()),
+    minFinishedAt: v.optional(v.number()),
+  },
+  returns: v.object({
+    preferenceEnabled: v.boolean(),
+    chat: v.union(
+      v.object({
+        finish_reason: v.optional(v.string()),
+        last_run_finished_at: v.optional(v.number()),
+        active_stream_id: v.optional(v.string()),
+        active_trigger_run_id: v.optional(v.string()),
+        active_agent_approval_pending: v.optional(v.boolean()),
+        has_active_agent_user_wait: v.boolean(),
+        canceled_at: v.optional(v.number()),
+        default_model_slug: v.optional(
+          v.union(
+            v.literal("ask"),
+            v.literal("agent"),
+            v.literal("agent-long"),
+          ),
+        ),
+      }),
+      v.null(),
+    ),
+    latestMessage: v.union(
+      v.object({
+        id: v.string(),
+        role: v.union(
+          v.literal("user"),
+          v.literal("assistant"),
+          v.literal("system"),
+        ),
+        goalAchieved: v.boolean(),
+      }),
+      v.null(),
+    ),
+    hasLatestSourceContext: v.boolean(),
+    saved: v.union(nextActionsStateValidator, v.null()),
+    sources: v.array(
+      v.object({
+        id: v.string(),
+        role: v.union(v.literal("user"), v.literal("assistant")),
+        text: v.string(),
+        latestUserReplyStopped: v.optional(v.boolean()),
+      }),
+    ),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+
+    const preference = await ctx.db
+      .query("user_customization")
+      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+      .first();
+    if (preference?.predictions_enabled === false) {
+      return {
+        preferenceEnabled: false,
+        chat: null,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const chat = await ctx.db
+      .query("chats")
+      .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
+      .first();
+    if (
+      !chat ||
+      chat.user_id !== args.userId ||
+      chat.deletion_started_at !== undefined
+    ) {
+      return {
+        preferenceEnabled: true,
+        chat: null,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const chatSummary = {
+      ...(chat.finish_reason !== undefined
+        ? { finish_reason: chat.finish_reason }
+        : {}),
+      ...(chat.last_run_finished_at !== undefined
+        ? { last_run_finished_at: chat.last_run_finished_at }
+        : {}),
+      ...(chat.active_stream_id !== undefined
+        ? { active_stream_id: chat.active_stream_id }
+        : {}),
+      ...(chat.active_trigger_run_id !== undefined
+        ? { active_trigger_run_id: chat.active_trigger_run_id }
+        : {}),
+      ...(chat.active_agent_approval_pending !== undefined
+        ? { active_agent_approval_pending: chat.active_agent_approval_pending }
+        : {}),
+      has_active_agent_user_wait: chat.active_agent_user_wait !== undefined,
+      ...(chat.canceled_at !== undefined
+        ? { canceled_at: chat.canceled_at }
+        : {}),
+      ...(chat.default_model_slug !== undefined
+        ? { default_model_slug: chat.default_model_slug }
+        : {}),
+    };
+
+    const completed =
+      chat.finish_reason === "stop" &&
+      !chat.active_stream_id &&
+      !chat.active_trigger_run_id &&
+      !chat.active_agent_approval_pending &&
+      !chat.active_agent_user_wait &&
+      !chat.canceled_at;
+    if (!completed) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const newestRaw = await ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .order("desc")
+      .take(1);
+    const unfilteredLatest = newestRaw[0] ?? null;
+    let recentSixRaw: Doc<"messages">[] | null = null;
+    let visibleLatest: Doc<"messages"> | null =
+      unfilteredLatest && isBackendVisibleMessage(unfilteredLatest)
+        ? unfilteredLatest
+        : null;
+    if (unfilteredLatest && !visibleLatest) {
+      recentSixRaw = await ctx.db
+        .query("messages")
+        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+        .order("desc")
+        .take(6);
+      visibleLatest = recentSixRaw.find(isBackendVisibleMessage) ?? null;
+    }
+
+    const goalAchieved =
+      unfilteredLatest?.id === args.messageId &&
+      unfilteredLatest.role === "assistant" &&
+      typeof unfilteredLatest.goal?.achievedElapsedMs === "number";
+
+    if (!visibleLatest) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage: null,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const latestMessage = {
+      id: visibleLatest.id,
+      role: visibleLatest.role,
+      goalAchieved,
+    };
+
+    if (
+      visibleLatest.id !== args.messageId ||
+      visibleLatest.role !== "assistant" ||
+      goalAchieved
+    ) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    const latestOnlySources = buildPredictionSources([
+      {
+        id: visibleLatest.id,
+        role: visibleLatest.role,
+        parts: visibleLatest.parts,
+      },
+    ]);
+    const hasLatestSourceContext = latestOnlySources.some(
+      (source) => source.id === args.messageId && source.text.trim().length > 0,
+    );
+    if (!hasLatestSourceContext) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage,
+        hasLatestSourceContext: false,
+        saved: null,
+        sources: [],
+      };
+    }
+
+    let saved: Infer<typeof nextActionsStateValidator> | null = null;
+    if (
+      args.includeSaved &&
+      chat.last_run_finished_at !== undefined &&
+      unfilteredLatest?.user_id === args.userId &&
+      unfilteredLatest.id === args.messageId &&
+      unfilteredLatest.role === "assistant" &&
+      chat.next_actions?.messageId === args.messageId
+    ) {
+      const blocked =
+        (await isUserBlockedFromChatHistory(ctx, args.userId)) ||
+        (await isUserDeletionFenced(ctx.db, args.userId));
+      if (!blocked) {
+        const candidate = chat.next_actions;
+        const mode = chat.default_model_slug === "ask" ? "ask" : "agent";
+        if (candidate.consumed) {
+          saved = candidate;
+        } else if (
+          candidate.finishedAt === chat.last_run_finished_at &&
+          (!candidate.batch || candidate.batch.mode === mode)
+        ) {
+          saved = candidate;
+        }
+      }
+    }
+
+    const isExpired =
+      !chat.last_run_finished_at ||
+      (args.minFinishedAt !== undefined &&
+        chat.last_run_finished_at < args.minFinishedAt);
+
+    if (
+      args.restoreOnly ||
+      saved !== null ||
+      args.includeSources === false ||
+      isExpired
+    ) {
+      return {
+        preferenceEnabled: true,
+        chat: chatSummary,
+        latestMessage,
+        hasLatestSourceContext: true,
+        saved,
+        sources: [],
+      };
+    }
+
+    const recentRaw =
+      recentSixRaw ??
+      (await ctx.db
+        .query("messages")
+        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+        .order("desc")
+        .take(6));
+    const visibleRecent = recentRaw.filter(isBackendVisibleMessage);
+    const sources = buildPredictionSources(
+      visibleRecent.map((message) => ({
+        id: message.id,
+        role: message.role,
+        parts: message.parts,
+      })),
+    );
+
+    return {
+      preferenceEnabled: true,
+      chat: chatSummary,
+      latestMessage,
+      hasLatestSourceContext: sources.some(
+        (source) =>
+          source.id === args.messageId && source.text.trim().length > 0,
+      ),
+      saved: null,
+      sources,
+    };
+  },
+});
+
+/**
+ * Lightweight finalize check for POST /api/chat/next-actions.
+ *
+ * Replaces the post-generation re-reads of full `getChatById`,
+ * `getMessagesPageForBackend({ numItems: 1 })`, and `getLastAssistantMessage`
+ * with a ~100-byte boolean/ID status response.
+ */
+export const isLatestAssistantGoalAchievedForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    messageId: v.string(),
+    expectedLastRunFinishedAt: v.number(),
+  },
+  returns: v.object({
+    chatMatches: v.boolean(),
+    latestMessageId: v.union(v.string(), v.null()),
+    latestMessageRole: v.union(
+      v.literal("user"),
+      v.literal("assistant"),
+      v.literal("system"),
+      v.null(),
+    ),
+    goalAchieved: v.boolean(),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+
+    const chat = await ctx.db
+      .query("chats")
+      .withIndex("by_chat_id", (q) => q.eq("id", args.chatId))
+      .first();
+    const chatMatches =
+      !!chat &&
+      chat.user_id === args.userId &&
+      chat.deletion_started_at === undefined &&
+      chat.canceled_at === undefined &&
+      !chat.active_stream_id &&
+      !chat.active_trigger_run_id &&
+      chat.finish_reason === "stop" &&
+      chat.last_run_finished_at === args.expectedLastRunFinishedAt;
+    if (!chatMatches) {
+      return {
+        chatMatches: false,
+        latestMessageId: null,
+        latestMessageRole: null,
+        goalAchieved: false,
+      };
+    }
+
+    const latestRaw = await ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .order("desc")
+      .first();
+    const latestVisible =
+      latestRaw && isBackendVisibleMessage(latestRaw) ? latestRaw : null;
+    const goalAchieved =
+      latestRaw?.id === args.messageId &&
+      latestRaw.role === "assistant" &&
+      typeof latestRaw.goal?.achievedElapsedMs === "number";
+
+    return {
+      chatMatches: true,
+      latestMessageId: latestVisible?.id ?? null,
+      latestMessageRole: latestVisible?.role ?? null,
+      goalAchieved,
+    };
+  },
+});
+
 /**
  * Get a page of messages for backend processing (adaptive backfill)
  */
@@ -1869,6 +2558,7 @@ export const getMessagesPageForBackend = query({
     chatId: v.string(),
     userId: v.string(),
     paginationOpts: paginationOptsValidator,
+    stopAtMessageId: v.optional(v.string()),
   },
   returns: v.object({
     page: v.array(
@@ -1905,18 +2595,50 @@ export const getMessagesPageForBackend = query({
     // nested query for every history page during periods of high concurrency.
     await loadOwnedChat(ctx, args.chatId, args.userId);
 
+    // Optional summary/retained-tail cutoff: if the anchor message still exists
+    // in this chat, bound the indexed scan to `_creationTime >= anchor` so
+    // pre-compaction messages are neither read nor transferred. If the anchor
+    // was deleted (e.g., regenerate/branch), fall back cleanly to full backfill.
+    let minCreationTime: number | undefined;
+    if (args.stopAtMessageId) {
+      const stopMessage = await ctx.db
+        .query("messages")
+        .withIndex("by_message_id", (q) => q.eq("id", args.stopAtMessageId!))
+        .first();
+      if (
+        stopMessage &&
+        stopMessage.chat_id === args.chatId &&
+        isBackendVisibleMessage(stopMessage)
+      ) {
+        minCreationTime = stopMessage._creationTime;
+      }
+    }
+
     const result = await ctx.db
       .query("messages")
-      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .withIndex("by_chat_id", (q) =>
+        minCreationTime !== undefined
+          ? q.eq("chat_id", args.chatId).gte("_creationTime", minCreationTime)
+          : q.eq("chat_id", args.chatId),
+      )
       .order("desc")
       .paginate(withMessagePageReadLimit(args.paginationOpts));
 
     // Takeover notes are private user instructions needed by subsequent runs.
     // Client history, search and sharing still exclude every hidden message.
-    const visiblePage = result.page.filter(
-      (message) =>
-        message.is_hidden !== true || message.is_browser_handoff === true,
-    );
+    const allVisiblePage = result.page.filter(isBackendVisibleMessage);
+    let visiblePage = allVisiblePage;
+    let stoppedAtCutoff = false;
+    if (args.stopAtMessageId) {
+      const stopIndex = allVisiblePage.findIndex(
+        (message) => message.id === args.stopAtMessageId,
+      );
+      if (stopIndex >= 0) {
+        visiblePage = allVisiblePage.slice(0, stopIndex + 1);
+        stoppedAtCutoff = true;
+      }
+    }
+
     const fileIds = new Set<Id<"files">>();
     for (const message of visiblePage) {
       extractFileIdsFromParts(message.parts).forEach((fileId) =>
@@ -1933,14 +2655,17 @@ export const getMessagesPageForBackend = query({
       page: visiblePage.map((message) => ({
         id: message.id,
         role: message.role,
-        parts: stripUnownedFileParts(message.parts, ownedFileIds),
+        parts: stripBackendUiOnlyParts(
+          message.role,
+          stripUnownedFileParts(message.parts, ownedFileIds),
+        ),
       })),
-      abliterationHistory: visiblePage
+      abliterationHistory: allVisiblePage
         .filter((message) => message.role === "assistant")
         .map(getAbliterationHistoryEntry),
       fileTokens,
-      isDone: result.isDone,
-      continueCursor: result.continueCursor,
+      isDone: result.isDone || stoppedAtCutoff,
+      continueCursor: stoppedAtCutoff ? null : result.continueCursor,
     };
   },
 });
@@ -2197,7 +2922,9 @@ export const searchMessages = query({
         page: paginatedResults.map((result) => ({
           id: result.id,
           chat_id: result.chat_id,
-          content: result.content,
+          content: result.content
+            ? buildMessageSearchSnippet(result.content, searchQuery)
+            : "",
           created_at: result.created_at,
           updated_at: result.updated_at,
           chat_title: result.chat_title,
@@ -2264,31 +2991,14 @@ export const branchChat = mutation({
         return null;
       }
 
-      const chatExists: boolean = await ctx.runQuery(
-        internal.messages.verifyChatOwnership,
-        {
-          chatId: message.chat_id,
-          userId: user.subject,
-        },
+      const originalChat = await findOwnedChat(
+        ctx,
+        message.chat_id,
+        user.subject,
       );
 
-      if (!chatExists) {
-        convexLogger.warn("branch_chat_chat_missing_or_denied", {
-          user_id: user.subject,
-          message_id: args.messageId,
-          chat_id: message.chat_id,
-        });
-        return null;
-      }
-
-      // Get original chat to copy title
-      const originalChat = await ctx.db
-        .query("chats")
-        .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-        .first();
-
       if (!originalChat) {
-        convexLogger.warn("branch_chat_original_chat_missing", {
+        convexLogger.warn("branch_chat_chat_missing_or_denied", {
           user_id: user.subject,
           message_id: args.messageId,
           chat_id: message.chat_id,
@@ -2443,46 +3153,46 @@ export const regenerateWithNewContent = mutation({
         // Silently no-op if the message no longer exists (edited/removed locally or race)
         // Avoid throwing/logging to prevent noisy errors on client
         return null;
-      } else if (message.user_id && message.user_id !== user.subject) {
+      }
+      if (message.user_id && message.user_id !== user.subject) {
         throw new Error(
           "Unauthorized: User not allowed to regenerate this message",
         );
-      } else {
-        // Verify chat ownership
-        const chatExists: boolean = await ctx.runQuery(
-          internal.messages.verifyChatOwnership,
-          {
-            chatId: message.chat_id,
-            userId: user.subject,
-          },
-        );
-
-        if (!chatExists) {
-          throw new Error("Chat not found");
-        }
       }
 
-      const messages = await ctx.db
+      // Verify chat ownership in the same transaction without a nested runQuery
+      const ownedChat = await loadOwnedChat(ctx, message.chat_id, user.subject);
+
+      if (message.role !== "user" || message.is_hidden) {
+        throw new ConvexError({
+          code: "MESSAGE_NOT_EDITABLE",
+          message: "Only the latest user message can be edited",
+        });
+      }
+
+      // Scan later messages once from newest to oldest so:
+      // - rejecting an edit on an earlier turn stops as soon as a newer visible
+      //   user message is seen (without scanning older turns in between), and
+      // - an eligible edit reads each later message exactly once (avoiding
+      //   double-counting the tail against Convex's 16 MiB transaction read limit).
+      const messages: Array<Doc<"messages">> = [];
+      for await (const laterMessage of ctx.db
         .query("messages")
         .withIndex("by_chat_id", (q) =>
           q
             .eq("chat_id", message.chat_id)
             .gt("_creationTime", message._creationTime),
         )
-        .collect();
-
-      if (
-        message.role !== "user" ||
-        message.is_hidden ||
-        messages.some((laterMessage) => {
-          return laterMessage.role === "user" && !laterMessage.is_hidden;
-        })
-      ) {
-        throw new ConvexError({
-          code: "MESSAGE_NOT_EDITABLE",
-          message: "Only the latest user message can be edited",
-        });
+        .order("desc")) {
+        if (laterMessage.role === "user" && !laterMessage.is_hidden) {
+          throw new ConvexError({
+            code: "MESSAGE_NOT_EDITABLE",
+            message: "Only the latest user message can be edited",
+          });
+        }
+        messages.push(laterMessage);
       }
+      messages.reverse();
 
       // Update the saved objective in the same transaction as the message.
       // A stale/cleared goal or unfinished cancellation must not rewrite history.
@@ -2492,10 +3202,7 @@ export const regenerateWithNewContent = mutation({
           .query("agent_goals")
           .withIndex("by_chatId", (q) => q.eq("chatId", message.chat_id))
           .unique();
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-          .first();
+        const chat = ownedChat;
         if (
           !goal ||
           goal.deletedAt ||
@@ -2580,17 +3287,7 @@ export const regenerateWithNewContent = mutation({
         try {
           const file = await ctx.db.get(fileId);
           if (file) {
-            if (file.s3_key) {
-              await ctx.scheduler.runAfter(
-                0,
-                internal.s3Cleanup.deleteS3ObjectAction,
-                {
-                  s3Key: file.s3_key,
-                  ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-                  ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-                },
-              );
-            }
+            await scheduleUntrackedFileObjectDeletion(ctx, file);
             // Delete from aggregate
             await fileCountAggregate.deleteIfExists(ctx, file);
             await ctx.db.delete(file._id);
@@ -2618,6 +3315,12 @@ export const regenerateWithNewContent = mutation({
       }
 
       await invalidateModelHistory(ctx, message.chat_id);
+      await preserveBeforeOverwrite(
+        ctx.db,
+        "messages",
+        message,
+        "messages:regenerateWithNewContent",
+      );
       await ctx.db.patch(message._id, {
         parts:
           newParts.length > 0
@@ -2641,17 +3344,7 @@ export const regenerateWithNewContent = mutation({
             try {
               const file = await ctx.db.get(fileId);
               if (file) {
-                if (file.s3_key) {
-                  await ctx.scheduler.runAfter(
-                    0,
-                    internal.s3Cleanup.deleteS3ObjectAction,
-                    {
-                      s3Key: file.s3_key,
-                      ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-                      ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-                    },
-                  );
-                }
+                await scheduleUntrackedFileObjectDeletion(ctx, file);
                 // Delete from aggregate
                 await fileCountAggregate.deleteIfExists(ctx, file);
                 await ctx.db.delete(file._id);
@@ -2673,7 +3366,7 @@ export const regenerateWithNewContent = mutation({
           }
         }
 
-        await ctx.db.delete(msg._id);
+        await deleteLoadedDocument(ctx.db, "messages", msg);
       }
 
       // Keep the persisted todo snapshot consistent with the messages removed
@@ -2681,17 +3374,10 @@ export const regenerateWithNewContent = mutation({
       // an edit discards that response; without this write, the reactive chat
       // query can restore those stale todos in the UI.
       if (args.todos !== undefined) {
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-          .first();
-
-        if (chat && chat.user_id === user.subject) {
-          await ctx.db.patch(chat._id, {
-            todos: args.todos,
-            update_time: Date.now(),
-          });
-        }
+        await ctx.db.patch(ownedChat._id, {
+          todos: args.todos,
+          update_time: Date.now(),
+        });
       }
 
       return editedGoalGeneration === undefined
@@ -2847,11 +3533,19 @@ export const getPreviewMessages = query({
             .filter((detail) => detail !== undefined);
         }
 
+        const parts = stripProviderMetadataFromParts(m.parts);
+        const hasTextPart = parts.some(
+          (part: any) =>
+            part?.type === "text" &&
+            typeof part.text === "string" &&
+            part.text.length > 0,
+        );
+
         return {
           id: m.id,
           role: m.role,
-          content: m.content,
-          parts: stripOpenRouterReasoningMetadataFromParts(m.parts),
+          ...(hasTextPart ? {} : { content: m.content }),
+          parts,
           fileDetails,
         };
       });

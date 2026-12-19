@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import { useUpgrade } from "@/app/hooks/useUpgrade";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { Button } from "@/components/ui/button";
@@ -25,19 +26,8 @@ import {
   type ProMonthlyPricePresentation,
 } from "@/lib/pricing/pro-monthly";
 import { PRICING } from "@/lib/pricing/config";
-import { proPlusMonthlyIncludedUsage } from "@/lib/pricing/features";
-import {
-  PRO_PLUS_MONTHLY_LOOKUP_KEY,
-  isProPlusEntryVariant,
-  type ProPlusEntryVariant,
-} from "@/lib/experiments/pro-plus-entry";
-import { useProPlusEntryExposure } from "@/app/hooks/useProPlusEntry";
 
-type EntryPrice = Omit<ProMonthlyPricePresentation, "priceLookupKey"> & {
-  priceLookupKey:
-    typeof PRO_MONTHLY_PRICE_LOOKUP_KEY | typeof PRO_PLUS_MONTHLY_LOOKUP_KEY;
-  variant?: ProPlusEntryVariant;
-};
+const FOCUS_RECHECK_MIN_INTERVAL_MS = 60_000;
 
 function SubscriptionOffer({
   assignment,
@@ -45,38 +35,23 @@ function SubscriptionOffer({
   assignment: RegionalSubscriptionAssignment;
 }) {
   const { handleUpgrade, upgradeLoading } = useUpgrade();
-  const [price, setPrice] = useState<EntryPrice>();
+  const [price, setPrice] = useState<ProMonthlyPricePresentation>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const planName = price?.variant === "test" ? "Pro+" : "Pro";
-  useProPlusEntryExposure(price?.variant, "composer");
 
   useEffect(() => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10_000);
     let active = true;
     void fetch("/api/pricing/pro-monthly-experiment", {
-      cache: "no-store",
       signal: controller.signal,
     })
       .then(async (response) => {
         if (!response.ok) throw new Error("Price unavailable");
         const value = await response.json();
-        const variant = value.variant;
-        if (variant !== undefined && !isProPlusEntryVariant(variant)) {
-          throw new Error("Invalid offer");
-        }
-        const priceLookupKey =
-          variant === "test"
-            ? PRO_PLUS_MONTHLY_LOOKUP_KEY
-            : PRO_MONTHLY_PRICE_LOOKUP_KEY;
-        const displayedAmountDollars =
-          variant === "test"
-            ? PRICING["pro-plus"].monthly
-            : PRICING.pro.monthly;
         if (
-          value.priceLookupKey !== priceLookupKey ||
-          value.displayedAmountDollars !== displayedAmountDollars ||
+          value.priceLookupKey !== PRO_MONTHLY_PRICE_LOOKUP_KEY ||
+          value.displayedAmountDollars !== PRICING.pro.monthly ||
           value.currency !== "usd" ||
           value.billingInterval !== "month" ||
           typeof value.stripePriceId !== "string" ||
@@ -85,12 +60,11 @@ function SubscriptionOffer({
           throw new Error("Invalid price");
         if (active)
           setPrice({
-            priceLookupKey,
-            displayedAmountDollars,
+            priceLookupKey: PRO_MONTHLY_PRICE_LOOKUP_KEY,
+            displayedAmountDollars: PRICING.pro.monthly,
             currency: "usd",
             billingInterval: "month",
             stripePriceId: value.stripePriceId,
-            variant,
           });
       })
       .catch(() => {
@@ -145,7 +119,7 @@ function SubscriptionOffer({
         <div aria-live="polite">
           {price ? (
             <>
-              <p className="text-sm font-medium">{planName}</p>
+              <p className="text-sm font-medium">Pro</p>
               <p>
                 <span className="text-3xl font-semibold">
                   ${price.displayedAmountDollars}
@@ -156,10 +130,7 @@ function SubscriptionOffer({
                 </span>
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Billed monthly. Renews until canceled.
-                {price.variant === "test"
-                  ? ` ${proPlusMonthlyIncludedUsage}.`
-                  : " Usage limits apply."}
+                Billed monthly. Renews until canceled. Usage limits apply.
               </p>
             </>
           ) : (
@@ -183,10 +154,9 @@ function SubscriptionOffer({
           ) : (
             <Button
               disabled={!price || upgradeLoading}
-              onClick={async () => {
-                if (!price) return;
-                const result = await handleUpgrade(
-                  price.priceLookupKey,
+              onClick={() =>
+                void handleUpgrade(
+                  "pro-monthly-plan",
                   undefined,
                   undefined,
                   "free",
@@ -195,16 +165,10 @@ function SubscriptionOffer({
                     surface: "composer",
                     reason: "subscription_required",
                   },
-                );
-                if (result === "pricing_offer_changed") {
-                  setPrice(undefined);
-                  setAttempt((value) => value + 1);
-                }
-              }}
+                )
+              }
             >
-              {upgradeLoading
-                ? "Opening checkout…"
-                : `Subscribe to ${planName}`}
+              {upgradeLoading ? "Opening checkout…" : "Subscribe to Pro"}
             </Button>
           )}
           <Button
@@ -242,14 +206,34 @@ export function RegionalSubscriptionGate({
   fallbackHeader?: ReactNode;
 }) {
   const { user } = useAuth();
-  const { subscription, isCheckingProPlan } = useGlobalState();
+  const {
+    subscription,
+    isCheckingProPlan,
+    regionalSubscriptionFirstPossible = true,
+  } = useGlobalState();
+  const routePresentation = useOptionalChatRoutePresentation();
   const userId = user?.id;
   const eligible =
-    !!userId && subscription === "free" && !isCheckingProPlan && !running;
-  const [result, setResult] = useState<{
-    userId: string;
-    assignment: RegionalSubscriptionAssignment | null;
-  }>();
+    regionalSubscriptionFirstPossible &&
+    !!userId &&
+    subscription === "free" &&
+    !isCheckingProPlan &&
+    !running;
+  const cachedResult =
+    eligible && userId
+      ? routePresentation?.getRegionalSubscriptionCache(userId)
+      : undefined;
+  const [result, setResult] = useState<
+    | {
+        userId: string;
+        assignment: RegionalSubscriptionAssignment | null;
+      }
+    | undefined
+  >(() =>
+    cachedResult
+      ? { userId: cachedResult.userId, assignment: cachedResult.assignment }
+      : undefined,
+  );
   const capturedControl = useRef<string | null>(null);
 
   useEffect(() => {
@@ -257,14 +241,17 @@ export function RegionalSubscriptionGate({
     let active = true;
     let controller: AbortController | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    const cached = routePresentation?.getRegionalSubscriptionCache(userId);
+    let lastFetchAt = cached?.fetchedAt ?? 0;
     const refresh = () => {
       controller?.abort();
       clearTimeout(timeout);
+      const fetchedAt = Date.now();
+      lastFetchAt = fetchedAt;
       const request = new AbortController();
       controller = request;
       timeout = setTimeout(() => request.abort(), 5_000);
       void fetch("/api/experiments/regional-subscription-first", {
-        cache: "no-store",
         signal: request.signal,
       })
         .then(async (response) => {
@@ -275,8 +262,15 @@ export function RegionalSubscriptionGate({
             (assignment.variant === "test" ||
               assignment.variant === "control") &&
             isSubscriptionFirstCountry(assignment.country);
-          if (active && controller === request)
-            setResult({ userId, assignment: valid ? assignment : null });
+          if (active && controller === request) {
+            const resolvedAssignment = valid ? assignment : null;
+            routePresentation?.setRegionalSubscriptionCache({
+              userId,
+              assignment: resolvedAssignment,
+              fetchedAt,
+            });
+            setResult({ userId, assignment: resolvedAssignment });
+          }
         })
         .catch(() => {
           if (active && controller === request)
@@ -286,17 +280,31 @@ export function RegionalSubscriptionGate({
           if (controller === request) clearTimeout(timeout);
         });
     };
-    refresh();
-    window.addEventListener("focus", refresh);
+    const refreshOnFocus = () => {
+      if (Date.now() - lastFetchAt < FOCUS_RECHECK_MIN_INTERVAL_MS) return;
+      refresh();
+    };
+    if (
+      !cached ||
+      Date.now() - cached.fetchedAt >= FOCUS_RECHECK_MIN_INTERVAL_MS
+    ) {
+      refresh();
+    }
+    window.addEventListener("focus", refreshOnFocus);
     return () => {
       active = false;
       controller?.abort();
       clearTimeout(timeout);
-      window.removeEventListener("focus", refresh);
+      window.removeEventListener("focus", refreshOnFocus);
     };
-  }, [eligible, userId]);
+  }, [eligible, routePresentation, userId]);
 
-  const current = eligible && result?.userId === userId ? result : undefined;
+  const current =
+    eligible && result?.userId === userId
+      ? result
+      : cachedResult
+        ? { userId: cachedResult.userId, assignment: cachedResult.assignment }
+        : undefined;
   const assignment = current?.assignment;
   useEffect(() => {
     if (assignment?.variant !== "control" || capturedControl.current === userId)

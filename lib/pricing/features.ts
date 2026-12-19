@@ -1,9 +1,5 @@
 import type React from "react";
 import { Check } from "lucide-react";
-import {
-  MONTHLY_CREDITS,
-  POINTS_PER_DOLLAR,
-} from "@/lib/rate-limit/usage-pricing";
 
 export { PRICING, type PricingTier } from "./config";
 
@@ -28,39 +24,25 @@ export const freeFeatures: Array<PricingFeature> = [
 
 export const proFeatures: Array<PricingFeature> = [
   { icon: Check, text: "Access to the best AI models for pentesting" },
-  { icon: Check, text: "Extended limits" },
-  { icon: Check, text: "File uploads" },
-  { icon: Check, text: "Cloud agents" },
-  { icon: Check, text: "Maximum context window" },
+  { icon: Check, text: "Higher monthly usage limits" },
+  { icon: Check, text: "File & image uploads" },
+  { icon: Check, text: "Cloud agents (isolated Kali sandbox)" },
+  { icon: Check, text: "Pay-as-you-go Extra Usage option" },
 ];
 
 export const proPlusFeatures: Array<PricingFeature> = [
-  { icon: Check, text: "3x more usage than Pro" },
+  { icon: Check, text: "2.4x more monthly usage than Pro" },
+  { icon: Check, text: "HackerAI Max included" },
 ];
 
 export const ultraFeatures: Array<PricingFeature> = [
-  { icon: Check, text: "10x more usage than Pro" },
-  { icon: Check, text: "Priority access to new features" },
-];
-
-export const proPlusMonthlyIncludedUsage = `$${MONTHLY_CREDITS["pro-plus"] / POINTS_PER_DOLLAR} of included usage every month`;
-
-export const proPlusEntryFeatures: Array<PricingFeature> = [
-  proFeatures[0],
-  { icon: Check, text: proPlusMonthlyIncludedUsage },
-  ...proFeatures.slice(2),
-];
-
-export const ultraWithProPlusEntryFeatures: Array<PricingFeature> = [
-  {
-    icon: Check,
-    text: `$${MONTHLY_CREDITS.ultra / POINTS_PER_DOLLAR} of included usage every month`,
-  },
+  { icon: Check, text: "8x more monthly usage than Pro" },
+  { icon: Check, text: "HackerAI Max included" },
   { icon: Check, text: "Priority access to new features" },
 ];
 
 export const teamFeatures: Array<PricingFeature> = [
-  { icon: Check, text: "2x more usage than Pro" },
+  { icon: Check, text: "1.6x more monthly usage than Pro per seat" },
   { icon: Check, text: "Centralized billing and invoicing" },
   { icon: Check, text: "Advanced team + seat management" },
 ];

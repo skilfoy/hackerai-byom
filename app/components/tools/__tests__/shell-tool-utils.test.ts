@@ -8,7 +8,10 @@ import {
   type ShellToolOutput,
 } from "../shell-tool-utils";
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
-import { describeCloudUnavailability } from "@/lib/ai/tools/utils/cloud-unavailability-message";
+import {
+  CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
+  describeCloudUnavailability,
+} from "@/lib/ai/tools/utils/cloud-unavailability-message";
 import type { SidebarTerminal } from "@/types";
 
 describe("terminal shell tool display helpers", () => {
@@ -234,6 +237,10 @@ describe("terminal shell tool display helpers", () => {
       "Your cloud workspace needs recovery before it can be used, so cloud tools are unavailable for the rest of this request. Your workspace is preserved.",
     ],
     [
+      CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
+      "Your cloud workspace could not resume from its saved state and needs recovery before it can be used. Files already saved to its disk are preserved.",
+    ],
+    [
       "Sandbox recreation failed. The sandbox environment is not responding. Another attempt may be made but the sandbox will be marked unavailable after repeated failures.",
       "Sandbox recreation failed. The sandbox environment is not responding.",
     ],
@@ -421,4 +428,34 @@ describe("terminal display text source", () => {
       expect(produced(part)).toEqual({ live, handler });
     },
   );
+
+  it("uses full sessionSnapshot instead of partial streamed delta when completed PTY omits rawSnapshot", () => {
+    const executing = computeShellTerminalBlock({
+      isShellTool: true,
+      shellInput: { action: "wait", session: "s1" },
+      shellOutput: undefined,
+      isExecuting: true,
+      hasResult: false,
+      streamingOutput: "NEW\n",
+      toolCallId: "wait-1",
+    });
+    expect(executing.sidebarContent?.rawBytes).toBe("NEW\n");
+
+    const completed = computeShellTerminalBlock({
+      isShellTool: true,
+      shellInput: { action: "wait", session: "s1" },
+      shellOutput: {
+        result: {
+          output: "NEW\n",
+          sessionSnapshot: "OLD\nNEW",
+        },
+      },
+      isExecuting: false,
+      hasResult: true,
+      streamingOutput: "NEW\n",
+      toolCallId: "wait-1",
+    });
+    expect(completed.sidebarContent?.output).toBe("OLD\nNEW");
+    expect(completed.sidebarContent?.rawBytes).toBeUndefined();
+  });
 });

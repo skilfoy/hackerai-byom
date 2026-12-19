@@ -97,9 +97,12 @@ import {
   normalizeSandboxPlatform,
   getSandboxFileName,
 } from "./platform-utils";
-import type { ConnectionInfo } from "./sandbox-types";
+import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
+  desktopUploadConnectEvidence,
+  desktopUploadEvidence,
+  type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
 import { validateDownloadUrl } from "./path-validation";
@@ -119,8 +122,14 @@ import {
   hasUnknownExecutionOutcome,
   isLocalCommandRelayUnsubscribedError,
   markDesktopStopUnconfirmed,
+  markWindowsPathConversionError,
+  markWindowsProjectFolderError,
 } from "./local-sandbox-errors";
-import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
+import {
+  STOP_UNCONFIRMED_MESSAGE,
+  classifyNativeInvocationRejectionMessage,
+  type DesktopInvocationSpawnOsCodeHint,
+} from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { classifyNativeTerminalError } from "@/lib/analytics/desktop-terminal-error-diagnostics";
 
 const VALID_MESSAGE_TYPES = new Set([
@@ -166,6 +175,24 @@ const SETUP_COMMAND_MAX_ATTEMPTS = 2;
 const SETUP_COMMAND_RETRY_DELAY_MS = 500;
 const COMMAND_CANCEL_ACK_TIMEOUT_MS = 5000;
 const COMMAND_CANCEL_RETRY_MS = 1500;
+const COMMAND_CANCEL_TERMINAL_ACK_TIMEOUT_MS = 1000;
+const IGNORE_CLIENT_ERROR = () => {};
+
+function disposeCentrifugeClient(client: Centrifuge): void {
+  try {
+    client.disconnect();
+  } catch {
+    // Ignore errors during disconnect.
+  }
+  try {
+    client.removeAllListeners();
+    // Retain a zero-closure error listener so a late async transport error
+    // emitted after disconnect cannot throw an uncaught EventEmitter error.
+    client.on("error", IGNORE_CLIENT_ERROR);
+  } catch {
+    // Ignore errors during listener cleanup.
+  }
+}
 const TRANSIENT_COMMAND_TIMEOUT_ERROR_PATTERN =
   /\b(?:deadline_exceeded|operation timed out:.*\btimeoutMs\b|exceeding ['"]?timeoutMs['"]?|Command timeout after \d+ms)\b/i;
 
@@ -195,6 +222,9 @@ type NativePathStderrFamily =
   | "shell_no_such_file"
   | "unknown";
 
+const NATIVE_PATH_SHELL_REPORT =
+  /^(?:\/(?:usr\/)?bin\/)?bash(?:\.exe)?: (?:line \d{1,8}: )?\/usr\/bin\/cygpath: (command not found|No such file or directory)$/;
+
 /**
  * Classify returned conversion stderr by a fixed leading text shape only. A
  * shape is not proof of its producer or cause, and no text is retained.
@@ -210,10 +240,7 @@ function nativePathStderrFamily(
   // MSYS2 cygpath.cc leads its own messages with its program name.
   if (/^cygpath(?:\.exe)?: /.test(line)) return "utility_name_prefix";
   if (exitCode === 127) {
-    const shellReport =
-      /^(?:\/(?:usr\/)?bin\/)?bash(?:\.exe)?: (?:line \d{1,8}: )?\/usr\/bin\/cygpath: (command not found|No such file or directory)$/.exec(
-        line,
-      );
+    const shellReport = NATIVE_PATH_SHELL_REPORT.exec(line);
     if (shellReport)
       return shellReport[1] === "command not found"
         ? "shell_command_not_found"
@@ -226,6 +253,26 @@ function nativePathStderrFamily(
   )
     return "runtime_fatal_shape";
   return "unknown";
+}
+
+// A startup warning can precede a shell report. Preserve the leading
+// family and never treat a truncated line as a complete report.
+function nativePathStderrFields(stderr: string, exitCode: number) {
+  const family = nativePathStderrFamily(stderr, exitCode);
+  if (exitCode !== 127 || family !== "unknown")
+    return { stderr_family: family };
+
+  const lines = stderr
+    .slice(0, NATIVE_PATH_STDERR_SCAN_CODE_UNITS)
+    .split(/\r?\n/);
+  if (stderr.length > NATIVE_PATH_STDERR_SCAN_CODE_UNITS) lines.pop();
+  const laterReport = lines.some(
+    (line, index) => index > 0 && NATIVE_PATH_SHELL_REPORT.test(line),
+  );
+  return {
+    stderr_family: family,
+    stderr_127_shape_v1: laterReport ? "later_shell_report" : "other",
+  };
 }
 
 type NativeReceiverErrorClass =
@@ -335,14 +382,40 @@ interface FileProbeSenderState {
   fileRequestId: string | null;
   dispatchEntered: boolean;
   publicationStarted: boolean;
+  startedAt?: number;
+  responseWaitStart?: "lt_1s" | "lt_2s" | "gte_2s";
+  responseWaitTransport?: "operation_channel" | "shared_connection";
   frozen: boolean;
+}
+
+function fileProbeTime(): number | undefined {
+  try {
+    const now = performance.now();
+    return Number.isFinite(now) ? now : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function noteFileProbe(
   probe: FileProbeSenderState | undefined,
   update: Partial<Omit<FileProbeSenderState, "frozen">>,
 ): void {
-  if (probe && !probe.frozen) Object.assign(probe, update);
+  if (!probe || probe.frozen) return;
+  if (
+    update.responseWaitTransport === "operation_channel" &&
+    probe.startedAt !== undefined
+  ) {
+    // How much of the shared three-second deadline elapsed before the sender
+    // began waiting for a reply? This says nothing about native execution.
+    const now = fileProbeTime();
+    if (now !== undefined && now >= probe.startedAt) {
+      const elapsed = now - probe.startedAt;
+      probe.responseWaitStart =
+        elapsed < 1000 ? "lt_1s" : elapsed < 2000 ? "lt_2s" : "gte_2s";
+    }
+  }
+  Object.assign(probe, update);
 }
 
 type HttpClient = "curl" | "wget" | "powershell";
@@ -448,9 +521,6 @@ function unreconciledCause(
       return "receiver_failed";
   }
 }
-
-const delay = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
 
 export const serializePromptText = (value: string): string =>
   JSON.stringify(value).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
@@ -588,6 +658,231 @@ function parseFileResponseMessage(data: unknown): FileResponseMessage | null {
   }
 }
 
+/** Server-internal caller of a command; never published to the host. */
+export type DesktopCommandOrigin =
+  "terminal_tool" | "file_tool_helper" | "sandbox_setup";
+
+/** Fixed labels only: compares the marker, never reads or stringifies it. */
+function desktopCommandOriginLabel(
+  origin: unknown,
+): DesktopCommandOrigin | "unattributed" {
+  return origin === "terminal_tool" ||
+    origin === "file_tool_helper" ||
+    origin === "sandbox_setup"
+    ? origin
+    : "unattributed";
+}
+
+function desktopErrorOriginEvent(message: string, cancelRequested: boolean) {
+  if (message === STOP_UNCONFIRMED_MESSAGE)
+    return "desktop_stop_unconfirmed_origin";
+  // Cancellation still wins settlement. Only the stop refusal is evidence
+  // about subsequent calls on this sandbox.
+  if (cancelRequested) return;
+  if (
+    NATIVE_RECEIVER_ERROR_CLASSES.get(message) ===
+    "authorization_send_unavailable"
+  )
+    return "desktop_authorization_error_origin";
+  if (classifyNativeTerminalError(message) === "native_command_timeout")
+    return "desktop_command_timeout_origin";
+}
+
+/** Worker-only markers for calls to toNativePath. Never sent to the host. */
+const PATH_CONVERSION_SOURCES = {
+  path_conversion_file_relay_probe: "file_relay_probe",
+  path_conversion_file_request_path: "file_request_path",
+  path_conversion_file_write_root: "file_write_root",
+  path_conversion_copy_source: "copy_source",
+  path_conversion_copy_destination: "copy_destination",
+  path_conversion_shell_path: "shell_path",
+  path_conversion_transfer_script: "transfer_script",
+} as const;
+
+/** Worker-only markers for a Desktop file request's own path, by operation. */
+const FILE_REQUEST_PATH_TYPES = {
+  path_conversion_file_stat_request_path: "file_stat",
+  path_conversion_file_read_request_path: "file_read",
+  path_conversion_file_write_request_path: "file_write",
+  path_conversion_file_append_request_path: "file_append",
+  path_conversion_file_remove_request_path: "file_remove",
+  path_conversion_file_list_request_path: "file_list",
+} as const satisfies Record<string, FileRequestInput["type"]>;
+
+type DesktopPathConversionProbe =
+  keyof typeof PATH_CONVERSION_SOURCES | keyof typeof FILE_REQUEST_PATH_TYPES;
+
+// Lexical hints for the Windows /tmp fallback in getSandboxArtifactDirectory.
+// Neither proof of the caller nor a filesystem or authorization decision.
+function desktopArtifactPath(path: string) {
+  if (
+    path === "/tmp/terminal_execution_records" ||
+    path.startsWith("/tmp/terminal_execution_records/")
+  )
+    return "execution_records";
+  if (
+    path === "/tmp/terminal_full_output" ||
+    path.startsWith("/tmp/terminal_full_output/")
+  )
+    return "full_output";
+  if (
+    path === "/tmp/agent-transcripts" ||
+    path.startsWith("/tmp/agent-transcripts/")
+  )
+    return "agent_transcripts";
+  return "other";
+}
+
+/** A diagnostic must not evaluate an accessor before path resolution. */
+function fileRequestPathProbe(
+  input: FileRequestInput,
+): DesktopPathConversionProbe {
+  try {
+    const type: unknown = Object.getOwnPropertyDescriptor(input, "type")?.value;
+    switch (type) {
+      case "file_stat":
+      case "file_read":
+      case "file_write":
+      case "file_append":
+      case "file_remove":
+      case "file_list":
+        return `path_conversion_${type}_request_path`;
+    }
+  } catch {
+    // Preserve the original conversion if the descriptor cannot be inspected.
+  }
+  return "path_conversion_file_request_path";
+}
+
+// The operation that needed a shell, before any path conversion could run.
+// These labels are not part of the per-probe sampling key.
+const SHELL_CALLERS = {
+  ...PATH_CONVERSION_SOURCES,
+  ...FILE_REQUEST_PATH_TYPES,
+  shell_context: "shell_context",
+  http_client: "http_client",
+  powershell: "powershell",
+  direct: "direct",
+} as const;
+
+// Keep the path local to toNativePath. The shell probe can fail before
+// cygpath runs, so carry only the same lexical hint as the conversion guard.
+const WRITE_SHELL_ARTIFACTS = {
+  write_execution_records: "execution_records",
+  write_full_output: "full_output",
+  write_agent_transcripts: "agent_transcripts",
+  write_other: "other",
+} as const;
+
+export type DesktopShellCaller =
+  keyof typeof SHELL_CALLERS | keyof typeof WRITE_SHELL_ARTIFACTS;
+
+function desktopShellCallerFields(caller: unknown) {
+  if (typeof caller !== "string") return;
+  if (Object.hasOwn(WRITE_SHELL_ARTIFACTS, caller)) {
+    return {
+      desktop_shell_caller_v1: "file_write",
+      desktop_artifact_path_v1:
+        WRITE_SHELL_ARTIFACTS[caller as keyof typeof WRITE_SHELL_ARTIFACTS],
+    };
+  }
+  if (Object.hasOwn(SHELL_CALLERS, caller)) {
+    return {
+      desktop_shell_caller_v1:
+        SHELL_CALLERS[caller as keyof typeof SHELL_CALLERS],
+    };
+  }
+}
+
+export type DesktopSetupProbe =
+  | DesktopPathConversionProbe
+  | "shell_detection"
+  | "path_conversion"
+  | "powershell_detection"
+  | "curl_capabilities"
+  | "curl_detection"
+  | "wget_detection"
+  | "wget_version";
+
+/** Only fixed labels. Never coerce an unrecognized marker or inspect the command. */
+function desktopSetupProbeFields(probe: unknown) {
+  if (
+    typeof probe === "string" &&
+    Object.hasOwn(PATH_CONVERSION_SOURCES, probe)
+  ) {
+    return {
+      desktop_setup_probe_v1: "path_conversion",
+      desktop_path_conversion_source_v1:
+        PATH_CONVERSION_SOURCES[probe as keyof typeof PATH_CONVERSION_SOURCES],
+    };
+  }
+  if (
+    typeof probe === "string" &&
+    Object.hasOwn(FILE_REQUEST_PATH_TYPES, probe)
+  ) {
+    return {
+      desktop_setup_probe_v1: "path_conversion",
+      desktop_path_conversion_source_v1: "file_request_path",
+      desktop_file_request_type_v1:
+        FILE_REQUEST_PATH_TYPES[probe as keyof typeof FILE_REQUEST_PATH_TYPES],
+    };
+  }
+  return {
+    desktop_setup_probe_v1:
+      probe === "shell_detection" ||
+      probe === "path_conversion" ||
+      probe === "powershell_detection" ||
+      probe === "curl_capabilities" ||
+      probe === "curl_detection" ||
+      probe === "wget_detection" ||
+      probe === "wget_version"
+        ? probe
+        : undefined,
+  };
+}
+
+// A returning host can only report retention for commands it was asked
+// about. Join to native settlements without adding IDs to the rejection.
+function reportUnreconciledSetup(
+  runId: string | undefined,
+  commandId: string,
+  setupProbe: DesktopSetupProbe | undefined,
+  namedInChallenge: boolean | undefined,
+) {
+  try {
+    if (
+      typeof namedInChallenge !== "boolean" ||
+      typeof runId !== "string" ||
+      !/^run_[a-z0-9]{20,40}$/.test(runId)
+    )
+      return;
+    const probe = desktopSetupProbeFields(setupProbe);
+    if (!probe.desktop_setup_probe_v1) return;
+    phLogger.info("desktop_setup_unreconciled", {
+      diagnostic_version: 1,
+      trigger_run_id: runId,
+      command_sha256: createHash("sha256").update(commandId).digest("hex"),
+      ...probe,
+      named_in_challenge: namedInChallenge,
+    });
+  } catch {
+    // Diagnostics must not interrupt reconciliation of other commands.
+  }
+}
+
+/** Fixed labels only; never the arbitrary status itself. */
+export type DeliveredExitCategory =
+  "exit_1" | "exit_2" | "exit_126" | "exit_127" | "other_nonzero";
+
+/** The upload command branch `uploadToUrl` built, named from its own
+ * selection only: platform, detected shell and HTTP client. */
+export type DesktopUploadExitRoute =
+  | "posix_curl"
+  | "windows_bash_curl"
+  | "windows_cmd_curl"
+  | "wget"
+  | "powershell";
+
 interface CommandResult {
   stdout: string;
   stderr: string;
@@ -631,7 +926,7 @@ export interface PublishedOperationRegistration {
 
 /** Output could not be recovered after the same Desktop session returned. */
 export const DESKTOP_OUTPUT_UNRECONCILED_MESSAGE =
-  "The Desktop connection was interrupted and its output could not be recovered after it reconnected";
+  "The connection to this computer was interrupted and its output could not be recovered after it reconnected";
 
 /**
  * Centrifugo-based sandbox that implements E2B-compatible interface.
@@ -655,10 +950,20 @@ export class CentrifugoSandbox extends EventEmitter {
        * stop-unconfirmed message. Never set from output or other hosts. */
       desktopStopUnconfirmed?: true;
       desktopNativeCommandTimedOut?: true;
+      retryOfNativeTimeout?: string;
+      /** Closed hint from this Desktop probe's error frame only, never stderr. */
+      desktopShellSpawnHint?: DesktopInvocationSpawnOsCodeHint | null;
     }
+  >();
+  private readonly reportedPathRetries = new Set<
+    "resolved" | "timed_out" | "rejected"
   >();
   private readonly reportedNativePathFailures =
     new Set<NativePathResolutionFailure>();
+  // Per sandbox, keyed by event and fixed caller and probe labels.
+  private readonly desktopErrorOriginCounts = new Map<string, number>();
+  // Diagnostic history only. This never controls admission or retries.
+  private observedDesktopStopRefusal = false;
   /** The owning run's live host readiness, checked before each publication. */
   private dispatchGate?: DesktopDispatchGate;
   /** Commands whose execution publication began and that have not settled. */
@@ -762,6 +1067,19 @@ export class CentrifugoSandbox extends EventEmitter {
     };
   }
 
+  /** Track an externally created Centrifugo client so sandbox.close() tears it down. */
+  registerActiveClient(client: Centrifuge): () => void {
+    if (!this.activeClients.includes(client)) {
+      this.activeClients.push(client);
+    }
+    return () => {
+      const idx = this.activeClients.indexOf(client);
+      if (idx !== -1) {
+        this.activeClients.splice(idx, 1);
+      }
+    };
+  }
+
   supportsPty(): boolean {
     return this.connectionInfo.capabilities?.pty !== false;
   }
@@ -791,6 +1109,7 @@ export class CentrifugoSandbox extends EventEmitter {
     const controller = new AbortController();
     // Dispatch begins with path resolution; the deadline covers every phase.
     const sender: FileProbeSenderState = {
+      startedAt: fileProbeTime(),
       phase: "path_resolution",
       fileRequestId: null,
       dispatchEntered: false,
@@ -851,6 +1170,12 @@ export class CentrifugoSandbox extends EventEmitter {
       receiverErrorClass === "authorized_ipc_denied"
         ? receiverDiagnostic?.nativeVersionLateLookup
         : undefined;
+    // Only beside the matched filesystem file_error: the closed class of the
+    // authorized native stat's own metadata error.
+    const receiverStatErrorKind =
+      failure === "native_error" && fileFailure === "filesystem"
+        ? receiverDiagnostic?.nativeStatErrorKind
+        : undefined;
     console.info(
       JSON.stringify({
         event: "desktop_file_capability_probe",
@@ -866,6 +1191,7 @@ export class CentrifugoSandbox extends EventEmitter {
         receiver_adapter: receiverDiagnostic?.adapter,
         receiver_native_version_lookup: receiverDiagnostic?.nativeVersionLookup,
         receiver_native_version_late_lookup: receiverLateLookup,
+        receiver_native_stat_error_kind: receiverStatErrorKind,
         // Overall-deadline failures only: where the sender was when it expired.
         ...(failure === "timeout" && {
           sender_phase_version: 1,
@@ -899,11 +1225,20 @@ export class CentrifugoSandbox extends EventEmitter {
               receiver_native_version_lookup:
                 receiverDiagnostic?.nativeVersionLookup,
               receiver_native_version_late_lookup: receiverLateLookup,
+              receiver_native_stat_error_kind: receiverStatErrorKind,
               ...(failure === "timeout" && {
                 sender_phase_version: 1,
                 sender_phase: sender.phase,
                 sender_dispatch_entered: sender.dispatchEntered,
                 sender_publication_started: sender.publicationStarted,
+                ...(sender.phase === "response_wait" &&
+                  sender.responseWaitTransport && {
+                    sender_response_wait_transport:
+                      sender.responseWaitTransport,
+                    ...(sender.responseWaitStart && {
+                      sender_response_wait_start_v1: sender.responseWaitStart,
+                    }),
+                  }),
                 // The sender did not see readiness. The request UUID digest
                 // lets operators join this to an exact receiver receipt.
                 ...(sender.phase === "operation_ready" &&
@@ -933,6 +1268,18 @@ export class CentrifugoSandbox extends EventEmitter {
 
   supportsOperationChannels(): boolean {
     return this.connectionInfo.capabilities?.operationChannels === true;
+  }
+
+  /**
+   * The host keeps a command's output until this receiver acknowledges it,
+   * so a relay drop replays output instead of losing it. Only on the
+   * command's own channel, and only for a host that can prove its session.
+   */
+  private retainsCommandOutput(): boolean {
+    return (
+      this.supportsOperationChannels() &&
+      hostRecoversSession(this.connectionInfo)
+    );
   }
 
   /** Selected connection mode for diagnostics, not the physical host OS. */
@@ -1068,13 +1415,19 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // leave a pending native mutation or an unhandled subscription callback.
     const nativePath = await this.toNativePath(
       this.resolveWorkingPath(input.path),
+      probe ? "path_conversion_file_relay_probe" : fileRequestPathProbe(input),
       signal,
       nativePaths,
     );
     const allowedRoot =
       this.workingDirectory &&
       (input.type === "file_write" || input.type === "file_append")
-        ? await this.toNativePath(this.workingDirectory, signal, nativePaths)
+        ? await this.toNativePath(
+            this.workingDirectory,
+            "path_conversion_file_write_root",
+            signal,
+            nativePaths,
+          )
         : undefined;
     signal?.throwIfAborted();
     const requestId = crypto.randomUUID();
@@ -1135,11 +1488,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // Ignore cleanup errors.
           }
         }
-        try {
-          client.disconnect();
-        } catch {
-          // Ignore disconnect errors.
-        }
+        disposeCentrifugeClient(client);
         const idx = this.activeClients.indexOf(client);
         if (idx !== -1) {
           this.activeClients.splice(idx, 1);
@@ -1330,7 +1679,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               });
               await subscription.publish(request);
             }
-            noteFileProbe(probe, { phase: "response_wait" });
+            // The isolated branch has observed readiness. The shared branch
+            // has completed its publish call and does not wait for readiness.
+            noteFileProbe(probe, {
+              phase: "response_wait",
+              responseWaitTransport: isolated
+                ? "operation_channel"
+                : "shared_connection",
+            });
           } catch (error) {
             if (
               isolated &&
@@ -1383,6 +1739,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       },
       /** Server-internal diagnostics only; never published to the host. */
       copyOwnerStage?: AttachmentLocalCopyOwnerStage,
+      /** Server-internal caller marker for the Desktop error-frame warning. */
+      commandOrigin?: DesktopCommandOrigin,
+      /** Server-internal setup call site; labeled only with `sandbox_setup`. */
+      setupProbe?: DesktopSetupProbe,
+      shellCaller?: DesktopShellCaller,
     ): Promise<{
       stdout: string;
       stderr: string;
@@ -1395,6 +1756,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           false,
         );
       }
+      // Concurrent commands can finish after a refusal even if they started before it.
+      const startedAfterStopRefusal = this.observedDesktopStopRefusal;
       const commandId = crypto.randomUUID();
       const timeout = opts?.timeoutMs ?? 30000;
       const isolated = this.supportsOperationChannels();
@@ -1410,13 +1773,17 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             this.connectionInfo.connectionId,
           );
 
-      // Desktop retains output across relay outages after native execution ends.
-      // Keep the receiver and its token alive for that bounded delivery window;
-      // this does not extend native execution or change CLI command deadlines.
+      // A host that retains output keeps it across relay outages after
+      // execution ends. Keep the receiver and its token alive for that bounded
+      // delivery window; this does not extend execution or change the
+      // deadlines of a host that does not retain output. Desktop keeps the
+      // window on a shared channel too, as before.
       const maxWaitTime =
         timeout +
         5000 +
-        (this.connectionInfo.isDesktop ? DESKTOP_COMMAND_DELIVERY_GRACE_MS : 0);
+        (this.connectionInfo.isDesktop || this.retainsCommandOutput()
+          ? DESKTOP_COMMAND_DELIVERY_GRACE_MS
+          : 0);
       const tokenExpSeconds = Math.ceil(maxWaitTime / 1000) + 30;
       const token = await generateCentrifugoToken(
         this.userId,
@@ -1468,6 +1835,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         let timeoutId: NodeJS.Timeout | undefined;
         let cancelAckTimeoutId: NodeJS.Timeout | undefined;
         let cancelRetryTimeoutId: NodeJS.Timeout | undefined;
+        let cancelTerminalAckTimeoutId: NodeJS.Timeout | undefined;
+        let cancelTerminalAckInFlight = false;
         let subscription: Subscription | undefined;
         let publishedCommand = false;
         let commandPublishInFlight = false;
@@ -1488,9 +1857,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         let terminalCursorPublished = false;
         let terminalReceivedDuringCancellation = false;
         let completeTerminal: (() => void) | undefined;
-        // Desktop retains this command's output only when it was requested.
-        const requestsAcknowledgedOutput =
-          isolated && this.connectionInfo.isDesktop === true;
+        // The host retains this command's output only when it was requested.
+        const requestsAcknowledgedOutput = this.retainsCommandOutput();
         const gate = this.dispatchGate;
         // Ends only readiness waits before publication starts; never a
         // published command, whose Stop goes to the host.
@@ -1587,11 +1955,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           resumeOutput: () => {
             void sendOutputCursor("command_output_resume", true);
           },
-          abandon: () => {
+          abandon: (namedInChallenge) => {
             if (settled) return;
             settled = true;
             cleanup("unreconciled");
             reject(new Error(DESKTOP_OUTPUT_UNRECONCILED_MESSAGE));
+            if (
+              commandOrigin === "sandbox_setup" &&
+              this.connectionInfo.isDesktop === true
+            )
+              reportUnreconciledSetup(
+                this.triggerRunId,
+                commandId,
+                setupProbe,
+                namedInChallenge,
+              );
           },
         };
         let registration: PublishedOperationRegistration | undefined;
@@ -1642,6 +2020,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
           clearTimeout(cancelRetryTimeoutId);
           cancelRetryTimeoutId = undefined;
+          if (cancelTerminalAckTimeoutId) {
+            clearTimeout(cancelTerminalAckTimeoutId);
+            cancelTerminalAckTimeoutId = undefined;
+          }
           if (subscription) {
             try {
               subscription.unsubscribe();
@@ -1650,11 +2032,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               // Ignore errors during cleanup
             }
           }
-          try {
-            client.disconnect();
-          } catch {
-            // Ignore errors during disconnect
-          }
+          disposeCentrifugeClient(client);
           const idx = this.activeClients.indexOf(client);
           if (idx !== -1) {
             this.activeClients.splice(idx, 1);
@@ -1819,7 +2197,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         subscription = client.newSubscription(channel);
 
         subscription.on("publication", (ctx) => {
-          if (ctx.data?.type === "operation_ready") return;
+          const data = ctx.data;
+          if (data?.type === "operation_ready") {
+            diagnostics.operationReady(data);
+            return;
+          }
           if (settled) return;
 
           const payloadBytes = estimateRelayPayloadBytes(ctx.data);
@@ -1861,8 +2243,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           if (
             message.type !== "command_cancel_result" &&
             message.outputProtocol === "ack-v1" &&
-            isolated &&
-            this.connectionInfo.isDesktop
+            requestsAcknowledgedOutput
           )
             acknowledgedOutput = true;
           const sequence = "sequence" in message ? message.sequence : undefined;
@@ -1998,9 +2379,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               if (!cancelRequested) break;
               diagnostics.cancelResult(message.canceled);
               if (terminalReceivedDuringCancellation && acknowledgedOutput) {
-                // A cancel reply does not acknowledge the sequenced terminal.
-                // Preserve receiver ownership until its ACK or the existing deadline.
+                if (cancelTerminalAckInFlight) break;
                 if (!message.canceled) {
+                  // A cancel reply does not acknowledge the sequenced terminal.
+                  // Preserve receiver ownership until its ACK or the existing deadline.
                   completeTerminal = () => {
                     const reason =
                       "Local command cancellation was not confirmed.";
@@ -2011,6 +2393,37 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                       reject(new Error(reason));
                     }
                   };
+                } else {
+                  // The host confirmed cancellation and calls stream.cancel() right
+                  // after publishing command_cancel_result, so no further terminal
+                  // replays will arrive. Clear the 5s cancel timeout, attempt one
+                  // bounded best-effort ACK, and resolve canceled even if that ACK
+                  // fails or hangs.
+                  cancelTerminalAckInFlight = true;
+                  clearTimeout(cancelRetryTimeoutId);
+                  cancelRetryTimeoutId = undefined;
+                  if (cancelAckTimeoutId) {
+                    clearTimeout(cancelAckTimeoutId);
+                    cancelAckTimeoutId = undefined;
+                  }
+                  clearTimeout(acknowledgementTimer);
+                  acknowledgementTimer = undefined;
+                  completeTerminal = resolveCanceled;
+                  void Promise.race([
+                    sendOutputCursor("command_output_ack"),
+                    new Promise<void>((resolveAckTimeout) => {
+                      cancelTerminalAckTimeoutId = setTimeout(
+                        resolveAckTimeout,
+                        COMMAND_CANCEL_TERMINAL_ACK_TIMEOUT_MS,
+                      );
+                    }),
+                  ]).finally(() => {
+                    if (cancelTerminalAckTimeoutId) {
+                      clearTimeout(cancelTerminalAckTimeoutId);
+                      cancelTerminalAckTimeoutId = undefined;
+                    }
+                    resolveCanceled();
+                  });
                 }
                 break;
               }
@@ -2023,13 +2436,74 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
               break;
             case "error":
+              const desktopFields =
+                this.connectionInfo.isDesktop === true
+                  ? {
+                      desktop_command_origin_v1:
+                        desktopCommandOriginLabel(commandOrigin),
+                      ...(commandOrigin === "sandbox_setup" &&
+                        desktopSetupProbeFields(setupProbe)),
+                    }
+                  : undefined;
+              if (!cancelRequested) {
+                console.warn(
+                  "[local-command]",
+                  JSON.stringify({
+                    event: "local_command_error_received",
+                    service: "web",
+                    command_id: commandId,
+                    connection_id: this.connectionInfo.connectionId,
+                    stdout_length: stdout.length,
+                    stderr_length: stderr.length,
+                    message: message.message,
+                    ...desktopFields,
+                  }),
+                );
+              }
+              if (terminalReceived) break;
+              terminalReceived = true;
+              diagnostics.terminal(message.type);
+              // Long runs can exhaust the worker trace before a burst starts.
+              // Sample the first failure and repeats per caller for exact joins
+              // to Desktop settlements, without forwarding the error text.
+              const originEvent =
+                desktopFields &&
+                desktopErrorOriginEvent(message.message, cancelRequested);
+              if (originEvent) {
+                const stopRefusal =
+                  originEvent === "desktop_stop_unconfirmed_origin";
+                if (stopRefusal) this.observedDesktopStopRefusal = true;
+                try {
+                  const key = JSON.stringify([originEvent, desktopFields]);
+                  const occurrence =
+                    (this.desktopErrorOriginCounts.get(key) ?? 0) + 1;
+                  if (occurrence <= 32)
+                    this.desktopErrorOriginCounts.set(key, occurrence);
+                  if (
+                    occurrence === 1 ||
+                    occurrence === 8 ||
+                    occurrence === 32
+                  ) {
+                    phLogger.info(originEvent, {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence,
+                      ...(stopRefusal && {
+                        started_after_stop_refusal_v1: startedAfterStopRefusal,
+                        ...(commandOrigin === "sandbox_setup" &&
+                          setupProbe === "shell_detection" &&
+                          desktopShellCallerFields(shellCaller)),
+                      }),
+                      ...desktopFields,
+                    });
+                  }
+                } catch {
+                  // A diagnostic failure must not prevent delivery or the terminal ACK.
+                }
+              }
               if (cancelRequested) {
                 // A terminal can race the cancel result (including native Stop).
                 // Retain the receiver for its sequenced ACK just as on completion.
-                if (!terminalReceived) {
-                  terminalReceived = true;
-                  diagnostics.terminal(message.type);
-                }
                 terminalReceivedDuringCancellation = true;
                 completeTerminal = resolveCanceled;
                 if (acknowledgedOutput && sequence !== undefined)
@@ -2037,21 +2511,6 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 else resolveCanceled();
                 break;
               }
-              console.warn(
-                "[local-command]",
-                JSON.stringify({
-                  event: "local_command_error_received",
-                  service: "web",
-                  command_id: commandId,
-                  connection_id: this.connectionInfo.connectionId,
-                  stdout_length: stdout.length,
-                  stderr_length: stderr.length,
-                  message: message.message,
-                }),
-              );
-              if (terminalReceived) break;
-              terminalReceived = true;
-              diagnostics.terminal(message.type);
               completeTerminal = () => {
                 if (settled) return;
                 settled = true;
@@ -2082,6 +2541,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                       ),
                     }),
                   },
+                  ...(desktopFields &&
+                    commandOrigin === "sandbox_setup" &&
+                    setupProbe === "shell_detection" && {
+                      desktopShellSpawnHint:
+                        classifyNativeInvocationRejectionMessage(
+                          message.message,
+                        ).spawnOsCodeHint,
+                    }),
                   ...(this.connectionInfo.isDesktop === true &&
                     terminalCursorPublished &&
                     classifyNativeTerminalError(message.message) ===
@@ -2223,7 +2690,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               chatId: this.chatId,
               triggerRunId: this.triggerRunId,
               targetConnectionId: this.connectionInfo.connectionId,
-              ...(isolated && this.connectionInfo.isDesktop
+              ...(requestsAcknowledgedOutput
                 ? { outputProtocol: "ack-v1" as const }
                 : {}),
             };
@@ -2489,6 +2956,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   /** Resolve POSIX mount paths using the same Windows shell that created them. */
   private async toNativePath(
     path: string,
+    /** Names this call site on a Desktop error-frame warning. */
+    setupProbe: DesktopPathConversionProbe,
     signal?: AbortSignal,
     nativePaths?: Map<string, string>,
     copyRole?: LocalCopyRole,
@@ -2498,7 +2967,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (
       path.startsWith("/") &&
       !path.startsWith("//") &&
-      (await this.detectShell(signal, copyRole)) === "bash"
+      (await this.detectShell(
+        signal,
+        copyRole,
+        undefined,
+        setupProbe === "path_conversion_file_write_request_path"
+          ? `write_${desktopArtifactPath(path)}`
+          : setupProbe,
+      )) === "bash"
     ) {
       const cached = nativePaths?.get(path);
       if (cached !== undefined) return cached;
@@ -2507,17 +2983,41 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       const result = await this.runSetupCommand(
         `/usr/bin/cygpath -w -- ${CentrifugoSandbox.escapePath(path)}`,
         {
+          setupProbe,
           signal,
           copyOwnerStage: copyRole && `${copyRole}_native_path_conversion`,
           retryReturnedNativeTimeout: true,
         },
       );
       const resolved = result.stdout.replace(/\r?\n$/, "");
-      if (
+      const rejected =
         result.exitCode !== 0 ||
         /[\r\n\0]/.test(resolved) ||
-        !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(resolved)
-      ) {
+        !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(resolved);
+      const receipt = this.commandReceipts.get(result);
+      if (receipt?.retryOfNativeTimeout) {
+        // Sample once per outcome per sandbox, only after the path guard.
+        // A resolved path says nothing about the subsequent file operation.
+        const outcome = receipt.desktopNativeCommandTimedOut
+          ? "timed_out"
+          : rejected
+            ? "rejected"
+            : "resolved";
+        if (!this.reportedPathRetries.has(outcome)) {
+          this.reportedPathRetries.add(outcome);
+          try {
+            phLogger.info("windows_native_path_timeout_retry", {
+              diagnostic_version: 1,
+              first_command_id: receipt.retryOfNativeTimeout,
+              command_id: receipt.commandId,
+              outcome,
+            });
+          } catch {
+            // Diagnostics must not change path resolution.
+          }
+        }
+      }
+      if (rejected) {
         // Never guess another file location when conversion fails.
         let failure: NativePathResolutionFailure;
         if (result.exitCode !== 0) {
@@ -2538,7 +3038,6 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         }
         // Link the actual guard to existing command receipts, not the metric
         // exporter's run context. Each sandbox emits at most one per reason.
-        const receipt = this.commandReceipts.get(result);
         let receiverMode: NativePathReceiverMode | undefined;
         try {
           receiverMode = this.receiverMode();
@@ -2551,6 +3050,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             phLogger.info("windows_native_path_resolution_failed", {
               diagnostic_version: 1,
               diagnostic_scope: "first_reason_per_sandbox",
+              ...((receiverMode === "desktop_isolated" ||
+                receiverMode === "desktop_shared") &&
+                receipt?.terminal.type === "error" &&
+                Object.hasOwn(FILE_REQUEST_PATH_TYPES, setupProbe) && {
+                  desktop_artifact_path_v1: desktopArtifactPath(path),
+                }),
               receiver_mode: receiverMode,
               reason: failure,
               trigger_run_id: this.triggerRunId,
@@ -2570,10 +3075,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   result.exitCode <= 255
                     ? result.exitCode
                     : "other",
-                stderr_family: nativePathStderrFamily(
-                  result.stderr,
-                  result.exitCode,
-                ),
+                ...nativePathStderrFields(result.stderr, result.exitCode),
               }),
               ...(failure === "non_absolute_output" && {
                 stdout_shape_version: 1,
@@ -2595,6 +3097,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
             : undefined,
         );
+        if (
+          result.exitCode === 127 &&
+          receipt?.terminal.type === "exit" &&
+          this.connectionInfo.isDesktop === true &&
+          normalizeSandboxPlatform(
+            this.connectionInfo.osInfo?.platform ?? "",
+          ) === "win32"
+        ) {
+          markWindowsPathConversionError(resolutionError);
+        }
         throw receipt?.desktopStopUnconfirmed
           ? markDesktopStopUnconfirmed(resolutionError)
           : resolutionError;
@@ -2654,6 +3166,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     copyRole?: LocalCopyRole,
     /** Caller-owned; receives only this call's own probe failure outcome. */
     observation?: AttachmentDownloadShellContextObservation,
+    caller: DesktopShellCaller = "direct",
   ): Promise<"bash" | "cmd"> {
     signal?.throwIfAborted();
     if (this.shellKind) return this.shellKind;
@@ -2668,6 +3181,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     let probe: CommandResult;
     try {
       probe = await this.runSetupCommand("echo $BASH_VERSION", {
+        setupProbe: "shell_detection",
+        shellCaller: caller,
         signal,
         displayName: "",
         copyOwnerStage: copyRole && "shell_detection",
@@ -2680,6 +3195,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       throw error;
     }
     if (probe.exitCode !== 0) {
+      const failure = this.persistenceErrorForCommand(
+        "Failed to detect local shell",
+        probe,
+      );
       if (observation) {
         observation.detectShellResult =
           probe.exitCode === -1
@@ -2693,6 +3212,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           this.connectionInfo.isDesktop === true &&
           receipt?.terminal.type === "error"
         ) {
+          const windowsReported =
+            normalizeSandboxPlatform(declaredPlatform ?? "") === "win32";
+          if (
+            receipt.desktopShellSpawnHint === "code_267" &&
+            this.workingDirectory &&
+            windowsReported
+          ) {
+            markWindowsProjectFolderError(failure);
+          }
           try {
             // Join only the exact probe receipt to existing native ACKs.
             // Keep the identifier out of the attachment error and its metadata.
@@ -2701,16 +3229,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               service: this.getRelayTrafficSource(),
               trigger_run_id: this.triggerRunId,
               command_id: receipt.commandId,
+              // Shell detection uses the default cwd. An OS code alone
+              // cannot tell us if a project folder was supplied or exists.
+              ...(receipt.desktopShellSpawnHint && {
+                shell_spawn_os_code_v1: receipt.desktopShellSpawnHint,
+                shell_spawn_cwd_supplied_v1:
+                  typeof this.workingDirectory === "string",
+                shell_spawn_windows_reported_v1: windowsReported,
+              }),
             });
           } catch {
             // Correlation logging must not change the attachment failure.
           }
         }
       }
-      throw this.persistenceErrorForCommand(
-        "Failed to detect local shell",
-        probe,
-      );
+      throw failure;
     }
     this.shellKind = probe.stdout.trim() === "$BASH_VERSION" ? "cmd" : "bash";
     return this.shellKind;
@@ -2719,6 +3252,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   private async runSetupCommand(
     command: string,
     options: {
+      /** Required: names this call site on a Desktop error-frame warning. */
+      setupProbe: DesktopSetupProbe;
+      shellCaller?: DesktopShellCaller;
       displayName?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
@@ -2726,8 +3262,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       copyOwnerStage?: AttachmentLocalCopyOwnerStage;
       /** The Windows path conversion only reads the shell mount mapping. */
       retryReturnedNativeTimeout?: boolean;
-    } = {},
+    },
   ): Promise<CommandResult> {
+    let nativeTimeoutCommandId: string | undefined;
     for (let attempt = 1; attempt <= SETUP_COMMAND_MAX_ATTEMPTS; attempt++) {
       try {
         const result = await runAttachmentCommand(
@@ -2739,14 +3276,22 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             displayName: options.displayName ?? "",
           },
           options.copyOwnerStage,
+          "sandbox_setup",
+          options.setupProbe,
+          options.shellCaller,
         );
         options.signal?.throwIfAborted();
+        const receipt = this.commandReceipts.get(result);
+        if (nativeTimeoutCommandId && receipt) {
+          receipt.retryOfNativeTimeout = nativeTimeoutCommandId;
+        }
         if (
           attempt === SETUP_COMMAND_MAX_ATTEMPTS ||
           !options.retryReturnedNativeTimeout ||
-          !this.commandReceipts.get(result)?.desktopNativeCommandTimedOut
+          !receipt?.desktopNativeCommandTimedOut
         )
           return result;
+        nativeTimeoutCommandId = receipt.commandId;
         // A new invocation still goes through Desktop’s stop fence.
         console.warn(
           "[centrifugo-setup] Windows path conversion timed out, retrying once",
@@ -2795,12 +3340,22 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     escapeValue: (value: string) => string;
   }> {
     if (observation) observation.stage = "detect_shell";
-    const shell = await this.detectShell(signal, copyRole, observation);
+    const shell = await this.detectShell(
+      signal,
+      copyRole,
+      observation,
+      "shell_context",
+    );
     signal?.throwIfAborted();
     const useBash = shell === "bash";
     if (observation) observation.stage = "native_path_conversion";
     const nativePath = await this.toNativePath(
       this.resolveWorkingPath(rawPath),
+      copyRole === "source"
+        ? "path_conversion_copy_source"
+        : copyRole === "destination"
+          ? "path_conversion_copy_destination"
+          : "path_conversion_shell_path",
       signal,
       undefined,
       copyRole,
@@ -2853,6 +3408,24 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
    * stop-unconfirmed `error` frame. Copies, output and other hosts are false. */
   isDesktopStopUnconfirmedResult(result: CommandResult): boolean {
     return this.commandReceipts.get(result)?.desktopStopUnconfirmed === true;
+  }
+
+  /** Closed exit label for this relay's own `result` only when it was settled
+   * by a delivered `exit` frame with a positive status. Copies, canceled
+   * results, `error` frames, success and invalid statuses are undefined. */
+  deliveredExitCategory(
+    result: CommandResult,
+  ): DeliveredExitCategory | undefined {
+    if (this.commandReceipts.get(result)?.terminal.type !== "exit")
+      return undefined;
+    const { exitCode } = result;
+    if (!Number.isSafeInteger(exitCode) || exitCode <= 0) return undefined;
+    return exitCode === 1 ||
+      exitCode === 2 ||
+      exitCode === 126 ||
+      exitCode === 127
+      ? `exit_${exitCode}`
+      : "other_nonzero";
   }
 
   private persistenceErrorForCommand(message: string, result: CommandResult) {
@@ -2940,7 +3513,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (this.powerShellExecutable) return this.powerShellExecutable;
     // Cache only verified results: an in-flight probe belongs to its caller,
     // so Stop cannot cancel another transfer sharing this sandbox.
-    const shell = await this.detectShell(signal);
+    const shell = await this.detectShell(
+      signal,
+      undefined,
+      undefined,
+      "powershell",
+    );
     // Resolve on the selected computer, never against the worker's PATH.
     const candidates =
       shell === "bash"
@@ -2957,7 +3535,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     for (const executable of candidates) {
       const result = await this.runSetupCommand(
         `${executable} -NoLogo -NoProfile -NonInteractive -Command "Write-Output 'hackerai-powershell-ready'"`,
-        { displayName: "", timeoutMs: 5_000, signal },
+        {
+          setupProbe: "powershell_detection",
+          displayName: "",
+          timeoutMs: 5_000,
+          signal,
+        },
       );
       signal?.throwIfAborted();
       this.throwIfAttachmentProbeStopUnconfirmed(result);
@@ -3052,6 +3635,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (this.curlCaps) return this.curlCaps;
     try {
       const probe = await this.runSetupCommand("curl --help all 2>&1", {
+        setupProbe: "curl_capabilities",
         signal,
         displayName: "",
       });
@@ -3105,10 +3689,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // installations can omit it. Probe with syntax matching the selected
     // shell, then fall back to Windows PowerShell's HTTP client.
     if (this.isWindows()) {
-      const shell = await this.detectShell(signal);
+      const shell = await this.detectShell(
+        signal,
+        undefined,
+        undefined,
+        "http_client",
+      );
       const curlCheck = await this.runSetupCommand(
         shell === "bash" ? "command -v curl || true" : "where curl 2>nul",
-        { displayName: "", signal },
+        { setupProbe: "curl_detection", displayName: "", signal },
       );
       this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
       if (
@@ -3123,9 +3712,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
 
     const curlCheck = await this.runSetupCommand("command -v curl || true", {
+      setupProbe: "curl_detection",
       displayName: "",
       signal,
     });
+    this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
     const curlPath = curlCheck.stdout.trim().split(/\s+/)[0] ?? "";
     // Strict Snap packages use a private /tmp mount namespace. A shell probe
     // can report the destination writable while Snap curl still cannot open
@@ -3135,9 +3726,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
 
     const wgetCheck = await this.runSetupCommand("command -v wget || true", {
+      setupProbe: "wget_detection",
       displayName: "",
       signal,
     });
+    this.throwIfAttachmentProbeStopUnconfirmed(wgetCheck);
     if (wgetCheck.stdout.includes("wget")) {
       if (curlPath.endsWith("/snap/bin/curl")) {
         this.snapCurlFallbackSelected = true;
@@ -3217,6 +3810,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       : `/tmp/${scriptName}`;
     const nativeScriptPath = await this.toNativePath(
       this.resolveWorkingPath(scriptPath),
+      "path_conversion_transfer_script",
       signal,
     );
     try {
@@ -3257,6 +3851,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       range?: [number, number];
       maxFullBytes?: number;
       maxResultBytes?: number;
+      signal?: AbortSignal;
+      timeoutMs?: number;
     } = {},
   ): Promise<FileReadResultMessage> {
     return this.runFileRequest<FileReadResultMessage>(
@@ -3272,7 +3868,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           : {}),
       },
       new Set(["file_read_result"]),
-      120000,
+      options.timeoutMs ?? 120000,
+      options.signal,
     );
   }
 
@@ -3434,6 +4031,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         range?: [number, number];
         maxFullBytes?: number;
         maxResultBytes?: number;
+        signal?: AbortSignal;
+        timeoutMs?: number;
       },
     ): Promise<FileReadResultMessage> => {
       return this.readNativeTextFile(rawPath, options);
@@ -4015,8 +4614,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             const commandReceipt = this.commandReceipts.get(result);
             const runId = this.triggerRunId;
             if (
-              commandReceipt?.desktopNativeCommandTimedOut &&
-              this.isWindows() &&
+              this.connectionInfo.isDesktop === true &&
+              commandReceipt?.terminal.type === "error" &&
               typeof runId === "string" &&
               /^run_[a-z0-9]{20,40}$/.test(runId) &&
               /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
@@ -4026,17 +4625,37 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               try {
                 // Join this exact command to native ACKs by digest only.
                 // Keep it out of the attachment error and its metadata.
-                phLogger.info(
-                  "windows_attachment_download_native_timeout_receipt",
-                  {
-                    diagnostic_version: 1,
-                    trigger_run_id: runId,
-                    command_sha256: createHash("sha256")
-                      .update(commandReceipt.commandId)
-                      .digest("hex"),
-                    http_client: httpClient,
-                  },
-                );
+                const receipt = {
+                  diagnostic_version: 1,
+                  trigger_run_id: runId,
+                  command_sha256: createHash("sha256")
+                    .update(commandReceipt.commandId)
+                    .digest("hex"),
+                  http_client: httpClient,
+                };
+                if (
+                  commandReceipt.desktopNativeCommandTimedOut &&
+                  this.isWindows()
+                ) {
+                  phLogger.info(
+                    "windows_attachment_download_native_timeout_receipt",
+                    receipt,
+                  );
+                } else {
+                  // This command inherits the sandbox cwd. Presence does
+                  // not establish whether the directory exists on Desktop.
+                  phLogger.info(
+                    "desktop_attachment_download_terminal_error_receipt",
+                    {
+                      ...receipt,
+                      cwd_supplied_v1:
+                        typeof this.workingDirectory === "string",
+                      acknowledged_output: commandReceipt.acknowledgedOutput,
+                      terminal_ack_published:
+                        commandReceipt.terminalAckPublished,
+                    },
+                  );
+                }
               } catch {
                 // Correlation logging must not change the download failure.
               }
@@ -4085,6 +4704,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       uploadUrl: string,
       contentType: string,
       signedContentLength?: number,
+      /** Server-only, per call: told the selected route once, only when this
+       * call's own Desktop result was settled by a delivered exit 0. */
+      onDesktopDeliveredExit0?: (
+        route: DesktopUploadExitRoute,
+        http?: DesktopUploadHttp,
+        responseBytesObserved?: boolean,
+      ) => void,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
         await this.shellContext(rawPath);
@@ -4092,6 +4718,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
       if (httpClient === "wget") {
         const versionCheck = await this.runSetupCommand("wget 2>&1 | head -1", {
+          setupProbe: "wget_version",
           displayName: "",
         });
         if (versionCheck.stdout.toLowerCase().includes("busybox")) {
@@ -4128,19 +4755,30 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           : "";
 
       let command: string;
+      let route: DesktopUploadExitRoute;
       let cleanupPowerShellScript: (() => Promise<void>) | undefined;
       if (httpClient === "curl") {
+        const windows = this.isWindows();
+        route = !windows
+          ? "posix_curl"
+          : useBash
+            ? "windows_bash_curl"
+            : "windows_cmd_curl";
         command =
-          this.isWindows() && !useBash
+          windows && !useBash
             ? `curl ${curlUploadFlags} -X PUT -H ${escapedContentType} --data-binary @${escapedPath} ${escapedUrl}`
             : buildPosixCurlUploadCommand(uploadPath, uploadUrl, contentType, {
                 sslNoRevoke:
                   this.isWindows() && (await this.detectCurlCaps()).sslNoRevoke,
                 signedContentLength,
+                reportDesktopHttp:
+                  !windows && this.connectionInfo.isDesktop === true,
               });
       } else if (httpClient === "wget") {
+        route = "wget";
         command = `wget -q --method=PUT --header=${escapedContentType} --body-file=${escapedPath} -O - ${escapedUrl}`;
       } else {
+        route = "powershell";
         const powerShellScript = [
           "$ErrorActionPreference='Stop'",
           "$ProgressPreference='SilentlyContinue'",
@@ -4159,9 +4797,71 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           timeoutMs: 120000,
           displayName: `Uploading: ${fileName}`,
         });
+        if (
+          onDesktopDeliveredExit0 &&
+          result.exitCode === 0 &&
+          this.connectionInfo.isDesktop === true
+        ) {
+          try {
+            // Only this relay's own result settled by an `exit` frame.
+            if (this.commandReceipts.get(result)?.terminal.type === "exit") {
+              if (route === "posix_curl")
+                onDesktopDeliveredExit0(
+                  route,
+                  ...desktopUploadEvidence(result.stdout),
+                );
+              else onDesktopDeliveredExit0(route);
+            }
+          } catch {
+            // Optional diagnostics must not change the upload's outcome.
+          }
+        }
         if (result.exitCode !== 0) {
+          if (
+            result.exitCode === -1 &&
+            httpClient === "curl" &&
+            this.connectionInfo.isDesktop === true
+          ) {
+            const receipt = this.commandReceipts.get(result);
+            const runId = this.triggerRunId;
+            if (
+              receipt?.terminal.type === "error" &&
+              typeof runId === "string" &&
+              /^run_[a-z0-9]{20,40}$/.test(runId) &&
+              /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                receipt.commandId,
+              )
+            ) {
+              try {
+                // Join only this upload attempt. ACK publication does not
+                // prove delivery, and legacy timeouts have no ACK marker.
+                phLogger.info("desktop_curl_upload_terminal_error_receipt", {
+                  diagnostic_version: 1,
+                  trigger_run_id: runId,
+                  command_sha256: createHash("sha256")
+                    .update(receipt.commandId)
+                    .digest("hex"),
+                  cwd_supplied_v1: typeof this.workingDirectory === "string",
+                  acknowledged_output: receipt.acknowledgedOutput,
+                  terminal_ack_published: receipt.terminalAckPublished,
+                  native_timeout_ack_published:
+                    receipt.desktopNativeCommandTimedOut === true,
+                  stop_unconfirmed: receipt.desktopStopUnconfirmed === true,
+                });
+              } catch {
+                // Diagnostics must not change upload failure or fallback.
+              }
+            }
+          }
           // The thrown error retains the existing redacted message. Record the
           // command outcome separately without paths, signed URLs or output.
+          const curlFailure =
+            httpClient === "curl"
+              ? getUploadFailureDiagnostics(uploadUrl, result.stderr)
+              : undefined;
+          const desktopWindowsCurl =
+            this.connectionInfo.isDesktop === true &&
+            (route === "windows_cmd_curl" || route === "windows_bash_curl");
           console.warn(
             "[centrifugo-http]",
             JSON.stringify({
@@ -4170,8 +4870,17 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               sandbox_type: this.connectionInfo.isDesktop ? "desktop" : "local",
               platform: this.isWindows() ? "windows" : "posix",
               http_client: httpClient,
-              ...(httpClient === "curl"
-                ? getUploadFailureDiagnostics(uploadUrl, result.stderr)
+              ...curlFailure,
+              // cmd uses plain curl. Git Bash can report a storage code, but
+              // its compatibility fallback can also return a bare 403.
+              ...(desktopWindowsCurl &&
+                result.exitCode === 22 &&
+                curlFailure?.upload_reported_http_status === 403 &&
+                !curlFailure.upload_storage_diagnostic_present && {
+                  desktop_upload_exit_route_v1: route,
+                }),
+              ...(result.exitCode === 7 && desktopWindowsCurl
+                ? desktopUploadConnectEvidence(uploadUrl, result.stderr)
                 : {}),
               exit_code: Number.isSafeInteger(result.exitCode)
                 ? result.exitCode
@@ -4207,7 +4916,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             nativePath,
             uploadPath,
           ]);
-          throw Object.assign(
+          const uploadError = Object.assign(
             new Error(`Failed to upload file: ${safeStderr}`),
             {
               exitCode: Number.isSafeInteger(result.exitCode)
@@ -4215,6 +4924,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 : undefined,
             },
           );
+          if (this.isDesktopStopUnconfirmedResult(result))
+            markDesktopStopUnconfirmed(uploadError);
+          throw uploadError;
         }
       } finally {
         await cleanupPowerShellScript?.().catch(() => undefined);
@@ -4227,14 +4939,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   }
 
   async close(): Promise<void> {
-    for (const client of this.activeClients) {
-      try {
-        client.disconnect();
-      } catch {
-        // Ignore errors during cleanup
-      }
+    const clients = this.activeClients.splice(0);
+    for (const client of clients) {
+      disposeCentrifugeClient(client);
     }
-    this.activeClients = [];
     this.emit("close");
   }
 }

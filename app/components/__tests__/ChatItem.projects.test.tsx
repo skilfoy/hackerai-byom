@@ -19,6 +19,7 @@ import {
 import {
   DndContext,
   KeyboardSensor,
+  MouseSensor,
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
@@ -53,16 +54,21 @@ jest.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockRouterPush }),
   usePathname: () => mockPathname,
 }));
+const mockGlobalStateActions = () => ({
+  closeSidebar: jest.fn(),
+  setChatSidebarOpen: jest.fn(),
+  initializeNewChat: mockInitializeNewChat,
+  initializeChat: mockInitializeChat,
+  getChatNavigationRevision: () => mockChatNavigationRevision,
+  setOptimisticChatId: jest.fn(),
+});
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
-    closeSidebar: jest.fn(),
-    setChatSidebarOpen: jest.fn(),
-    initializeNewChat: mockInitializeNewChat,
-    initializeChat: mockInitializeChat,
-    getChatNavigationRevision: () => mockChatNavigationRevision,
+    ...mockGlobalStateActions(),
     optimisticChatId: null,
-    setOptimisticChatId: jest.fn(),
   }),
+  useGlobalStateActions: mockGlobalStateActions,
+  useOptimisticChatId: () => null,
 }));
 const mockUseIsMobile = jest.fn(() => false);
 jest.mock("@/hooks/use-mobile", () => ({
@@ -223,6 +229,10 @@ describe("ChatItem project actions", () => {
     const destinationItem = await screen.findByRole("menuitem", {
       name: "Acme target",
     });
+    expect(within(destinationItem).getByText("Acme target")).toHaveAttribute(
+      "dir",
+      "auto",
+    );
     expect(destinationItem.closest('[role="menu"]')).toHaveClass("z-[60]");
     expect(destinationItem).toHaveClass(
       "h-9",
@@ -478,6 +488,41 @@ describe("ChatItem project actions", () => {
     expect(screen.getByTestId("chat-item-chat-2")).not.toHaveClass("p-2");
   });
 
+  it.each(["dialog", "row"])(
+    "handles mouse drags starting in the %s",
+    async (source) => {
+      const onDragStart = jest.fn();
+      function Harness() {
+        const sensors = useSensors(
+          useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
+        );
+        return (
+          <DndContext sensors={sensors} onDragStart={onDragStart}>
+            <ChatItem id="chat-1" title="Target notes" />
+          </DndContext>
+        );
+      }
+      render(<Harness />);
+      const target =
+        source === "dialog"
+          ? await openRenameDialog(userEvent.setup())
+          : screen.getByText("Target notes");
+      // Flush the sensor's delayed document click listener cleanup before the next test.
+      jest.useFakeTimers();
+      try {
+        fireEvent.mouseDown(target, { button: 0, clientX: 10, clientY: 10 });
+        fireEvent.mouseMove(document, { clientX: 50, clientY: 10 });
+        fireEvent.mouseUp(document);
+      } finally {
+        act(() => {
+          jest.runOnlyPendingTimers();
+        });
+        jest.useRealTimers();
+      }
+      expect(onDragStart).toHaveBeenCalledTimes(source === "dialog" ? 0 : 1);
+    },
+  );
+
   it("keeps the entire task row clickable and removes the dedicated drag handle", () => {
     render(<ChatItem id="chat-1" title="Target notes" />);
 
@@ -571,6 +616,7 @@ describe("ChatItem project actions", () => {
     render(<ChatItem id="chat-1" title="Running task" isStreaming />);
 
     const streamingIcon = screen.getByTestId("chat-item-streaming-icon");
+    expect(streamingIcon).toHaveClass("motion-reduce:animate-none");
     expect(streamingIcon.parentElement).toHaveClass(
       "flex",
       "size-8",

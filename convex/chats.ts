@@ -9,14 +9,22 @@ import { deleteAgentSteersForChat } from "./lib/agentSteers";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
-import { deleteModelHistory } from "./modelHistory";
+import { deleteModelHistory } from "./lib/modelHistoryHelpers";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
+import { deleteFindingBountyReportsForChatBatch } from "./findingBountyReports";
 import { query, mutation, internalMutation } from "./lib/serviceFunctions";
 import type { MutationCtx } from "./lib/serviceFunctions";
 import type { Doc, Id } from "./_generated/dataModel";
-import { v, ConvexError, type Value } from "convex/values";
+import { v, ConvexError } from "convex/values";
+import {
+  getConvexErrorCode,
+  getConvexErrorData,
+  getErrorMessage,
+  getErrorName,
+} from "../lib/utils/convex-error-helpers";
 import { paginationOptsValidator } from "convex/server";
 import { internal } from "./_generated/api";
 import { fileCountAggregate } from "./fileAggregate";
@@ -33,16 +41,22 @@ import {
 import {
   parseEntitlements,
   resolveSubscriptionTier,
+  selfHostedPlan,
 } from "../lib/auth/entitlements";
 import { parseSandboxScopedAgentApprovalTargetPrefix } from "../types/agent";
 import { convexLogger } from "./lib/logger";
 import {
   CHAT_ACCESS_SUSPENDED_CODE,
   assertUserCanAccessChatHistory,
+  isUserBlockedFromChatHistory,
 } from "./lib/suspensionGuards";
 import { resolveBranchedFromTitle } from "./lib/branchedChatTitle";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { getSidebarChatAttention } from "./lib/sidebarChatAttention";
+import {
+  getSidebarChatAttention,
+  projectSidebarChat,
+  sidebarChatsPageValidator,
+} from "./lib/sidebarChatAttention";
 import { deleteScopeBatch } from "./lib/legacyEngagementScope";
 
 const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 10;
@@ -130,6 +144,14 @@ const activeAgentApprovalRequestValidator = v.object({
       ),
     }),
   ),
+  runPermissionMode: v.optional(
+    v.union(
+      v.literal("ask_approval"),
+      v.literal("auto_review"),
+      v.literal("full_access"),
+    ),
+  ),
+  isHostSafetyCheck: v.optional(v.boolean()),
 });
 
 const agentApprovalTargetGrantValidator = v.union(
@@ -154,27 +176,6 @@ const activeAgentResourceValidator = v.object({
 });
 
 const MAX_AGENT_APPROVAL_GRANTS_PER_CHAT = 100;
-
-const getErrorName = (error: unknown): string =>
-  error instanceof Error ? error.name : typeof error;
-
-const getErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
-const getConvexErrorData = (error: unknown): Value | undefined => {
-  if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : (data as Value);
-};
-
-const getConvexErrorCode = (data: Value | undefined): string | undefined => {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return undefined;
-  }
-
-  const code = (data as Record<string, unknown>).code;
-  return typeof code === "string" ? code : undefined;
-};
 
 function normalizeTelemetryCleanupBatchSize(batchSize?: number): number {
   if (!Number.isFinite(batchSize) || !batchSize) {
@@ -255,7 +256,6 @@ async function publishDeletionCancellation(ctx: MutationCtx, chatId: string) {
 }
 
 async function prepareChatForDeletion(ctx: MutationCtx, chat: Doc<"chats">) {
-  await deleteModelHistory(ctx, chat.id);
   if (
     chat.active_stream_id === undefined &&
     chat.active_trigger_run_id === undefined &&
@@ -263,6 +263,9 @@ async function prepareChatForDeletion(ctx: MutationCtx, chat: Doc<"chats">) {
     chat.active_agent_approval_request === undefined &&
     chat.canceled_at !== undefined
   ) {
+    // A stopped chat is fenced too, before any pass can end the transaction.
+    if (chat.deletion_started_at === undefined)
+      await ctx.db.patch(chat._id, { deletion_started_at: Date.now() });
     return;
   }
 
@@ -301,7 +304,7 @@ async function deleteMessageForChatDeletion(
     await ctx.db.delete(message.feedback_id);
   }
 
-  await ctx.db.delete(message._id);
+  await deleteLoadedDocument(ctx.db, "messages", message);
 }
 
 async function deleteFindingsForChatBatch(
@@ -413,22 +416,42 @@ async function deleteSubagentDataForChat(
   return false;
 }
 
-async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
-  await prepareChatForDeletion(ctx, chat);
+/**
+ * Delete the chat's own state rows: model history, goal, steers and queued
+ * messages. True when it deleted any row. The caller then ends the
+ * transaction, so the finding batches that follow, bug bounty reports first
+ * (rows can be near 1 MiB), always start in a transaction that has deleted
+ * nothing yet.
+ */
+async function deleteChatStateBatch(ctx: MutationCtx, chatId: string) {
+  const deletedHistory = await deleteModelHistory(ctx, chatId);
   const goal = await ctx.db
     .query("agent_goals")
-    .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
+    .withIndex("by_chatId", (q) => q.eq("chatId", chatId))
     .unique();
   if (goal) await ctx.db.delete(goal._id);
-  if (
-    (await deleteAgentSteersForChat(ctx, chat.id)) ||
-    (await deleteQueuedMessagesForChat(ctx, chat.id))
-  ) {
+  return (
+    (await deleteAgentSteersForChat(ctx, chatId)) ||
+    (await deleteQueuedMessagesForChat(ctx, chatId)) ||
+    deletedHistory ||
+    goal !== null
+  );
+}
+
+async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
+  await prepareChatForDeletion(ctx, chat);
+  if (await deleteChatStateBatch(ctx, chat.id)) {
     await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
     return;
   }
 
   if (
+    // First, in a transaction that has deleted nothing else.
+    (await deleteFindingBountyReportsForChatBatch(
+      ctx,
+      chat.user_id,
+      chat.id,
+    )) ||
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
@@ -510,20 +533,18 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
   }
 
   await prepareChatForDeletion(ctx, chat);
-  const goal = await ctx.db
-    .query("agent_goals")
-    .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
-    .unique();
-  if (goal) await ctx.db.delete(goal._id);
-  if (
-    (await deleteAgentSteersForChat(ctx, chat.id)) ||
-    (await deleteQueuedMessagesForChat(ctx, chat.id))
-  ) {
+  if (await deleteChatStateBatch(ctx, chat.id)) {
     await scheduleDeleteAllChatsBatch(ctx, userId);
     return true;
   }
 
   if (
+    // First, in a transaction that has deleted nothing else.
+    (await deleteFindingBountyReportsForChatBatch(
+      ctx,
+      chat.user_id,
+      chat.id,
+    )) ||
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
@@ -635,6 +656,7 @@ export const getChatByIdFromClient = query({
       sandbox_type: v.optional(v.string()),
       selected_model: v.optional(v.string()),
       project_id: v.optional(v.id("projects")),
+      saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     }),
     v.null(),
   ),
@@ -776,6 +798,7 @@ export const getChatById = query({
       sandbox_type: v.optional(v.string()),
       selected_model: v.optional(v.string()),
       project_id: v.optional(v.id("projects")),
+      saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     }),
     v.null(),
   ),
@@ -803,6 +826,133 @@ export const getChatById = query({
       return chatPublic;
     } catch (error) {
       console.error("Failed to get chat by id (backend):", error);
+      return null;
+    }
+  },
+});
+
+/**
+ * Backend: Lightweight chat status/ownership projection (~300-450 B vs 12-25 KB
+ * for full `getChatById`). Omits `todos`, `agent_approval_grants`, full approval
+ * command/rationale details, user-wait question arrays, `objective_checkpoint`,
+ * `next_actions`, and sidebar/UI metadata.
+ */
+export const getChatStatusForBackend = query({
+  args: { serviceKey: v.string(), id: v.string() },
+  returns: v.union(
+    v.object({
+      id: v.string(),
+      user_id: v.string(),
+      finish_reason: v.optional(v.string()),
+      last_run_finished_at: v.optional(v.number()),
+      active_stream_id: v.optional(v.string()),
+      active_trigger_run_id: v.optional(v.string()),
+      active_agent_approval_session_id: v.optional(v.string()),
+      active_agent_approval_pending: v.optional(v.boolean()),
+      active_agent_approval_request: v.optional(
+        v.object({
+          approvalId: v.string(),
+          toolCallId: v.string(),
+          sourceRunId: v.optional(v.string()),
+          sourceAgentId: v.optional(v.string()),
+        }),
+      ),
+      active_agent_user_wait: v.optional(
+        v.object({
+          runId: v.string(),
+          toolCallId: v.string(),
+          tokenId: v.string(),
+          status: v.union(v.literal("waiting"), v.literal("submitting")),
+        }),
+      ),
+      canceled_at: v.optional(v.number()),
+      deletion_started_at: v.optional(v.number()),
+      default_model_slug: v.optional(
+        v.union(v.literal("ask"), v.literal("agent"), v.literal("agent-long")),
+      ),
+    }),
+    v.null(),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+
+    try {
+      const chat = await ctx.db
+        .query("chats")
+        .withIndex("by_chat_id", (q) => q.eq("id", args.id))
+        .first();
+
+      if (!chat) return null;
+
+      return {
+        id: chat.id,
+        user_id: chat.user_id,
+        ...(chat.finish_reason !== undefined
+          ? { finish_reason: chat.finish_reason }
+          : {}),
+        ...(chat.last_run_finished_at !== undefined
+          ? { last_run_finished_at: chat.last_run_finished_at }
+          : {}),
+        ...(chat.active_stream_id !== undefined
+          ? { active_stream_id: chat.active_stream_id }
+          : {}),
+        ...(chat.active_trigger_run_id !== undefined
+          ? { active_trigger_run_id: chat.active_trigger_run_id }
+          : {}),
+        ...(chat.active_agent_approval_session_id !== undefined
+          ? {
+              active_agent_approval_session_id:
+                chat.active_agent_approval_session_id,
+            }
+          : {}),
+        ...(chat.active_agent_approval_pending !== undefined
+          ? {
+              active_agent_approval_pending: chat.active_agent_approval_pending,
+            }
+          : {}),
+        ...(chat.active_agent_approval_request
+          ? {
+              active_agent_approval_request: {
+                approvalId: chat.active_agent_approval_request.approvalId,
+                toolCallId: chat.active_agent_approval_request.toolCallId,
+                ...(chat.active_agent_approval_request.sourceRunId !== undefined
+                  ? {
+                      sourceRunId:
+                        chat.active_agent_approval_request.sourceRunId,
+                    }
+                  : {}),
+                ...(chat.active_agent_approval_request.sourceAgentId !==
+                undefined
+                  ? {
+                      sourceAgentId:
+                        chat.active_agent_approval_request.sourceAgentId,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(chat.active_agent_user_wait
+          ? {
+              active_agent_user_wait: {
+                runId: chat.active_agent_user_wait.runId,
+                toolCallId: chat.active_agent_user_wait.toolCallId,
+                tokenId: chat.active_agent_user_wait.tokenId,
+                status: chat.active_agent_user_wait.status,
+              },
+            }
+          : {}),
+        ...(chat.canceled_at !== undefined
+          ? { canceled_at: chat.canceled_at }
+          : {}),
+        ...(chat.deletion_started_at !== undefined
+          ? { deletion_started_at: chat.deletion_started_at }
+          : {}),
+        ...(chat.default_model_slug !== undefined
+          ? { default_model_slug: chat.default_model_slug }
+          : {}),
+      };
+    } catch (error) {
+      console.error("Failed to get chat status by id (backend):", error);
       return null;
     }
   },
@@ -988,9 +1138,11 @@ export const updateChatPreferences = mutation({
       // with a value the load path will silently rewrite later. Unknown ids
       // are dropped (skipped) rather than written verbatim.
       const coerced = coerceSelectedModel(args.selectedModel);
-      const subscription = resolveSubscriptionTier(
+      const tokenTier = resolveSubscriptionTier(
         parseEntitlements(user.entitlements),
       );
+      const subscription =
+        tokenTier === "free" ? (selfHostedPlan() ?? tokenTier) : tokenTier;
       if (coerced !== null || subscription === "free") {
         patch.selected_model = normalizeSelectedModelForSubscription(
           coerced,
@@ -1048,6 +1200,7 @@ export const updateChatTitle = mutation({
       title,
       update_time: Date.now(),
     });
+    await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
 
     return null;
   },
@@ -1114,10 +1267,10 @@ export const updateChat = mutation({
         return null;
 
       // Prepare update object with only provided fields.
-      // update_time is only bumped for user-visible changes (title, model,
-      // sandbox) so that background writes (todos, stream-state cleanup,
-      // finish_reason) don't invalidate the sidebar's by_user_and_updated
-      // query on every agent turn.
+      // update_time is only bumped when the sidebar-visible title changes so
+      // background writes (todos, stream-state cleanup, finish_reason) and
+      // repeated model/sandbox metadata don't invalidate the sidebar's
+      // by_user_project_and_updated query on every agent turn.
       const updateData: {
         title?: string;
         finish_reason?: string;
@@ -1134,19 +1287,20 @@ export const updateChat = mutation({
         active_stream_id?: undefined;
         canceled_at?: undefined;
         update_time?: number;
-      } = {
-        // Always clear stream state when updating chat (stream is finished)
-        active_stream_id: undefined,
-        canceled_at: undefined,
-      };
+      } = {};
 
       if (chat.active_stream_id !== undefined) {
+        updateData.active_stream_id = undefined;
         updateData.last_run_finished_at = Date.now();
+      }
+      if (chat.canceled_at !== undefined) {
+        updateData.canceled_at = undefined;
       }
 
       // A generated title never replaces the owner's rename.
       const title = chat.title_manually_edited ? undefined : args.title;
-      if (title !== undefined) {
+      const titleChanged = title !== undefined && title !== chat.title;
+      if (titleChanged) {
         updateData.title = title;
         await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
       }
@@ -1155,7 +1309,10 @@ export const updateChat = mutation({
         updateData.finish_reason = args.finishReason;
       }
 
-      if (args.defaultModelSlug !== undefined) {
+      if (
+        args.defaultModelSlug !== undefined &&
+        args.defaultModelSlug !== chat.default_model_slug
+      ) {
         updateData.default_model_slug = args.defaultModelSlug;
       }
 
@@ -1163,26 +1320,33 @@ export const updateChat = mutation({
         updateData.todos = args.todos;
       }
 
-      if (args.sandboxType !== undefined) {
+      if (
+        args.sandboxType !== undefined &&
+        args.sandboxType !== chat.sandbox_type
+      ) {
         updateData.sandbox_type = args.sandboxType;
       }
 
-      if (args.selectedModel !== undefined) {
+      if (
+        args.selectedModel !== undefined &&
+        args.selectedModel !== chat.selected_model
+      ) {
         updateData.selected_model = args.selectedModel;
       }
 
-      // Bump update_time only when a sidebar-visible field actually changed.
-      if (
-        title !== undefined ||
-        args.defaultModelSlug !== undefined ||
-        args.sandboxType !== undefined ||
-        args.selectedModel !== undefined
-      ) {
+      // Bump update_time only when the sidebar-visible title actually changed.
+      // Model/sandbox preferences are not shown in the sidebar (and message
+      // saves already advance update_time on conversation activity), so
+      // passing unchanged preferences on every turn must not churn update_time.
+      if (titleChanged) {
         updateData.update_time = Date.now();
       }
 
-      // Update the chat
-      await ctx.db.patch(chat._id, updateData);
+      // Skip no-op patches to avoid unnecessary hot-row writes and reactive
+      // invalidations on chats:getUserChats / chats:getChatByIdFromClient.
+      if (Object.keys(updateData).length > 0) {
+        await ctx.db.patch(chat._id, updateData);
+      }
 
       return null;
     } catch (error) {
@@ -1199,6 +1363,7 @@ export const getUserChats = query({
   args: {
     paginationOpts: paginationOptsValidator,
   },
+  returns: sidebarChatsPageValidator,
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) {
@@ -1288,42 +1453,18 @@ export const getUserChats = query({
           .map((chat) => [chat.id, chat]),
       );
 
-      // Step 4: Enhance chats using the map
+      // Step 4: Project only sidebar-rendered fields using the map
       const attention = await getSidebarChatAttention(ctx, combinedPage);
-      const enhancedChats = combinedPage.map(
-        (
-          {
-            objective_checkpoint: _privateObjectiveCheckpoint,
-            next_actions: _privateNextActions,
-            agent_compaction_tally: _privateCompactionTally,
-            active_agent_user_wait: privateUserWait,
-            ...chat
-          },
-          index,
-        ) => {
-          const sidebarChat = {
-            ...chat,
-            ...(privateUserWait
-              ? { active_agent_user_wait: { status: privateUserWait.status } }
-              : {}),
-            ...attention[index],
-          };
-          if (chat.branched_from_chat_id) {
-            const branchedFromChat = branchedChatMap.get(
-              chat.branched_from_chat_id,
-            );
-            return {
-              ...sidebarChat,
-              branched_from_title: resolveBranchedFromTitle(
-                chat,
-                branchedFromChat,
-                identity.subject,
-              ),
-            };
-          }
-          return sidebarChat;
-        },
-      );
+      const enhancedChats = combinedPage.map((chat, index) => {
+        const branchedFromTitle = chat.branched_from_chat_id
+          ? resolveBranchedFromTitle(
+              chat,
+              branchedChatMap.get(chat.branched_from_chat_id),
+              identity.subject,
+            )
+          : undefined;
+        return projectSidebarChat(chat, attention[index], branchedFromTitle);
+      });
 
       return {
         ...result,
@@ -1500,6 +1641,8 @@ export const deleteChatForBackend = mutation({
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // The purge continues in internal batches the delete guard cannot see.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
 
     const chat = await ctx.db
       .query("chats")
@@ -1545,6 +1688,9 @@ export const deleteChatForBackendBatch = internalMutation({
     if (!chat) {
       return null;
     }
+
+    // A ban stops a deletion already in progress; the rest is kept.
+    if (await isUserBlockedFromChatHistory(ctx, args.userId)) return null;
 
     if (chat.user_id !== args.userId) {
       console.warn(
@@ -1614,6 +1760,8 @@ export const moveChatToProject = mutation({
       await ctx.db.patch(chat._id, {
         project_id: undefined,
         agent_approval_grants: undefined,
+        // Project logins in the selection belong to the old project.
+        saved_login_ids: undefined,
         update_time: Date.now(),
       });
       return true;
@@ -1642,6 +1790,8 @@ export const moveChatToProject = mutation({
       ctx.db.patch(chat._id, {
         project_id: args.projectId,
         agent_approval_grants: undefined,
+        // Project logins in the selection belong to the old project.
+        saved_login_ids: undefined,
         update_time: now,
       }),
       ctx.db.patch(args.projectId, { updated_at: now }),
@@ -1768,6 +1918,8 @@ export const deleteAllChatsBatch = internalMutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    // A ban stops a deletion already in progress; the rest is kept.
+    if (await isUserBlockedFromChatHistory(ctx, args.userId)) return null;
     try {
       await deleteNextUserChatBatch(ctx, args.userId);
       return null;
@@ -1797,6 +1949,8 @@ export const fenceChatsForDeletion = mutation({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // Fenced chats are hidden and then purged; a banned account keeps them.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
 
     const page = await ctx.db
       .query("chats")
@@ -2464,6 +2618,7 @@ export const deleteAllChatsForBackend = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    await assertUserCanAccessChatHistory(ctx, args.userId);
     await deleteNextUserChatBatch(ctx, args.userId);
     return null;
   },
@@ -2481,6 +2636,7 @@ export const deleteAllChatsForUser = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    await assertUserCanAccessChatHistory(ctx, args.userId);
     await deleteNextUserChatBatch(ctx, args.userId);
     return null;
   },

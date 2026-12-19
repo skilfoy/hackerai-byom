@@ -36,9 +36,11 @@ import {
   getCloudSandboxProviderForInstance,
   isCentrifugoSandbox,
   isE2BSandbox,
+  hostRecoversSession,
   type ConnectionInfo,
 } from "./sandbox-types";
 import { refreshE2BSandboxLeaseBestEffort } from "./sandbox";
+import { invalidateSandboxReadiness } from "./sandbox-health";
 import {
   assertCloudWorkspaceAvailable,
   registerE2BWorkspaceLease,
@@ -55,8 +57,13 @@ import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
 import { sandboxConnectionChannel } from "@/lib/centrifugo/types";
 import {
   LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+  LOCAL_SANDBOX_RETIRE_AFTER_MS,
   presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
+import {
+  batchPresenceViaCentrifugoServerApi,
+  isCentrifugoServerApiConfigured,
+} from "@/lib/centrifugo/server-api";
 import { isExpectedAlreadyGoneCleanupError } from "@/lib/utils/cleanup-errors";
 import {
   ensureCloudSandboxConnection,
@@ -70,11 +77,11 @@ import {
 import {
   connectionMatchesPreference,
   environmentPreference,
-  isEnvironmentPreference,
   isDesktopPreference,
   resolveEnvironmentConnection,
 } from "@/lib/sandbox/environment";
 import {
+  desktopFileProbeError,
   selectedComputerOfflineError,
   selectedComputerPreferenceKind,
   type SelectedComputerLookup,
@@ -85,6 +92,17 @@ type SandboxInstance = AnySandbox;
 // "e2b" for cloud sandbox, "desktop" for Tauri desktop app, or a connectionId UUID for a specific local connection.
 // Uses `string & {}` to preserve autocomplete for well-known values while allowing arbitrary strings.
 export type SandboxPreference = "e2b" | "desktop" | (string & {});
+
+/**
+ * Restricts a run to one exact local connection. A server-started automatic
+ * continuation is admitted for the connection its signed-in session returned
+ * on; the environment's newest connection may belong to another sign-in
+ * session. `connectionId: null` means a pin was required but none was
+ * admitted, so no local connection is usable.
+ */
+export interface LocalConnectionPin {
+  connectionId: string | null;
+}
 
 export interface SandboxFallbackInfo {
   occurred: boolean;
@@ -119,7 +137,10 @@ interface PresenceProbeResult {
 
 interface PresenceFilterResult {
   availableConnections: ConnectionInfo[];
+  /** Absent from presence and unheard within the presence grace. */
   staleConnections: ConnectionInfo[];
+  /** Stale and silent long enough that no run can still be waiting for it. */
+  retiredConnections: ConnectionInfo[];
 }
 
 /** Requires a full local host identity match before changing connection IDs. */
@@ -214,28 +235,40 @@ export function filterConnectionsByPresence(
   connections: ConnectionInfo[],
   onlineConnectionIds: Set<string>,
   now = Date.now(),
+  { watchedConnectionId }: { watchedConnectionId?: string | null } = {},
 ): PresenceFilterResult {
   const availableConnections: ConnectionInfo[] = [];
   const staleConnections: ConnectionInfo[] = [];
+  const retiredConnections: ConnectionInfo[] = [];
 
   for (const connection of connections) {
-    const recentlySeen =
-      connection.lastSeen != null &&
-      now - connection.lastSeen <= LOCAL_SANDBOX_PRESENCE_GRACE_MS;
-    if (onlineConnectionIds.has(connection.connectionId) || recentlySeen) {
+    const silentMs =
+      connection.lastSeen == null
+        ? Number.POSITIVE_INFINITY
+        : now - connection.lastSeen;
+    if (
+      onlineConnectionIds.has(connection.connectionId) ||
+      silentMs <= LOCAL_SANDBOX_PRESENCE_GRACE_MS ||
+      // The run's watcher owns its host's recovery window; a sweep must not
+      // end it early. A disconnected row is never listed, so this stays closed.
+      connection.connectionId === watchedConnectionId
+    ) {
       availableConnections.push(connection);
     } else {
       staleConnections.push(connection);
+      // Another run may still be waiting for this host to return.
+      if (silentMs > LOCAL_SANDBOX_RETIRE_AFTER_MS)
+        retiredConnections.push(connection);
     }
   }
 
-  return { availableConnections, staleConnections };
+  return { availableConnections, staleConnections, retiredConnections };
 }
 
 async function queryLiveSandboxConnectionIds(
   userId: string,
   connectionIds: string[],
-  chatId?: string,
+  _chatId?: string,
 ): Promise<PresenceProbeResult> {
   if (connectionIds.length === 0) {
     return {
@@ -243,6 +276,40 @@ async function queryLiveSandboxConnectionIds(
       onlineConnectionIds: new Set(),
       durationMs: 0,
     };
+  }
+
+  if (isCentrifugoServerApiConfigured()) {
+    const start = Date.now();
+    try {
+      const channels = connectionIds.map((connectionId) =>
+        sandboxConnectionChannel(userId, connectionId),
+      );
+      const presenceByChannel = await batchPresenceViaCentrifugoServerApi(
+        channels,
+        { timeoutMs: LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS },
+      );
+      const onlineConnectionIds = new Set<string>();
+      for (const connectionId of connectionIds) {
+        const result = presenceByChannel.get(
+          sandboxConnectionChannel(userId, connectionId),
+        );
+        if (result && presenceHasConnectionId(result, connectionId)) {
+          onlineConnectionIds.add(connectionId);
+        }
+      }
+      return {
+        reliable: true,
+        onlineConnectionIds,
+        durationMs: Date.now() - start,
+      };
+    } catch (error) {
+      return {
+        reliable: false,
+        onlineConnectionIds: new Set(),
+        durationMs: Date.now() - start,
+        error,
+      };
+    }
   }
 
   const wsUrl = process.env.CENTRIFUGO_WS_URL;
@@ -256,7 +323,6 @@ async function queryLiveSandboxConnectionIds(
   }
 
   const start = Date.now();
-  let presenceReliable = false;
   let client: Centrifuge | null = null;
   const subscriptions: Subscription[] = [];
   const finishTraffic: Array<() => void> = [];
@@ -321,7 +387,6 @@ async function queryLiveSandboxConnectionIds(
 
     client.connect();
     await Promise.all(probes);
-    presenceReliable = true;
 
     return {
       reliable: true,
@@ -372,10 +437,12 @@ export class HybridSandboxManager implements SandboxManager {
         this.sandbox.getConnectionId() === this.currentConnectionId
           ? this.sandbox
           : undefined;
-      // Without known Desktop metadata the watch keeps fail-closed departure.
+      // Without known host metadata the watch keeps fail-closed departure.
+      const info = sandbox?.getConnectionInfo();
       this.watchRunConnection({
         connectionId: this.currentConnectionId,
-        isDesktop: sandbox?.getConnectionInfo().isDesktop,
+        isDesktop: info?.isDesktop,
+        capabilities: info?.capabilities,
       });
     }
     return () => {
@@ -433,7 +500,10 @@ export class HybridSandboxManager implements SandboxManager {
   }
 
   private watchRunConnection(
-    connection: Pick<ConnectionInfo, "connectionId" | "isDesktop">,
+    connection: Pick<
+      ConnectionInfo,
+      "connectionId" | "isDesktop" | "capabilities"
+    >,
   ): void {
     if (this.localConnectionLost) throw this.localConnectionLost;
     if (!this.onLocalConnectionLost) return;
@@ -448,9 +518,21 @@ export class HybridSandboxManager implements SandboxManager {
       onLost: (error) => {
         this.loseRunConnection(error);
       },
-      // CLI hosts never answer a session proof; any departure stays terminal.
-      ...(connection.isDesktop === true && {
+      // A host that cannot prove its session never answers a challenge, so
+      // its departure stays terminal.
+      ...(hostRecoversSession(connection) && {
         desktopSession: {
+          ...(connection.isDesktop && {
+            pageReplaced: () =>
+              getConvexClient(AbortSignal.timeout(3000)).query(
+                api.localSandbox.isDesktopPageReplacedForBackend,
+                {
+                  serviceKey: this.serviceKey,
+                  userId: this.userID,
+                  connectionId,
+                },
+              ),
+          }),
           publishedCommands: () =>
             [...this.gatedSandboxes].flatMap((sandbox) =>
               sandbox.getConnectionId() === connectionId
@@ -515,6 +597,7 @@ export class HybridSandboxManager implements SandboxManager {
     private requestId?: string,
     private chatId?: string,
     private cloudSandboxContext?: CloudSandboxAcquisitionContext,
+    private readonly localConnectionPin?: LocalConnectionPin,
   ) {
     this.sandbox = initialSandbox || null;
     if (this.sandbox && isE2BSandbox(this.sandbox))
@@ -880,12 +963,21 @@ export class HybridSandboxManager implements SandboxManager {
           preference: this.sandboxPreference,
         });
       }
-      const storedConnections = await getConvexClient(
-        this.cloudSandboxContext?.signal,
-      ).query(api.localSandbox.listConnectionsForBackend, {
-        serviceKey: this.serviceKey,
-        userId: this.userID,
-      });
+      const pin = this.localConnectionPin;
+      // Every local selection (acquisition, prompt context, PTY support and
+      // same-machine recovery) reads this list, so a pinned run can never
+      // reach another connection, and fails closed once its own is gone.
+      const storedConnections = (
+        await getConvexClient(this.cloudSandboxContext?.signal).query(
+          api.localSandbox.listConnectionsForBackend,
+          {
+            serviceKey: this.serviceKey,
+            userId: this.userID,
+          },
+        )
+      ).filter(
+        (connection) => !pin || connection.connectionId === pin.connectionId,
+      );
       const connections = storedConnections.filter(
         (connection) =>
           !this.quarantinedConnectionIds.has(connection.connectionId),
@@ -933,10 +1025,35 @@ export class HybridSandboxManager implements SandboxManager {
         return connections;
       }
 
-      const { availableConnections, staleConnections } =
-        filterConnectionsByPresence(connections, presence.onlineConnectionIds);
+      const { availableConnections, staleConnections, retiredConnections } =
+        filterConnectionsByPresence(
+          connections,
+          presence.onlineConnectionIds,
+          Date.now(),
+          { watchedConnectionId: this.watchedConnectionId },
+        );
       lookup.presence = "reliable";
       lookup.staleMatch = staleConnections.some(matchesSelection);
+      if (
+        lookup.staleMatch &&
+        lookup.requestedKind === "legacy_session" &&
+        lookup.resolvedKind === "legacy_session"
+      ) {
+        // A single stale session can identify its registration origin. Another
+        // available computer (or an ambiguous registry) cannot speak for it.
+        try {
+          const matches = storedConnections.filter(matchesSelection);
+          if (matches.length === 1) {
+            const flag = Object.getOwnPropertyDescriptor(
+              matches[0],
+              "isDesktop",
+            )?.value;
+            if (typeof flag === "boolean") lookup.staleIsDesktop = flag;
+          }
+        } catch {
+          // Missing diagnostic evidence must not change selection or retirement.
+        }
+      }
       lookup.otherAvailable = availableConnections.some(
         (connection) => !matchesSelection(connection),
       );
@@ -952,10 +1069,11 @@ export class HybridSandboxManager implements SandboxManager {
           stale_connection_ids: staleConnections.map(
             (connection) => connection.connectionId,
           ),
+          retired_connection_count: retiredConnections.length,
         });
 
         const disconnectResults = await Promise.allSettled(
-          staleConnections.map((connection) =>
+          retiredConnections.map((connection) =>
             getConvexClient().mutation(api.localSandbox.disconnectByBackend, {
               serviceKey: this.serviceKey,
               connectionId: connection.connectionId,
@@ -1162,7 +1280,7 @@ export class HybridSandboxManager implements SandboxManager {
       // different computer. The caller can retry acquisition after reconnecting.
       await sandbox.close();
       if (error instanceof DesktopFileBridgeError) {
-        throw new ChatSDKError("bad_request:sandbox", error.message);
+        throw desktopFileProbeError(error.message);
       }
       throw error;
     }
@@ -1193,8 +1311,10 @@ export class HybridSandboxManager implements SandboxManager {
       !this.isLocal &&
       this.sandbox &&
       this.acquisitionBudget.blocksCachedSandbox()
-    )
+    ) {
+      invalidateSandboxReadiness(this.sandbox);
       this.sandbox = null;
+    }
     if (!this.isLocal && this.sandbox) {
       const cached = this.sandbox;
       let reacquire = false;
@@ -1221,6 +1341,7 @@ export class HybridSandboxManager implements SandboxManager {
       )
         return this.getCloudSandbox();
       if (!reacquire) return { sandbox: cached };
+      invalidateSandboxReadiness(cached);
       this.sandbox = null;
     }
 
@@ -1306,6 +1427,7 @@ export class HybridSandboxManager implements SandboxManager {
     await this.localAcquisition?.catch(() => undefined);
     if (generation !== this.localAcquisitionGeneration) return;
     const sandbox = this.sandbox;
+    invalidateSandboxReadiness(sandbox);
     this.sandbox = null;
     this.isLocal = false;
     this.currentConnectionId = null;

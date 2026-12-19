@@ -47,9 +47,29 @@ async function handleGet(req: NextRequest) {
     failureStage = "goal_reconciliation";
     const chatId = req.nextUrl.searchParams.get("chatId");
     const goal = chatId
-      ? await reconcileGoal(chatId, userId, (step) => {
-          reconciliationStep = step;
-        })
+      ? await reconcileGoal(
+          chatId,
+          userId,
+          (step) => {
+            reconciliationStep = step;
+          },
+          undefined,
+          // reconcileGoal contains logger failures; the 403 stays unchanged.
+          (failedCheck) =>
+            phLogger.warn("agent_goal_status_denied", {
+              diagnostic_version: 1,
+              failed_check: failedCheck,
+            }),
+          // A run read during worker startup may lack metadata; this status
+          // read alone re-reads it once, ending with the request.
+          {
+            signal: req.signal,
+            onRecovered: () =>
+              phLogger.info("agent_goal_status_identity_recovered", {
+                diagnostic_version: 1,
+              }),
+          },
+        )
       : null;
     // A later failure did not happen inside a reconciliation step.
     reconciliationStep = undefined;
@@ -173,7 +193,13 @@ export async function POST(req: NextRequest) {
       {
         message: "Goal control could not finish. Reload to check saved state.",
       },
-      { status: 503 },
+      {
+        // The control mutation rejects a missing goal before writing anything.
+        status:
+          failureStage === "control_goal" && failureKind === "goal_missing"
+            ? 409
+            : 503,
+      },
     );
   }
 }

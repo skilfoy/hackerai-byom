@@ -40,7 +40,6 @@ export function useAutoContinue({
   chatMode,
   sendMessage,
   hasManuallyStoppedRef,
-  todos,
   sandboxPreference,
   agentPermissionMode,
   selectedModel,
@@ -59,7 +58,6 @@ export function useAutoContinue({
   );
   const lastProcessedIndexRef = useRef(0);
 
-  const todosRef = useLatestRef(todos);
   const sendMessageRef = useLatestRef(sendMessage);
   const sandboxPreferenceRef = useLatestRef(sandboxPreference);
   const agentPermissionModeRef = useLatestRef(agentPermissionMode);
@@ -153,13 +151,40 @@ export function useAutoContinue({
       setIsAutoResuming(false);
       return;
     }
-    if (status !== "ready" || !pendingAutoContinueRef.current) return;
     if (hasManuallyStoppedRef.current || chatMode !== "agent") {
+      if (
+        autoContinueRunScheduledRef.current &&
+        !autoContinueRunStartedRef.current
+      ) {
+        autoContinueCountRef.current = Math.max(
+          0,
+          autoContinueCountRef.current - 1,
+        );
+        setAutoContinueCount(autoContinueCountRef.current);
+      }
       pendingAutoContinueRef.current = false;
       clearAutoContinueLifecycle();
       setIsAutoResuming(false);
       return;
     }
+    if (status !== "ready") {
+      if (autoContinueTimerRef.current !== null) {
+        if (
+          autoContinueRunScheduledRef.current &&
+          !autoContinueRunStartedRef.current
+        ) {
+          autoContinueCountRef.current = Math.max(
+            0,
+            autoContinueCountRef.current - 1,
+          );
+          setAutoContinueCount(autoContinueCountRef.current);
+        }
+        clearAutoContinueLifecycle();
+        setIsAutoResuming(false);
+      }
+      return;
+    }
+    if (!pendingAutoContinueRef.current) return;
     if (autoContinueCountRef.current >= MAX_AUTO_CONTINUES) {
       pendingAutoContinueRef.current = false;
       clearAutoContinueLifecycle();
@@ -178,6 +203,18 @@ export function useAutoContinue({
     autoContinueTimerRef.current = setTimeout(() => {
       autoContinueTimerRef.current = null;
       if (!autoContinueRunScheduledRef.current) return;
+      if (hasManuallyStoppedRef.current) {
+        if (!autoContinueRunStartedRef.current) {
+          autoContinueCountRef.current = Math.max(
+            0,
+            autoContinueCountRef.current - 1,
+          );
+          setAutoContinueCount(autoContinueCountRef.current);
+        }
+        clearAutoContinueLifecycle();
+        setIsAutoResuming(false);
+        return;
+      }
       void Promise.resolve(
         sendMessageRef.current(
           {
@@ -189,7 +226,6 @@ export function useAutoContinue({
               mode: chatMode,
               isAutoContinue: true,
               isAutomaticContinuation: true,
-              todos: todosRef.current,
               sandboxPreference: sandboxPreferenceRef.current,
               agentPermissionMode: agentPermissionModeRef.current,
               selectedModel: selectedModelRef.current,
@@ -201,8 +237,6 @@ export function useAutoContinue({
         setIsAutoResuming(false);
       });
     }, 500);
-
-    return clearScheduledAutoContinue;
   }, [
     status,
     sendDisabledReason,
@@ -216,12 +250,15 @@ export function useAutoContinue({
     setIsAutoContinuing,
     setIsAutoResuming,
     sendMessageRef,
-    todosRef,
     sandboxPreferenceRef,
     agentPermissionModeRef,
     selectedModelRef,
     clearScheduledAutoContinue,
   ]);
+
+  // Clear any pending auto-continue timer only on unmount; benign dependency
+  // updates during the 500ms window must not cancel an already-scheduled run.
+  useEffect(() => clearScheduledAutoContinue, [clearScheduledAutoContinue]);
 
   useEffect(() => {
     if (status === "error") {

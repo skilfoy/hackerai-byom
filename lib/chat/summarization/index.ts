@@ -1,14 +1,23 @@
 import "server-only";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+} from "@/lib/experiments/paid-deepseek-1017";
 
-import { getCompactionResponseFormat } from "./structured-summary";
+import {
+  AGENT_CONCISE_CHECKPOINT_PROMPT,
+  getCompactionResponseFormat,
+} from "./structured-summary";
 
 import {
   CompactionModelPolicy,
   COMPACTION_FALLBACK_MODEL,
+  COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
   MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
   hasStructuredCompactionSummary,
 } from "@/lib/chat/summarization/compaction-policy";
+import { resolveOpenRouterProviderSlug } from "@/lib/ai/openrouter-provider-slugs";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
@@ -19,7 +28,6 @@ import {
   LanguageModel,
   ToolSet,
   ModelMessage,
-  asSchema,
 } from "ai";
 import { v4 as uuidv4 } from "uuid";
 import { SubscriptionTier, ChatMode, Todo, AnySandbox } from "@/types";
@@ -37,7 +45,7 @@ import {
 } from "@/lib/ai/tools/utils/sandbox-types";
 import type { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import type { Id } from "@/convex/_generated/dataModel";
-import { KIMI_K3_SLUG, myProvider } from "@/lib/ai/providers";
+import { myProvider } from "@/lib/ai/providers";
 import {
   isRecoverableStartupCompactionError,
   isCompactionTimeout,
@@ -47,6 +55,7 @@ import {
   type StartupCompactionContext,
 } from "./startup-compaction";
 import type { ProviderPromptPressure } from "./provider-pressure";
+import type { PreparedPromptVariant } from "./prepared-compaction";
 
 import {
   MESSAGES_TO_KEEP_UNSUMMARIZED,
@@ -102,11 +111,12 @@ const SUMMARIZATION_RETRY_MODEL_BY_MODE: Record<ChatMode, string> = {
   ask: "fallback-ask-model",
   agent: "fallback-agent-model",
 };
-const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [KIMI_K3_SLUG] as const;
+const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [DEEPSEEK_1017_SLUG] as const;
 const SUMMARIZATION_ATTEMPT_ERROR_KEY = "__hackeraiSummarizationAttempt";
 // Final summary-only recovery for a rolling Grok Bedrock checkpoint whose
-// policy chain ends in a GLM Flash timeout. Registered with a 1M context.
-const GROK_ROLLING_TIMEOUT_RECOVERY_MODEL = "model-deepseek-v4-pro-0813";
+// policy chain ends in a GLM Flash timeout. Non-Flash GLM 5.3 is registered
+// with a 1M context and supports strict output on our allowed ZDR routes.
+const GROK_ROLLING_TIMEOUT_RECOVERY_MODEL = "model-glm-5.3";
 
 const getLanguageModelId = (
   languageModel: LanguageModel,
@@ -273,6 +283,78 @@ const buildContextCompactionProviderOptions = (
   };
 };
 
+// OpenRouter's manual order overrides session affinity. Prefer the first
+// already permitted tier of the provider that served the warm Flash step.
+// A display name is never itself an endpoint or permission to add one.
+function preferWarmProvider(
+  provider: Record<string, unknown>,
+  warmProvider?: string,
+) {
+  const { order, ignore } = provider;
+  const slug = resolveOpenRouterProviderSlug(warmProvider);
+  if (
+    !slug ||
+    !Array.isArray(order) ||
+    !order.every((entry) => typeof entry === "string") ||
+    provider.only !== undefined ||
+    provider.sort !== undefined ||
+    provider.allow_fallbacks !== true
+  )
+    return provider;
+  const index = order.findIndex(
+    (entry) => entry === slug || entry.startsWith(slug + "/"),
+  );
+  if (
+    index <= 0 ||
+    (Array.isArray(ignore) &&
+      (ignore.includes(slug) || ignore.includes(order[index])))
+  )
+    return provider;
+  const preferred = [...order];
+  preferred.unshift(...preferred.splice(index, 1));
+  return { ...provider, order: preferred };
+}
+
+const buildDeepSeekCompactionProviderOptions = (
+  providerOptions?: Record<string, Record<string, unknown>>,
+  preservePrefix = false,
+  warmProvider?: string,
+): Record<string, Record<string, unknown>> => {
+  const openrouter = providerOptions?.openrouter ?? {};
+  const incomingProvider =
+    preservePrefix &&
+    openrouter.provider &&
+    typeof openrouter.provider === "object" &&
+    !Array.isArray(openrouter.provider)
+      ? (openrouter.provider as Record<string, unknown>)
+      : undefined;
+  return {
+    openrouter: {
+      ...(typeof openrouter.user === "string" ? { user: openrouter.user } : {}),
+      ...(typeof openrouter.session_id === "string"
+        ? { session_id: openrouter.session_id }
+        : {}),
+      ...(preservePrefix && Array.isArray(openrouter.plugins)
+        ? { plugins: openrouter.plugins }
+        : {}),
+      ...(preservePrefix && Array.isArray(openrouter.models)
+        ? { models: openrouter.models }
+        : {}),
+      // The summary has its own deadline even when it reuses the Agent prefix.
+      reasoning: { enabled: true, effort: "low" },
+      provider: incomingProvider
+        ? {
+            ...preferWarmProvider(incomingProvider, warmProvider),
+            data_collection: "deny",
+          }
+        : {
+            ...DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+            data_collection: "deny",
+          },
+    },
+  };
+};
+
 const buildStartupCompactionProviderOptions = (
   providerOptions?: Record<string, Record<string, unknown>>,
   structuredMode?: ChatMode,
@@ -402,6 +484,12 @@ export interface CheckAndSummarizeOptions {
   providerInputTokens?: number;
   /** Prepared model request estimate, including its system prompt. */
   preparedInputTokens?: number;
+  /**
+   * The prepared estimate measures the exact request the next send makes, so
+   * it replaces the UI estimate. Provider-reported input and provider pressure
+   * still require a summary.
+   */
+  preparedInputTokensAuthoritative?: boolean;
   chatSystemPrompt?: string;
   tools?: ToolSet;
   providerOptions?: Record<string, Record<string, unknown>>;
@@ -560,6 +648,8 @@ const generateSummaryTextWithRetry = async ({
   compactionPolicy,
   persistence = "durable",
   nextStepModelName,
+  cacheAlignedPrefix,
+  foregroundAssignment,
 }: {
   messagesToSummarize: UIMessage[];
   modelMessages?: ModelMessage[];
@@ -580,6 +670,9 @@ const generateSummaryTextWithRetry = async ({
   persistence?: "durable" | "run_scoped";
   /** Set only by the ordinary rolling continuation; see compactModelMessagesInRun. */
   nextStepModelName?: string;
+  /** Exact cached prompt prefix from the preceding DeepSeek 1017 step. */
+  cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
+  foregroundAssignment?: Promise<PreparedPromptVariant | undefined>;
 }): Promise<
   Awaited<ReturnType<typeof generateSummaryText>> & {
     languageModel: LanguageModel;
@@ -592,27 +685,49 @@ const generateSummaryTextWithRetry = async ({
     const assignment = await compactionPolicy?.resolve();
     abortSignal?.throwIfAborted();
     if (assignment && compactionPolicy) {
+      const deepSeekPrimary = assignment.model === DEEPSEEK_1017_MODEL_KEY;
+      // Started by compactModelMessagesInRun; settles before compaction telemetry.
+      const foregroundVariant =
+        foregroundAssignment &&
+        persistence === "run_scoped" &&
+        mode === "agent" &&
+        deepSeekPrimary
+          ? await foregroundAssignment
+          : undefined;
+      abortSignal?.throwIfAborted();
       const telemetry = compactionPolicy.start(assignment, persistence);
       const inferencePrimary = isInferenceCyberModel(assignment.model);
-      // Inference recovers on the exact 1M-context DeepSeek V4.1 Flash route
-      // before GLM, retaining the 484K projection for expanded histories.
-      const deepSeekFirst = inferencePrimary;
-      const models = [
-        ...new Set([
-          assignment.model,
-          ...(deepSeekFirst ? [DEEPSEEK_1017_MODEL_KEY] : []),
-          ...(inferencePrimary
-            ? [COMPACTION_FALLBACK_MODEL]
-            : assignment.fallbackModel
-              ? [assignment.fallbackModel]
-              : []),
-          ...(deepSeekFirst
-            ? []
-            : assignment.expandedAgentContext
-              ? [DEEPSEEK_1017_MODEL_KEY]
-              : STARTUP_COMPACTION_FALLBACK_MODELS),
-        ]),
-      ];
+      const models = deepSeekPrimary
+        ? [
+            ...new Set([
+              DEEPSEEK_1017_MODEL_KEY,
+              ...(assignment.fallbackModel ? [assignment.fallbackModel] : []),
+              COMPACTION_FALLBACK_MODEL,
+            ]),
+          ]
+        : [
+            ...new Set([
+              assignment.model,
+              ...(inferencePrimary ? [DEEPSEEK_1017_MODEL_KEY] : []),
+              ...(inferencePrimary
+                ? [COMPACTION_FALLBACK_MODEL]
+                : assignment.fallbackModel
+                  ? [assignment.fallbackModel]
+                  : []),
+              ...(inferencePrimary
+                ? []
+                : assignment.expandedAgentContext
+                  ? [DEEPSEEK_1017_MODEL_KEY]
+                  : STARTUP_COMPACTION_FALLBACK_MODELS),
+            ]),
+          ];
+      const effectiveInputMaxTokens = assignment.expandedAgentContext
+        ? MAX_CONTEXT_SUMMARY_INPUT_TOKENS
+        : summaryInputMaxTokens;
+      const cacheAlignedInputBudget = Math.max(
+        effectiveInputMaxTokens,
+        MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
+      );
       let servedModel: string | undefined;
       let grokTimeoutRecovery = false;
       try {
@@ -621,14 +736,49 @@ const generateSummaryTextWithRetry = async ({
           abortSignal?.throwIfAborted();
           const languageModel = myProvider.languageModel(modelName);
           const attemptStartedAt = Date.now();
-          // Expanded Max recovery needs the same complete-checkpoint safeguards
-          // even when the separate moderation compaction experiment is paused.
+          const isDeepSeek = modelName === DEEPSEEK_1017_MODEL_KEY;
+          const useCacheAlignedPrefix =
+            index === 0 &&
+            isDeepSeek &&
+            Boolean(
+              cacheAlignedPrefix && cacheAlignedPrefix.messages.length > 0,
+            ) &&
+            estimateSummaryInputTokens(cacheAlignedPrefix!.messages) <=
+              cacheAlignedInputBudget;
+          // Primary DeepSeek V4.1 Flash runs plain markdown validated by
+          // hasStructuredCompactionSummary so morph/fp8 routing and KV prefix
+          // caching stay intact without json_schema/require_parameters overrides.
           const isStructuredRecovery =
             grokTimeoutRecovery ||
-            (assignment.expandedAgentContext === true &&
-              !isInferenceCyberModel(modelName)) ||
-            (assignment.flagEnabled === true &&
-              modelName === "model-glm-5.3-flash");
+            (!isInferenceCyberModel(modelName) &&
+              !(isDeepSeek && index === 0) &&
+              (assignment.expandedAgentContext === true ||
+                deepSeekPrimary ||
+                (assignment.flagEnabled === true &&
+                  modelName === "model-glm-5.3-flash")));
+          const attemptProviderOptions = isInferenceCyberModel(modelName)
+            ? { inference: { reasoningEffort: "low" } }
+            : isDeepSeek && !isStructuredRecovery
+              ? buildDeepSeekCompactionProviderOptions(
+                  useCacheAlignedPrefix
+                    ? (cacheAlignedPrefix!.providerOptions ?? providerOptions)
+                    : providerOptions,
+                  useCacheAlignedPrefix,
+                )
+              : buildStartupCompactionProviderOptions(
+                  providerOptions,
+                  isStructuredRecovery ? mode : undefined,
+                  modelName === "model-glm-5.3-flash",
+                );
+          const attemptOptions: {
+            cacheAlignedPrefix: boolean;
+            historyTokens?: number;
+          } = { cacheAlignedPrefix: useCacheAlignedPrefix };
+          // Only the assigned primary Flash request; fallbacks are unchanged.
+          const primaryVariant =
+            index === 0 && isDeepSeek && !isStructuredRecovery
+              ? foregroundVariant
+              : undefined;
           let discardedUsage: SummarizationUsage | undefined;
           startupCompaction?.onAttempt?.({
             variant: assignment.policy,
@@ -636,26 +786,28 @@ const generateSummaryTextWithRetry = async ({
           });
           try {
             const result = await generateSummaryText(
-              messagesToSummarize,
+              useCacheAlignedPrefix ? [] : messagesToSummarize,
               languageModel,
               mode,
-              chatSystemPrompt,
+              useCacheAlignedPrefix
+                ? cacheAlignedPrefix!.systemPrompt
+                : chatSystemPrompt,
               hasExistingSummary,
-              undefined,
-              isInferenceCyberModel(modelName)
-                ? { inference: { reasoningEffort: "low" } }
-                : buildStartupCompactionProviderOptions(
-                    providerOptions,
-                    isStructuredRecovery ? mode : undefined,
-                    modelName === "model-glm-5.3-flash",
-                  ),
+              useCacheAlignedPrefix ? cacheAlignedPrefix!.tools : undefined,
+              attemptProviderOptions,
               abortSignal,
-              modelMessages,
-              assignment.expandedAgentContext
-                ? MAX_CONTEXT_SUMMARY_INPUT_TOKENS
-                : summaryInputMaxTokens,
+              useCacheAlignedPrefix
+                ? cacheAlignedPrefix!.messages
+                : modelMessages,
+              useCacheAlignedPrefix
+                ? cacheAlignedInputBudget
+                : effectiveInputMaxTokens,
               {
                 maxRetries: 0,
+                preservePrefix: useCacheAlignedPrefix,
+                onHistoryEstimated: (tokens) => {
+                  if (isDeepSeek) attemptOptions.historyTokens = tokens;
+                },
                 // Direct providers must finish the full checkpoint before
                 // returning; retain bounded recovery and cancellation.
                 timeout: isInferenceCyberModel(modelName)
@@ -665,8 +817,7 @@ const generateSummaryTextWithRetry = async ({
                     : isStructuredRecovery
                       ? 75_000
                       : 60_000,
-                // GLM shares this budget between mandatory reasoning and text.
-                maxOutputTokens: isStructuredRecovery ? 16384 : 8192,
+                maxOutputTokens: COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
                 structuredSummary: isStructuredRecovery,
                 validateText: (text) =>
                   hasStructuredCompactionSummary(text, mode),
@@ -674,6 +825,13 @@ const generateSummaryTextWithRetry = async ({
                   discardedUsage = usage;
                   telemetry.onDiscardedUsage(usage);
                 },
+                ...(primaryVariant && {
+                  onDispatch: () =>
+                    telemetry.exposeForegroundPrompt(primaryVariant),
+                  ...(primaryVariant === "concise" && {
+                    summarizationPrompt: AGENT_CONCISE_CHECKPOINT_PROMPT,
+                  }),
+                }),
               },
             );
             servedModel = modelName;
@@ -682,6 +840,9 @@ const generateSummaryTextWithRetry = async ({
               "completed",
               Date.now() - attemptStartedAt,
               result.usage,
+              undefined,
+              undefined,
+              attemptOptions,
             );
             telemetry.finish("completed", modelName);
             return {
@@ -704,6 +865,7 @@ const generateSummaryTextWithRetry = async ({
                     ? "timeout"
                     : "provider_error",
               error,
+              attemptOptions,
             );
             markSummarizationAttemptError(
               error,
@@ -717,6 +879,7 @@ const generateSummaryTextWithRetry = async ({
                 nextStepModelName === MAX_ERGO_MODEL_KEY) &&
               index === models.length - 1 &&
               modelName === COMPACTION_FALLBACK_MODEL &&
+              !models.includes(GROK_ROLLING_TIMEOUT_RECOVERY_MODEL) &&
               isCompactionTimeout(error)
             ) {
               grokTimeoutRecovery = true;
@@ -729,9 +892,9 @@ const generateSummaryTextWithRetry = async ({
               index === models.length - 1 ||
               !(
                 isInferenceCyberModel(modelName) ||
-                // DeepSeek recovery may also reject the provider request
-                // outright. Give the assigned GLM one final attempt.
-                (deepSeekFirst && modelName === DEEPSEEK_1017_MODEL_KEY) ||
+                // DeepSeek primary or recovery may reject or refuse a prompt;
+                // advance through the remaining fallback chain cleanly.
+                isDeepSeek ||
                 error instanceof InvalidCompactionSummaryError ||
                 isMalformedProviderJsonError(error) ||
                 isRecoverableStartupCompactionError(error)
@@ -933,6 +1096,13 @@ const startTranscriptSave = ({
   };
 };
 
+export interface CacheAlignedCompactionPrefix {
+  systemPrompt: string;
+  messages: ModelMessage[];
+  tools?: ToolSet;
+  providerOptions?: Record<string, Record<string, unknown>>;
+}
+
 export interface CompactModelMessagesInRunOptions {
   compactionPolicy?: CompactionModelPolicy;
   modelMessages: ModelMessage[];
@@ -965,6 +1135,14 @@ export interface CompactModelMessagesInRunOptions {
    * in a GLM Flash timeout gets one final DeepSeek V4 Pro attempt.
    */
   nextStepModelName?: string;
+  /** Exact cached prefix from the preceding DeepSeek 1017 step for KV cache reuse. */
+  cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
+  /**
+   * Set only by the top-level Agent runner for an ordinary demand compaction
+   * with no prepared attempt. The policy limits assignment to paid 480K plans;
+   * only its DeepSeek primary request may use the concise instruction.
+   */
+  foregroundPromptExperiment?: boolean;
 }
 
 export interface InRunModelCompactionResult {
@@ -974,6 +1152,192 @@ export interface InRunModelCompactionResult {
   userMessageContextTokens: number;
   runtimeContextTokens?: number;
 }
+
+/** Adds the latest user intent, runtime context, todos and transcript to a checkpoint. */
+const buildInRunCompactionResult = ({
+  summary,
+  sourceUiMessages,
+  modelMessages,
+  todos,
+  savedPath,
+}: {
+  summary: { text: string; usage: SummarizationUsage };
+  sourceUiMessages: UIMessage[];
+  modelMessages: ModelMessage[];
+  todos: Todo[];
+  savedPath: string | null | undefined;
+}): InRunModelCompactionResult => {
+  const userMessageContext = buildUserMessageContext(sourceUiMessages);
+  const runtimeContext = buildRuntimeContext(sourceUiMessages, modelMessages);
+  let finalSummaryText = appendUserMessageContext(
+    summary.text,
+    userMessageContext,
+  );
+  finalSummaryText = appendRuntimeContext(finalSummaryText, runtimeContext);
+  if (savedPath) finalSummaryText += buildTranscriptNotice(savedPath);
+  return {
+    summaryMessage: buildSummaryMessage(finalSummaryText, todos),
+    summaryText: finalSummaryText,
+    summarizationUsage: summary.usage,
+    userMessageContextTokens: safeCountTokens(userMessageContext),
+    runtimeContextTokens: safeCountTokens(runtimeContext),
+  };
+};
+
+/**
+ * The first cache-aligned DeepSeek attempt of generateSummaryTextWithRetry,
+ * run ahead of demand: same model, exact prefix, provider options, 16K cap and
+ * validation, but no fallback chain, retries, compaction_model telemetry or
+ * usage callbacks into billing. The caller owns every usage receipt. The
+ * concise treatment replaces only the Agent checkpoint instruction.
+ */
+export const generatePreparedRollingSummary = ({
+  prefix,
+  warmProvider,
+  mode,
+  hasExistingSummary,
+  abortSignal,
+  onDiscardedUsage,
+  promptVariant,
+}: {
+  prefix: CacheAlignedCompactionPrefix;
+  warmProvider?: string;
+  mode: ChatMode;
+  hasExistingSummary: boolean;
+  abortSignal: AbortSignal;
+  onDiscardedUsage: (usage: SummarizationUsage) => void;
+  promptVariant?: PreparedPromptVariant;
+}): Promise<{ text: string; usage: SummarizationUsage }> =>
+  generateSummaryText(
+    [],
+    myProvider.languageModel(DEEPSEEK_1017_MODEL_KEY),
+    mode,
+    prefix.systemPrompt,
+    hasExistingSummary,
+    prefix.tools,
+    buildDeepSeekCompactionProviderOptions(
+      prefix.providerOptions,
+      true,
+      warmProvider,
+    ),
+    abortSignal,
+    prefix.messages,
+    MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
+    {
+      maxRetries: 0,
+      preservePrefix: true,
+      timeout: 60_000,
+      maxOutputTokens: COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
+      structuredSummary: false,
+      validateText: (text) => hasStructuredCompactionSummary(text, mode),
+      onDiscardedUsage,
+      ...(promptVariant === "concise" &&
+        mode === "agent" && {
+          summarizationPrompt: AGENT_CONCISE_CHECKPOINT_PROMPT,
+        }),
+    },
+  );
+
+/**
+ * Turns a prepared summary into the ordinary in-run checkpoint at actual
+ * demand. `accept` sees the checkpoint before any UI or transcript effect, so
+ * a rejected preparation leaves the foreground path as if it never existed.
+ */
+export const finishPreparedInRunCompaction = async ({
+  summary,
+  accept,
+  modelMessages,
+  sourceUiMessages = [],
+  transcriptModelMessages,
+  todos = [],
+  mode,
+  writer,
+  chatId,
+  subscription,
+  compactionIndex,
+  abortSignal,
+  ensureSandbox,
+  onPhaseDuration,
+  registerBackgroundWork,
+}: Pick<
+  CompactModelMessagesInRunOptions,
+  | "modelMessages"
+  | "sourceUiMessages"
+  | "transcriptModelMessages"
+  | "todos"
+  | "mode"
+  | "writer"
+  | "chatId"
+  | "subscription"
+  | "compactionIndex"
+  | "abortSignal"
+  | "ensureSandbox"
+  | "onPhaseDuration"
+  | "registerBackgroundWork"
+> & {
+  summary: { text: string; usage: SummarizationUsage };
+  accept: (result: InRunModelCompactionResult) => Promise<boolean>;
+}): Promise<InRunModelCompactionResult | null> => {
+  const resultInput = { summary, sourceUiMessages, modelMessages, todos };
+  const provisional = buildInRunCompactionResult({
+    ...resultInput,
+    savedPath: null,
+  });
+  if (!(await accept(provisional))) return null;
+  abortSignal?.throwIfAborted();
+  console.info(
+    JSON.stringify({
+      level: "info",
+      event: "agent_in_run_context_compaction_started",
+      service: "chat-handler",
+      timestamp: new Date().toISOString(),
+      chat_id: chatId ?? undefined,
+      mode,
+      subscription,
+      reason: "prepared",
+      compaction_index: compactionIndex,
+      persistence: "run_scoped",
+      model_message_count: modelMessages.length,
+    }),
+  );
+  const progress = startSummarizationProgress(
+    writer,
+    compactionIndex,
+    abortSignal,
+  );
+  try {
+    // Give a fast transcript write time to supply its recovery link. A slow
+    // sandbox must not stall a ready summary or delay Stop.
+    const transcriptSave = startTranscriptSave({
+      messages: [],
+      modelMessages: transcriptModelMessages,
+      ensureSandbox,
+      mode,
+      chatId,
+      scope: "run_scoped",
+      onPhaseDuration,
+    });
+    registerBackgroundWork?.(transcriptSave.promise.then(() => undefined));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let release!: () => void;
+    const deadline = new Promise<null>((resolve) => {
+      release = () => resolve(null);
+      timer = setTimeout(release, 1_500);
+    });
+    abortSignal?.addEventListener("abort", release, { once: true });
+    try {
+      abortSignal?.throwIfAborted();
+      const savedPath = await Promise.race([transcriptSave.promise, deadline]);
+      abortSignal?.throwIfAborted();
+      return buildInRunCompactionResult({ ...resultInput, savedPath });
+    } finally {
+      clearTimeout(timer);
+      abortSignal?.removeEventListener("abort", release);
+    }
+  } finally {
+    progress.stop();
+  }
+};
 
 /**
  * Compacts the live ModelMessage history without updating latest_summary_id.
@@ -1006,7 +1370,14 @@ export const compactModelMessagesInRun = async ({
   registerBackgroundWork,
   compactionPolicy,
   nextStepModelName,
+  cacheAlignedPrefix,
+  foregroundPromptExperiment,
 }: CompactModelMessagesInRunOptions): Promise<InRunModelCompactionResult | null> => {
+  // Overlap the memoized silent assignment with the policy lookup below.
+  const foregroundAssignment =
+    foregroundPromptExperiment && !abortSignal?.aborted
+      ? compactionPolicy?.foregroundPromptVariant()
+      : undefined;
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
   const compactionReason = getCompactionLogReason({
     providerPromptPressure,
@@ -1066,6 +1437,8 @@ export const compactModelMessagesInRun = async ({
       compactionPolicy,
       persistence: "run_scoped",
       nextStepModelName,
+      cacheAlignedPrefix,
+      foregroundAssignment,
     });
     const transcriptSave = startTranscriptSave({
       messages: [],
@@ -1079,15 +1452,13 @@ export const compactModelMessagesInRun = async ({
     registerBackgroundWork?.(transcriptSave.promise.then(() => undefined));
 
     const summaryResult = await summaryPromise;
-    const savedPath = transcriptSave.getSettledPath();
-    const userMessageContext = buildUserMessageContext(sourceUiMessages);
-    const runtimeContext = buildRuntimeContext(sourceUiMessages, modelMessages);
-    let finalSummaryText = appendUserMessageContext(
-      summaryResult.text,
-      userMessageContext,
-    );
-    finalSummaryText = appendRuntimeContext(finalSummaryText, runtimeContext);
-    if (savedPath) finalSummaryText += buildTranscriptNotice(savedPath);
+    const result = buildInRunCompactionResult({
+      summary: summaryResult,
+      sourceUiMessages,
+      modelMessages,
+      todos,
+      savedPath: transcriptSave.getSettledPath(),
+    });
 
     console.info(
       JSON.stringify({
@@ -1109,13 +1480,7 @@ export const compactModelMessagesInRun = async ({
       }),
     );
 
-    return {
-      summaryMessage: buildSummaryMessage(finalSummaryText, todos),
-      summaryText: finalSummaryText,
-      summarizationUsage: summaryResult.usage,
-      userMessageContextTokens: safeCountTokens(userMessageContext),
-      runtimeContextTokens: safeCountTokens(runtimeContext),
-    };
+    return result;
   } catch (error) {
     if (abortSignal?.aborted) throw error;
     const failedAttempt = getSummarizationAttemptFromError(error);
@@ -1265,6 +1630,7 @@ export const checkAndSummarizeIfNeeded = async ({
   systemPromptTokens = 0,
   providerInputTokens = 0,
   preparedInputTokens = 0,
+  preparedInputTokensAuthoritative = false,
   chatSystemPrompt = "",
   tools,
   providerOptions,
@@ -1308,17 +1674,24 @@ export const checkAndSummarizeIfNeeded = async ({
   // Restored or provider-prepared history can exceed the smaller UI estimate.
   // Use the same estimate as the final guard without changing the hard limit.
   const preparedInputPressure = preparedInputTokens > summarizationThreshold;
+  // An authoritative projection already measures what will be sent (for
+  // example after old tool outputs are pruned), so the larger unpruned UI
+  // estimate must not force a summary that request does not need.
+  const estimatedInputPressure =
+    preparedInputTokensAuthoritative && preparedInputTokens > 0
+      ? providerInputTokens > summarizationThreshold
+      : isAboveTokenThreshold(
+          uiMessages,
+          subscription,
+          fileTokens,
+          systemPromptTokens,
+          providerInputTokens,
+          effectiveMaxTokensOverride,
+        );
   if (
     !providerPromptPressure &&
     !preparedInputPressure &&
-    !isAboveTokenThreshold(
-      uiMessages,
-      subscription,
-      fileTokens,
-      systemPromptTokens,
-      providerInputTokens,
-      effectiveMaxTokensOverride,
-    )
+    !estimatedInputPressure
   ) {
     return NO_SUMMARIZATION(uiMessages);
   }

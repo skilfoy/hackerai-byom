@@ -11,6 +11,7 @@ import {
 } from "@/lib/experiments/abliteration-history";
 
 import { api } from "@/convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
 import { ChatSDKError } from "../errors";
 import { abortableDelay } from "@/lib/utils/abortable-delay";
 import { createServiceConvexClient } from "./service-client";
@@ -39,6 +40,7 @@ import type {
   AgentToolApprovalPendingRequest,
   SubscriptionTier,
   NoteCategory,
+  Todo,
 } from "@/types";
 import type {
   UpdateVulnerabilityReportInput,
@@ -136,11 +138,13 @@ const stringifyError = (error: unknown): string => {
   return stringifyRedactedError(error);
 };
 
-const getErrorData = (error: unknown): unknown => {
+const getRawErrorData = (error: unknown): unknown => {
   if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : sanitizeErrorData(data);
+  return (error as { data?: unknown }).data;
 };
+
+const getErrorData = (error: unknown): unknown =>
+  sanitizeErrorData(getRawErrorData(error));
 
 const getJsonByteLength = (value: unknown): number => {
   try {
@@ -221,6 +225,7 @@ const sanitizeErrorDataValue = (
 };
 
 const sanitizeErrorData = (data: unknown): unknown => {
+  if (data === undefined) return undefined;
   const sanitized = sanitizeErrorDataValue(data, 0, new WeakSet<object>());
   const sizeBytes = getJsonByteLength(sanitized);
   if (sizeBytes <= MAX_DATABASE_ERROR_DATA_BYTES) return sanitized;
@@ -279,7 +284,7 @@ const getDatabaseErrorDiagnostic = (error: unknown) => {
   const upstreamHttpError = getUpstreamHttpError(rawMessage);
   if (!upstreamHttpError) {
     return {
-      message: truncateDiagnosticString(rawMessage),
+      message: rawMessage,
       upstreamHttpError: undefined,
     };
   }
@@ -404,6 +409,43 @@ const getRetryableReadErrorReason = (error: unknown): string | undefined => {
   return getRetryableDatabaseErrorReason(error);
 };
 
+const CONVEX_WRITE_LIMIT = /Too many writes per second/i;
+
+// Finish diagnostics can inspect the full redacted cause. Only the boolean
+// escapes this check. Retry policy and metadata still use bounded error data.
+function hasStructuredWriteLimit(data: unknown): boolean {
+  try {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    for (const key of ["causeName", "causeMessage", "message"]) {
+      const field = Object.getOwnPropertyDescriptor(data, key);
+      if (
+        field?.enumerable &&
+        typeof field.value === "string" &&
+        CONVEX_WRITE_LIMIT.test(stringifyError(field.value))
+      )
+        return true;
+    }
+  } catch {
+    // An unreadable diagnostic must not replace the database failure.
+  }
+  return false;
+}
+
+const isConvexWriteRateLimitError = (
+  message: string,
+  dbErrorData: unknown,
+): boolean => {
+  const errorText = [
+    message,
+    getObjectString(dbErrorData, "causeName"),
+    getObjectString(dbErrorData, "causeMessage"),
+    getObjectString(dbErrorData, "message"),
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return CONVEX_WRITE_LIMIT.test(errorText);
+};
+
 const getRetryableSaveMessageErrorReason = (
   error: unknown,
 ): string | undefined => {
@@ -411,15 +453,7 @@ const getRetryableSaveMessageErrorReason = (
   if (retryReason) return retryReason;
 
   const dbErrorData = getErrorData(error);
-  const errorText = [
-    stringifyError(error),
-    getObjectString(dbErrorData, "causeName"),
-    getObjectString(dbErrorData, "causeMessage"),
-    getObjectString(dbErrorData, "message"),
-  ]
-    .filter(Boolean)
-    .join(" ");
-  if (/Too many writes per second/i.test(errorText)) {
+  if (isConvexWriteRateLimitError(stringifyError(error), dbErrorData)) {
     return "convex_write_rate_limited";
   }
 
@@ -460,7 +494,8 @@ const getRetryableReasonForDatabaseOperation = (
 ): string | undefined => {
   if (
     operation === "messages.getMessagesPageForBackend" ||
-    operation === "chats.getChatById"
+    operation === "chats.getChatById" ||
+    operation === "chats.getChatStatusForBackend"
   ) {
     return getRetryableReadErrorReason(error);
   }
@@ -582,16 +617,49 @@ const logChatMessagePreparationFailure = (
   }
 };
 
+type ChatFinishUpdateContext = {
+  phase: "primary" | "provider_retry";
+  // Observed before persistence. This does not describe the save result.
+  outcome: "success" | "error" | "aborted";
+};
+
+function chatFinishLogFields(
+  context: ChatFinishUpdateContext,
+  attempts: number,
+) {
+  try {
+    const { phase, outcome } = context;
+    if (
+      (phase === "primary" || phase === "provider_retry") &&
+      (outcome === "success" || outcome === "error" || outcome === "aborted")
+    ) {
+      return {
+        finish_phase: phase,
+        finish_outcome: outcome,
+        db_attempt_count: attempts,
+      };
+    }
+  } catch {
+    // Diagnostics must never replace the original failure.
+  }
+  return undefined;
+}
+
 const databaseError = (
   operation: string,
   error: unknown,
   metadata: Record<string, unknown> = {},
   deadline?: AbortSignal,
+  logContext?:
+    | { context: ChatFinishUpdateContext; attempts: number }
+    | { userTextLoneSurrogate: boolean },
 ) => {
   const dbErrorName = error instanceof Error ? error.name : typeof error;
-  const { message: dbErrorMessage, upstreamHttpError } =
+  const { message: redactedMessage, upstreamHttpError } =
     getDatabaseErrorDiagnostic(error);
-  const dbErrorData = getErrorData(error);
+  const dbErrorMessage = truncateDiagnosticString(redactedMessage);
+  const rawErrorData = getRawErrorData(error);
+  const dbErrorData = sanitizeErrorData(rawErrorData);
   const isChatNotFound = isChatNotFoundMessageSaveError(operation, dbErrorData);
   const isChatCanceled = isChatCanceledMessageSaveError(operation, dbErrorData);
   const isChatUnauthorized = isChatUnauthorizedError(dbErrorData);
@@ -673,6 +741,20 @@ const databaseError = (
     service: "chat-handler",
     timestamp: new Date().toISOString(),
     ...diagnosticMetadata,
+    // Keep these diagnostics out of PostHog and the returned error metadata.
+    ...(logContext &&
+      "userTextLoneSurrogate" in logContext &&
+      operation === "messages.saveMessage" &&
+      event === "database_operation_failed" && {
+        user_text_lone_surrogate_v1: logContext.userTextLoneSurrogate,
+      }),
+    ...(logContext &&
+      "context" in logContext &&
+      operation === "chats.updateChat" &&
+      event === "database_operation_failed" &&
+      (CONVEX_WRITE_LIMIT.test(redactedMessage) ||
+        hasStructuredWriteLimit(rawErrorData)) &&
+      chatFinishLogFields(logContext.context, logContext.attempts)),
   };
 
   const logLine = JSON.stringify(logPayload);
@@ -702,10 +784,34 @@ type MessagesPageForBackendResult = {
   continueCursor: string | null;
 };
 
+const isExtraStopAtMessageIdValidationError = (error: unknown): boolean => {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return (
+    message.includes("stopAtMessageId") &&
+    /ArgumentValidationError|extra field/i.test(message)
+  );
+};
+
+const isMissingConvexFunctionError = (error: unknown): boolean => {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return /Could not find public function/i.test(message);
+};
+
 const getMessagesPageForBackendWithRetry = async ({
   chatId,
   userId,
   paginationOpts,
+  stopAtMessageId,
   mode,
   regenerate,
   newMessagesCount,
@@ -714,25 +820,39 @@ const getMessagesPageForBackendWithRetry = async ({
   chatId: string;
   userId: string;
   paginationOpts: { numItems: number; cursor: string | null };
+  stopAtMessageId?: string;
   mode?: ChatMode;
   regenerate: boolean;
   newMessagesCount: number;
   retryBudget: { used: number };
 }): Promise<MessagesPageForBackendResult> => {
-  const queryArgs = {
-    serviceKey,
-    chatId,
-    userId,
-    paginationOpts,
-  };
+  let activeStopAtMessageId = stopAtMessageId;
 
   for (let attemptIndex = 0; ; attemptIndex++) {
+    const queryArgs = {
+      serviceKey,
+      chatId,
+      userId,
+      paginationOpts,
+      ...(activeStopAtMessageId
+        ? { stopAtMessageId: activeStopAtMessageId }
+        : {}),
+    };
     try {
       return await getConvexClient().query(
         api.messages.getMessagesPageForBackend,
         queryArgs,
       );
     } catch (error) {
+      if (
+        activeStopAtMessageId &&
+        isExtraStopAtMessageIdValidationError(error)
+      ) {
+        // Deploy-skew guard: if Trigger deploys ahead of Convex, retry without
+        // the optional stopAtMessageId parameter rather than failing the turn.
+        activeStopAtMessageId = undefined;
+        continue;
+      }
       const retryReason = getRetryableReadErrorReason(error);
       const retryDelayMs = GET_MESSAGES_PAGE_RETRY_DELAYS_MS[retryBudget.used];
       if (!retryReason || retryDelayMs === undefined) {
@@ -767,10 +887,13 @@ const getMessagesPageForBackendWithRetry = async ({
   }
 };
 
-export async function getChatById(
-  { id }: { id: string },
+async function queryChatDocumentWithRetry<T>(
+  operation: "chats.getChatById" | "chats.getChatStatusForBackend",
+  queryRef:
+    typeof api.chats.getChatById | typeof api.chats.getChatStatusForBackend,
+  id: string,
   scope?: ConvexCallScope,
-) {
+): Promise<T> {
   let lastRetryReason: string | undefined;
   const reportRetryResult = (
     outcome: "read_succeeded" | "retry_exhausted" | "non_retryable_error",
@@ -786,7 +909,7 @@ export async function getChatById(
           event: "chat_fetch_retry_result",
           service: "chat-handler",
           timestamp: new Date().toISOString(),
-          db_operation: "chats.getChatById",
+          db_operation: operation,
           outcome,
           attempts,
           retry_reason: lastRetryReason,
@@ -810,9 +933,9 @@ export async function getChatById(
     const client = scope?.client ?? getConvexClient();
     for (let attemptIndex = 0; ; attemptIndex++) {
       try {
-        const chat = await client.query(api.chats.getChatById, queryArgs);
+        const chat = await client.query(queryRef, queryArgs);
         reportRetryResult("read_succeeded", attemptIndex + 1);
-        return chat;
+        return chat as T;
       } catch (error) {
         const retryReason = getRetryableReadErrorReason(error);
         const retryDelayMs = GET_CHAT_RETRY_DELAYS_MS[attemptIndex];
@@ -841,7 +964,7 @@ export async function getChatById(
             event: "chat_fetch_retry_scheduled",
             service: "chat-handler",
             timestamp: new Date().toISOString(),
-            db_operation: "chats.getChatById",
+            db_operation: operation,
             retry_reason: retryReason,
             attempt: attemptIndex + 1,
             next_attempt: attemptIndex + 2,
@@ -853,12 +976,113 @@ export async function getChatById(
       }
     }
   } catch (error) {
-    throw databaseError(
-      "chats.getChatById",
-      error,
-      { chat_id: id },
-      scope?.signal,
+    throw databaseError(operation, error, { chat_id: id }, scope?.signal);
+  }
+}
+
+export async function getChatById(
+  { id }: { id: string },
+  scope?: ConvexCallScope,
+): Promise<FunctionReturnType<typeof api.chats.getChatById>> {
+  return queryChatDocumentWithRetry(
+    "chats.getChatById",
+    api.chats.getChatById,
+    id,
+    scope,
+  );
+}
+
+export async function getChatStatusForBackend(
+  { id }: { id: string },
+  scope?: ConvexCallScope,
+): Promise<FunctionReturnType<typeof api.chats.getChatStatusForBackend>> {
+  try {
+    return await queryChatDocumentWithRetry(
+      "chats.getChatStatusForBackend",
+      api.chats.getChatStatusForBackend,
+      id,
+      scope,
     );
+  } catch (error) {
+    // Deploy-skew guard: if Trigger deploys ahead of Convex, fall back to
+    // getChatById until chats:getChatStatusForBackend is live.
+    if (
+      isMissingConvexFunctionError(error) ||
+      isMissingConvexFunctionError((error as { cause?: unknown })?.cause)
+    ) {
+      const fullChat = await getChatById({ id }, scope);
+      if (!fullChat) return null;
+      return {
+        id: fullChat.id,
+        user_id: fullChat.user_id,
+        ...(fullChat.finish_reason !== undefined
+          ? { finish_reason: fullChat.finish_reason }
+          : {}),
+        ...(fullChat.last_run_finished_at !== undefined
+          ? { last_run_finished_at: fullChat.last_run_finished_at }
+          : {}),
+        ...(fullChat.active_stream_id !== undefined
+          ? { active_stream_id: fullChat.active_stream_id }
+          : {}),
+        ...(fullChat.active_trigger_run_id !== undefined
+          ? { active_trigger_run_id: fullChat.active_trigger_run_id }
+          : {}),
+        ...(fullChat.active_agent_approval_session_id !== undefined
+          ? {
+              active_agent_approval_session_id:
+                fullChat.active_agent_approval_session_id,
+            }
+          : {}),
+        ...(fullChat.active_agent_approval_pending !== undefined
+          ? {
+              active_agent_approval_pending:
+                fullChat.active_agent_approval_pending,
+            }
+          : {}),
+        ...(fullChat.active_agent_approval_request
+          ? {
+              active_agent_approval_request: {
+                approvalId: fullChat.active_agent_approval_request.approvalId,
+                toolCallId: fullChat.active_agent_approval_request.toolCallId,
+                ...(fullChat.active_agent_approval_request.sourceRunId !==
+                undefined
+                  ? {
+                      sourceRunId:
+                        fullChat.active_agent_approval_request.sourceRunId,
+                    }
+                  : {}),
+                ...(fullChat.active_agent_approval_request.sourceAgentId !==
+                undefined
+                  ? {
+                      sourceAgentId:
+                        fullChat.active_agent_approval_request.sourceAgentId,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(fullChat.active_agent_user_wait
+          ? {
+              active_agent_user_wait: {
+                runId: fullChat.active_agent_user_wait.runId,
+                toolCallId: fullChat.active_agent_user_wait.toolCallId,
+                tokenId: fullChat.active_agent_user_wait.tokenId,
+                status: fullChat.active_agent_user_wait.status,
+              },
+            }
+          : {}),
+        ...(fullChat.canceled_at !== undefined
+          ? { canceled_at: fullChat.canceled_at }
+          : {}),
+        ...(fullChat.deletion_started_at !== undefined
+          ? { deletion_started_at: fullChat.deletion_started_at }
+          : {}),
+        ...(fullChat.default_model_slug !== undefined
+          ? { default_model_slug: fullChat.default_model_slug }
+          : {}),
+      };
+    }
+    throw error;
   }
 }
 
@@ -981,6 +1205,98 @@ export async function deleteChatForBackend({
       chat_id: chatId,
       user_id: userId,
     });
+  }
+}
+
+/** Must match convex/messages.ts regenerate chain functions. */
+const REGENERATE_CHAIN_MISMATCH_CODE = "REGENERATE_CHAIN_MISMATCH";
+
+const regenerateChainError = (error: unknown) =>
+  hasDatabaseErrorCode(getErrorData(error), REGENERATE_CHAIN_MISMATCH_CODE)
+    ? new ChatSDKError(
+        "bad_request:chat",
+        "This conversation changed before the answer could be replaced. Reload and try again.",
+        { regenerate_chain_mismatch: true },
+      )
+    : undefined;
+
+/**
+ * Deferred free Ask regeneration, before the provider starts: confirms the
+ * owned trailing chain is exactly the one the client is replacing. Read-only;
+ * the saved answer stays in place. A changed chain is a definitive refusal
+ * the client recovers from by restoring its snapshot.
+ */
+export async function validateFreeAskRegenerateChain({
+  chatId,
+  userId,
+  expectedAssistantIds,
+}: {
+  chatId: string;
+  userId: string;
+  expectedAssistantIds: string[];
+}): Promise<void> {
+  const operation = "messages.validateRegenerateChainForBackend";
+  try {
+    await getConvexClient().query(
+      api.messages.validateRegenerateChainForBackend,
+      { serviceKey, chatId, userId, expectedAssistantIds },
+    );
+  } catch (error) {
+    throw (
+      regenerateChainError(error) ??
+      databaseError(operation, error, { chat_id: chatId, user_id: userId })
+    );
+  }
+}
+
+/**
+ * Deferred free Ask regeneration, after the replacement reply was durably
+ * saved: deletes only the verified old chain. Convex refuses (preserving
+ * everything) unless the replacement is the newest saved answer followed by
+ * exactly the expected old chain.
+ */
+export async function commitFreeAskRegenerateChain({
+  chatId,
+  userId,
+  expectedAssistantIds,
+  replacementAssistantId,
+  supersededAssistantId,
+  todos,
+}: {
+  chatId: string;
+  userId: string;
+  expectedAssistantIds: string[];
+  replacementAssistantId: string;
+  /**
+   * Server-generated ID of this request's own primary attempt, passed only
+   * when a provider retry produced the replacement. Never client input.
+   */
+  supersededAssistantId?: string;
+  /** The run's final merged todos. */
+  todos?: Todo[];
+}): Promise<void> {
+  const operation = "messages.deleteRegenerateChainForBackend";
+  try {
+    await getConvexClient().mutation(
+      api.messages.deleteRegenerateChainForBackend,
+      {
+        serviceKey,
+        chatId,
+        userId,
+        expectedAssistantIds,
+        replacementAssistantId,
+        ...(supersededAssistantId !== undefined && { supersededAssistantId }),
+        // Same intent as the client regenerate path: the replaced answer
+        // must not survive in a summary of the conversation.
+        resetSummary: true,
+        ...(todos !== undefined && { todos }),
+      },
+    );
+  } catch (error) {
+    throw (
+      regenerateChainError(error) ??
+      databaseError(operation, error, { chat_id: chatId, user_id: userId })
+    );
   }
 }
 
@@ -1209,6 +1525,7 @@ export async function saveMessage({
   userInitiatedAbort?: boolean;
   abliterationRouting?: AbliterationRoutingMarker;
 }) {
+  let userTextLoneSurrogate: boolean | undefined;
   let fixedParts = message.parts;
   let partsForSave = message.parts;
   let persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
@@ -1365,6 +1682,22 @@ export async function saveMessage({
         const retryReason = getRetryableSaveMessageErrorReason(error);
         const retryDelayMs = SAVE_MESSAGE_RETRY_DELAYS_MS[attemptIndex];
         if (!retryReason || retryDelayMs === undefined) {
+          // Convex can hide invalid arguments behind a generic server error.
+          // Inspect only the final failed payload and never change its text.
+          if (
+            retryReason === "convex_server_error" &&
+            mutationArgs.role === "user" &&
+            partsForSave.length === 1
+          ) {
+            try {
+              const part = partsForSave[0];
+              if (part?.type === "text" && typeof part.text === "string") {
+                userTextLoneSurrogate = !part.text.isWellFormed();
+              }
+            } catch {
+              // Preserve the database failure if the diagnostic is unavailable.
+            }
+          }
           throw error;
         }
 
@@ -1419,6 +1752,9 @@ export async function saveMessage({
         ...persistenceDiagnostics,
       },
       signal,
+      userTextLoneSurrogate === undefined
+        ? undefined
+        : { userTextLoneSurrogate },
     );
   }
 }
@@ -1531,30 +1867,34 @@ export async function handleInitialChatAndUserMessage(
   }
 }
 
-export async function updateChat({
-  chatId,
-  title,
-  finishReason,
-  todos,
-  defaultModelSlug,
-  sandboxType,
-  selectedModel,
-  expectedActiveTriggerRunId,
-}: {
-  chatId: string;
-  title?: string;
-  finishReason?: string;
-  todos?: Array<{
-    id: string;
-    content: string;
-    status: "pending" | "in_progress" | "completed" | "cancelled";
-    sourceMessageId?: string;
-  }>;
-  defaultModelSlug?: "ask" | "agent";
-  sandboxType?: string;
-  selectedModel?: string;
-  expectedActiveTriggerRunId?: string;
-}) {
+export async function updateChat(
+  {
+    chatId,
+    title,
+    finishReason,
+    todos,
+    defaultModelSlug,
+    sandboxType,
+    selectedModel,
+    expectedActiveTriggerRunId,
+  }: {
+    chatId: string;
+    title?: string;
+    finishReason?: string;
+    todos?: Array<{
+      id: string;
+      content: string;
+      status: "pending" | "in_progress" | "completed" | "cancelled";
+      sourceMessageId?: string;
+    }>;
+    defaultModelSlug?: "ask" | "agent";
+    sandboxType?: string;
+    selectedModel?: string;
+    expectedActiveTriggerRunId?: string;
+  },
+  // Never sent to Convex; only labels a terminal write-limit failure.
+  finishContext?: ChatFinishUpdateContext,
+) {
   const mutationArgs = {
     serviceKey,
     chatId,
@@ -1579,9 +1919,15 @@ export async function updateChat({
       const retryReason = getRetryableDatabaseErrorReason(error);
       const retryDelayMs = UPDATE_CHAT_RETRY_DELAYS_MS[attemptIndex];
       if (!retryReason || retryDelayMs === undefined) {
-        throw databaseError("chats.updateChat", error, {
-          chat_id: chatId,
-        });
+        throw databaseError(
+          "chats.updateChat",
+          error,
+          { chat_id: chatId },
+          undefined,
+          finishContext
+            ? { context: finishContext, attempts: attemptIndex + 1 }
+            : undefined,
+        );
       }
 
       console.warn(
@@ -1669,6 +2015,7 @@ export async function getMessagesByChatId({
   subscription,
   mode,
   useClientMessagesForRegenerate,
+  includeUnprojectedSavedMessages = false,
   agentModelContextEnabled = false,
   agentContextPolicy = agentModelContextEnabled ? "expanded" : "baseline",
 }: {
@@ -1679,6 +2026,8 @@ export async function getMessagesByChatId({
   regenerate?: boolean;
   mode?: import("@/types").ChatMode;
   useClientMessagesForRegenerate?: boolean;
+  /** Opt in to the bounded saved rows before client merge and projection. */
+  includeUnprojectedSavedMessages?: boolean;
   /** Shorthand for the `expanded` policy, retained for existing callers. */
   agentModelContextEnabled?: boolean;
   /** The run's resolved context policy; takes precedence over the shorthand. */
@@ -1711,22 +2060,41 @@ export async function getMessagesByChatId({
     chat = await getChatById({ id: chatId });
     isNewChat = !chat;
 
-    const shouldUseClientMessagesForRegenerate =
+    const shouldMergeClientMessagesForRegenerate =
       !!regenerate &&
       !!useClientMessagesForRegenerate &&
       Array.isArray(newMessages) &&
       newMessages.length > 0 &&
       hasRestageableLocalDesktopAttachments(newMessages);
 
-    if (!isNewChat && shouldUseClientMessagesForRegenerate) {
-      // Persisted local desktop attachments are saved without source paths.
-      // When the current client still has those paths, use that trimmed
-      // history for this regenerate so the files can be staged again.
-      existingMessages = newMessages;
-    }
+    // Persisted local desktop attachments are saved without source paths.
+    // Keep Convex history authoritative and merge only the restageable client
+    // user message(s) by ID so regenerate does not require uploading full
+    // conversation history.
+    const mergeRestageableClientMessages = (
+      history: UIMessage[],
+    ): UIMessage[] => {
+      if (!shouldMergeClientMessagesForRegenerate) return history;
+      const restageableById = new Map<string, UIMessage>();
+      for (const message of newMessages) {
+        if (
+          message.role === "user" &&
+          hasRestageableLocalDesktopAttachments([message])
+        ) {
+          restageableById.set(message.id, message);
+        }
+      }
+      if (restageableById.size === 0) return history;
+      if (history.length === 0) return newMessages;
+      return history.map((stored) =>
+        stored.role === "user"
+          ? (restageableById.get(stored.id) ?? stored)
+          : stored,
+      );
+    };
 
     // Only fetch existing messages if chat exists
-    if (!isNewChat && !shouldUseClientMessagesForRegenerate) {
+    if (!isNewChat) {
       try {
         // Fetch latest summary only if chat has a summary ID
         const latestSummary =
@@ -1763,6 +2131,7 @@ export async function getMessagesByChatId({
             chatId,
             userId,
             paginationOpts: { numItems: PAGE_SIZE, cursor },
+            stopAtMessageId: latestSummary?.summary_up_to_message_id,
             mode,
             regenerate: !!regenerate,
             newMessagesCount: newMessages.length,
@@ -1796,7 +2165,7 @@ export async function getMessagesByChatId({
               existingChrono.pop();
           }
           const candidate = regenerate
-            ? existingChrono
+            ? mergeRestageableClientMessages(existingChrono)
             : appendNewClientMessages(existingChrono);
 
           // Incrementally fetch file tokens only for new file IDs not yet cached
@@ -1956,8 +2325,13 @@ export async function getMessagesByChatId({
           existingMessages = [];
         } else if (!truncatedFromLoop) {
           // Use all fetched messages chronologically as existing
-          existingMessages = [...fetchedDesc].reverse();
+          existingMessages = mergeRestageableClientMessages(
+            [...fetchedDesc].reverse(),
+          );
         } else {
+          const savedHistory = includeUnprojectedSavedMessages
+            ? { unprojectedSavedMessages: [...fetchedDesc].reverse() }
+            : {};
           // Apply summary if it exists, except during regeneration where the
           // deleted assistant response must not leak back into the new run.
           if (latestSummary && !regenerate) {
@@ -2044,6 +2418,7 @@ export async function getMessagesByChatId({
 
             return {
               truncatedMessages: truncatedWithSummary,
+              ...savedHistory,
               chat,
               isNewChat,
               fileTokens: fileTokensFromLoop,
@@ -2094,6 +2469,7 @@ export async function getMessagesByChatId({
           // No summary injection (ask mode or no summary), return as normal
           return {
             truncatedMessages: truncatedFromLoop,
+            ...savedHistory,
             chat,
             isNewChat,
             fileTokens: fileTokensFromLoop,
@@ -2114,7 +2490,10 @@ export async function getMessagesByChatId({
           db_error_data: getErrorData(error),
         });
 
-        if (newMessages.length === 0) {
+        if (
+          newMessages.length === 0 ||
+          shouldMergeClientMessagesForRegenerate
+        ) {
           throw databaseError("messages.getMessagesPageForBackend", error, {
             chat_id: chatId,
             user_id: userId,
@@ -2239,7 +2618,7 @@ export async function getUserCustomization({ userId }: { userId: string }) {
       },
     );
     return userCustomization;
-  } catch (error) {
+  } catch {
     // If no customization found or error, return null
     return null;
   }
@@ -2423,7 +2802,7 @@ export async function getActiveTriggerRun({ chatId }: { chatId: string }) {
       serviceKey,
       chatId,
     });
-  } catch (error) {
+  } catch {
     return null;
   }
 }
@@ -2442,7 +2821,7 @@ export async function startStream({
       streamId,
     });
     return;
-  } catch (error) {
+  } catch {
     throw new ChatSDKError("bad_request:database", "Failed to start stream");
   }
 }
@@ -2469,7 +2848,7 @@ export async function prepareForNewStream(
       },
     );
     return;
-  } catch (error) {
+  } catch {
     throw new ChatSDKError(
       // The caller's expired deadline is temporary, as for the other writes.
       scope?.signal?.aborted ? "offline:database" : "bad_request:database",
@@ -2488,7 +2867,7 @@ export async function getCancellationStatus({ chatId }: { chatId: string }) {
       },
     );
     return status;
-  } catch (error) {
+  } catch {
     // Silently return null on error for cancellation checks
     return null;
   }

@@ -1,16 +1,19 @@
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
-import { splitProviderToolCallBatches } from "@/lib/chat/provider-tool-call-batches";
 import {
+  countMissingCompactionSections,
   getStructuredCompactionPrompt,
   renderStructuredCompaction,
 } from "./structured-summary";
 import {
   UIMessage,
   generateText,
+  streamText,
   LanguageModel,
   ToolSet,
   ModelMessage,
 } from "ai";
+import { isInferenceCyberModel } from "@/lib/ai/inference";
+import { prepareInferenceSummary } from "./inference-summary";
 import { v4 as uuidv4 } from "uuid";
 import {
   getMaxTokensForSubscription,
@@ -41,7 +44,10 @@ import {
 } from "./prompts";
 import { buildTodoContext } from "../todo-context";
 import type { RetainedTailMetadata } from "./retained-tail";
-import { InvalidCompactionSummaryError } from "./startup-compaction";
+import {
+  InvalidCompactionSummaryError,
+  markCompactionStreamError,
+} from "./startup-compaction";
 import { extractOpenRouterMetadata } from "@/lib/api/openrouter-metadata";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import { isValidTokenCount } from "@/lib/token-usage";
@@ -422,6 +428,54 @@ export const compactModelMessagesForSummarization = <T extends ModelMessage>(
   return changed ? compacted : messages;
 };
 
+// The SDK or provider may fetch tool images even for a text summary.
+// Project only bounded summary requests. The cached prefix, retained tail
+// and replay history must keep their original tool results.
+const replaceToolResultMediaUrlsForSummary = (
+  messages: ModelMessage[],
+): ModelMessage[] =>
+  messages.map((message) => {
+    if (
+      (message.role !== "tool" && message.role !== "assistant") ||
+      !Array.isArray(message.content)
+    )
+      return message;
+
+    let changed = false;
+    const content = message.content.map((part) => {
+      if (
+        part.type !== "tool-result" ||
+        part.output?.type !== "content" ||
+        !Array.isArray(part.output.value)
+      ) {
+        return part;
+      }
+
+      let replaced = false;
+      const value = part.output.value.map((item) => {
+        if (
+          item &&
+          typeof item === "object" &&
+          "type" in item &&
+          (item.type === "image-url" || item.type === "file-url")
+        ) {
+          replaced = true;
+          return toTextModelContentPart(
+            item.type === "image-url"
+              ? "[Attached image: URL omitted for summary]"
+              : "[Attached file: URL omitted for summary]",
+          );
+        }
+        return item;
+      });
+      if (!replaced) return part;
+      changed = true;
+      return { ...part, output: { ...part.output, value } };
+    });
+    // Each replacement keeps the original role and part discriminants.
+    return changed ? ({ ...message, content } as ModelMessage) : message;
+  });
+
 const getToolPartIds = (
   message: ModelMessage,
   partType: "tool-call" | "tool-result",
@@ -435,65 +489,6 @@ const getToolPartIds = (
       ? [partRecord.toolCallId]
       : [];
   });
-};
-
-/**
- * Return the newest complete assistant tool-call plus matching tool-result
- * transaction. Keeping this structure beside a generated summary prevents a
- * model from repeating successful work when the summary omits its completion.
- */
-export const getLatestCompletedToolTransaction = (
-  messages: ModelMessage[],
-): ModelMessage[] => {
-  for (
-    let assistantIndex = messages.length - 1;
-    assistantIndex >= 0;
-    assistantIndex--
-  ) {
-    const assistantMessage = messages[assistantIndex];
-    if (assistantMessage.role !== "assistant") continue;
-
-    const toolCallIds = getToolPartIds(assistantMessage, "tool-call");
-    if (toolCallIds.length === 0) continue;
-
-    const expectedToolCallIds = new Set(toolCallIds);
-    const completedToolCallIds = new Set<string>();
-    const toolMessages: ModelMessage[] = [];
-
-    for (
-      let messageIndex = assistantIndex + 1;
-      messageIndex < messages.length;
-      messageIndex++
-    ) {
-      const message = messages[messageIndex];
-      if (message.role !== "tool") break;
-
-      const resultIds = getToolPartIds(message, "tool-result");
-      if (resultIds.length === 0) continue;
-      if (
-        resultIds.some((toolCallId) => !expectedToolCallIds.has(toolCallId))
-      ) {
-        return [];
-      }
-
-      resultIds.forEach((toolCallId) => completedToolCallIds.add(toolCallId));
-      toolMessages.push(message);
-    }
-
-    if (
-      toolMessages.length === 0 ||
-      toolCallIds.some((toolCallId) => !completedToolCallIds.has(toolCallId))
-    ) {
-      return [];
-    }
-
-    return compactModelMessagesForSummarization([
-      assistantMessage,
-      ...toolMessages,
-    ]);
-  }
-
-  return [];
 };
 
 const stringifySummaryMessages = (messages: ModelMessage[]): string => {
@@ -820,28 +815,41 @@ export const generateSummaryText = async (
     timeout?: number;
     maxRetries?: number;
     structuredSummary?: boolean;
+    preservePrefix?: boolean;
     maxOutputTokens?: number;
+    onHistoryEstimated?: (tokens: number) => void;
     onDiscardedUsage?: (usage: SummarizationUsage) => void;
     validateText?: (text: string) => boolean;
+    /** Replaces only the mode's checkpoint instruction; framing is unchanged. */
+    summarizationPrompt?: string;
+    /** Runs once, after local input checks, just before the provider request. */
+    onDispatch?: () => void;
   },
 ): Promise<{ text: string; usage: SummarizationUsage }> => {
-  const summarizationPrompt = generationOptions?.structuredSummary
-    ? getStructuredCompactionPrompt(mode)
-    : getSummarizationPrompt(mode);
+  const summarizationPrompt =
+    generationOptions?.summarizationPrompt ??
+    (generationOptions?.structuredSummary
+      ? getStructuredCompactionPrompt(mode)
+      : getSummarizationPrompt(mode));
 
   const incrementalNote = hasExistingSummary
     ? `\n\n${INCREMENTAL_SUMMARIZATION_INSTRUCTIONS}`
     : "";
 
   // Tools are included solely to match the main streamText prefix for provider
-  // cache-hits. Execute functions are replaced with no-ops so that if the model
-  // attempts a tool call it gets an empty result and continues with text.
+  // cache hits. Never run live tools or their streaming callbacks. A tool
+  // finish fails summary validation and takes the ordinary recovery path.
   const nopTools = tools
     ? Object.fromEntries(
         Object.entries(tools).map(([name, tool]) => [
           name,
           {
             ...tool,
+            onInputStart: undefined,
+            onInputDelta: undefined,
+            onInputAvailable: undefined,
+            needsApproval: false,
+            toModelOutput: undefined,
             execute: async () =>
               "Tool calls are not allowed during summarization.",
           },
@@ -854,21 +862,42 @@ export const generateSummaryText = async (
     (await convertToModelMessagesWithSteers(messagesToSummarize, {
       tools: tools ? createPromptSerializationTools(tools) : undefined,
     }));
-  const compactedModelMessages = compactModelMessagesForSummarization(
-    sourceModelMessages as ModelMessage[],
-  );
-  const boundedModelMessages = boundModelMessagesForSummarization(
-    compactedModelMessages,
-    { maxInputTokens: summaryInputMaxTokens },
-  );
-  const summaryModelMessages = boundedModelMessages;
+  let summaryModelMessages: ModelMessage[];
+  if (generationOptions?.preservePrefix) {
+    // Keep the exact cached conversation prefix untouched so the active
+    // provider (e.g. morph/fp8) hits its KV prompt cache instead of re-prefilling.
+    const prefixTokens = estimateSummaryInputTokens(
+      sourceModelMessages as ModelMessage[],
+    );
+    if (prefixTokens > summaryInputMaxTokens) {
+      throw new Error(
+        `Cache-aligned summary prefix exceeds input budget (${prefixTokens} > ${summaryInputMaxTokens})`,
+      );
+    }
+    summaryModelMessages = sourceModelMessages as ModelMessage[];
+  } else {
+    const history = sourceModelMessages as ModelMessage[];
+    const compactedModelMessages = compactModelMessagesForSummarization(
+      replaceToolResultMediaUrlsForSummary(
+        isInferenceCyberModel(getLanguageModelIdentifier(languageModel))
+          ? prepareInferenceSummary(history)
+          : history,
+      ),
+    );
+    summaryModelMessages = boundModelMessagesForSummarization(
+      compactedModelMessages,
+      { maxInputTokens: summaryInputMaxTokens },
+    );
+  }
   const estimatedCompactedInputTokens =
     estimateSummaryInputTokens(summaryModelMessages);
   if (sourceModelMessages.length > 0 && summaryModelMessages.length === 0) {
     throw new Error("Summary input budget cannot retain any source history");
   }
 
-  const result = await generateText({
+  // The bounded history is known even if the provider never returns usage.
+  generationOptions?.onHistoryEstimated?.(estimatedCompactedInputTokens);
+  const request = {
     model: languageModel,
     ...(generationOptions?.maxOutputTokens !== undefined && {
       maxOutputTokens: generationOptions.maxOutputTokens,
@@ -891,7 +920,30 @@ export const generateSummaryText = async (
         content: `${summarizationPrompt}${incrementalNote}\n\nSummarize the above conversation using the structured format. Output ONLY the summary — do not continue the conversation or role-play as the assistant.`,
       },
     ],
-  });
+  };
+
+  // Match the foreground transport only for a captured Flash prefix. Reading
+  // steps drains the single SDK step and retains its raw usage and metadata.
+  let streamError: unknown;
+  const generate = async () => {
+    if (!generationOptions?.preservePrefix) return generateText(request);
+    const stream = streamText({
+      ...request,
+      experimental_include: { requestBody: false },
+      onError: ({ error }) => {
+        streamError ??= error;
+      },
+    });
+    try {
+      const [step] = await stream.steps;
+      return step;
+    } catch (error) {
+      // The SDK can reject with NoOutputGeneratedError after a provider error.
+      throw markCompactionStreamError(streamError ?? error);
+    }
+  };
+  if (!abortSignal?.aborted) generationOptions?.onDispatch?.();
+  const result = await generate();
 
   const routerMetadata = extractOpenRouterMetadata(result);
   const providerCost =
@@ -939,6 +991,7 @@ export const generateSummaryText = async (
   // usage separately before trying a differently priced bounded fallback.
   if (
     abortSignal?.aborted ||
+    streamError != null ||
     !result.text.trim() ||
     result.finishReason !== "stop" ||
     summaryText === null ||
@@ -946,6 +999,7 @@ export const generateSummaryText = async (
   ) {
     generationOptions?.onDiscardedUsage?.(usage);
     abortSignal?.throwIfAborted();
+    if (streamError != null) throw markCompactionStreamError(streamError);
     const reason = !result.text.trim()
       ? usage.reasoningTokens && usage.reasoningTokens > 0
         ? "reasoning_only"
@@ -956,6 +1010,9 @@ export const generateSummaryText = async (
     throw new InvalidCompactionSummaryError(
       reason,
       reason === "missing_sections" ? structured?.failureKind : undefined,
+      reason === "missing_sections" && !structured
+        ? countMissingCompactionSections(result.text, mode)
+        : undefined,
     );
   }
   return { text: summaryText, usage };

@@ -23,6 +23,12 @@ const labeled = {
   facts: {
     requests: ["web_or_api_security_testing" as const],
     authorization: ["bug_bounty_scope" as const],
+    citations: [
+      {
+        fact: "bug_bounty_scope" as const,
+        userMessageIndices: [2],
+      },
+    ],
   },
 };
 const usage = {
@@ -43,7 +49,7 @@ function receiptFor(
     userId: "user_subject",
     stripeInvoiceId: "in_synthetic1",
     paidAt: 1,
-    version: "new-payer-review-v6",
+    version: "new-payer-review-v8",
     review: labeled,
     usage,
     record,
@@ -62,7 +68,7 @@ describe("recordNewPayerReviewReceipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: 1,
       runId: "run_scheduled1",
-      version: "new-payer-review-v6",
+      version: "new-payer-review-v8",
       status: "labeled",
       verdict: "legitimate",
       categories: [],
@@ -77,6 +83,7 @@ describe("recordNewPayerReviewReceipt", () => {
         truncated: false,
       },
     });
+    expect(record.mock.calls[0][0]).not.toHaveProperty("citations");
   });
 
   it("reports an unlabeled review as insufficient evidence, and tolerates an older usage read", async () => {
@@ -94,7 +101,7 @@ describe("recordNewPayerReviewReceipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: 1,
       runId: "run_scheduled1",
-      version: "new-payer-review-v6",
+      version: "new-payer-review-v8",
       status: "unavailable",
       verdict: "insufficient_evidence",
       categories: [],

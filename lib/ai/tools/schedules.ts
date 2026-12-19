@@ -6,13 +6,26 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
-import { canAgentUseSchedules } from "@/lib/schedules/access";
+import {
+  canAgentUseSchedules,
+  canUseScheduledAgentRuns,
+} from "@/lib/schedules/access";
+import {
+  MAX_AGENT_PROMPT_LENGTH,
+  SCHEDULED_RUN_CAP_DOLLARS,
+  validateAgentPrompt,
+  type ScheduledAgentRunTemplate,
+} from "@/lib/schedules/agent-run";
 import {
   describeTiming,
   MIN_INTERVAL_MINUTES,
   validateSchedule,
   type ScheduleTiming,
 } from "@/lib/schedules/recurrence";
+import {
+  rejectionReasonForMessage,
+  type ScheduleRejectionReason,
+} from "@/lib/schedules/rejections";
 import {
   SCHEDULE_EVENT,
   scheduleEventProperties,
@@ -53,6 +66,15 @@ const manageSchedulesInputSchema = z
       .max(80)
       .optional()
       .describe("Short schedule name. Required for create."),
+    prompt: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_AGENT_PROMPT_LENGTH)
+      .optional()
+      .describe(
+        "Creates a paused Agent task for this chat. Write a self-contained request naming the exact targets. Only the user can edit or activate it in /schedules. Omit for a read-only Findings report.",
+      ),
     cadence: z
       .enum(["once", "interval", "weekly"])
       .optional()
@@ -98,20 +120,32 @@ const manageSchedulesInputSchema = z
 export type ManageSchedulesInput = z.infer<typeof manageSchedulesInputSchema>;
 
 const manageSchedulesTool = {
-  description: `Manage the user's scheduled Findings reports. A schedule periodically reads the user's saved Findings (vulnerability reports) and posts a read-only summary of new and repeated Findings into its own report chat. It runs no scans, commands or Agent work, and it never contacts targets. Use it only when the user asks to see, create, change, pause or resume a report schedule. Call list first to get schedule ids. The user can also manage schedules at /schedules.`,
+  description: `Manage the user's schedules. Two kinds:
+- Agent task (with prompt): each run sends the prompt to this chat and starts a full, unattended Agent run in the cloud sandbox with Full access. It costs usage like any run and stops at a $${SCHEDULED_RUN_CAP_DOLLARS} per-run cap. Repeats at most every 6 hours; at most 3 can be active. Before creating one, confirm with the user the exact targets, that they are authorized to test them on that schedule, and the timing.
+- Findings report (no prompt): periodically posts a read-only summary of the user's saved Findings into its own chat. It runs no Agent work and never contacts targets.
+Agent tasks are created paused. Only the user can edit or activate them in /schedules. Tell the user to review the task there and select Resume to activate it.
+Use it only when the user asks to see, create, change, pause or resume a schedule. Call list first to get schedule ids. The user can also manage schedules at /schedules.`,
   inputSchema: manageSchedulesInputSchema,
 };
 
 type Failure = {
   success: false;
   error: "unavailable" | "invalid" | "not_found" | "general";
+  /** Set on refusals; absent when the change failed with an error. */
+  reason?: ScheduleRejectionReason;
   message: string;
 };
-const failure = (error: Failure["error"], message: string): Failure => ({
-  success: false,
-  error,
-  message,
-});
+
+const ERROR_FOR: Partial<
+  Record<ScheduleRejectionReason, Exclude<Failure["error"], "general">>
+> = {
+  account_unavailable: "unavailable",
+  plan_check_failed: "unavailable",
+  agent_tasks_unavailable: "unavailable",
+  requires_user_confirmation: "unavailable",
+  requires_cloud_full_access: "unavailable",
+  not_found: "not_found",
+};
 
 /**
  * The timing described by the input, or undefined when no cadence was given.
@@ -149,6 +183,7 @@ export function timingFromInput(
 type ListedSchedule = {
   id: string;
   name: string;
+  prompt?: string;
   timing: ScheduleTiming;
   nextAt: number | null;
   state: "active" | "paused" | "archived";
@@ -162,6 +197,8 @@ const iso = (at: number | null | undefined) =>
 const describeSchedule = (row: ListedSchedule) => ({
   schedule_id: row.id,
   name: row.name,
+  kind: row.prompt !== undefined ? "agent_task" : "findings_report",
+  ...(row.prompt !== undefined && { prompt: row.prompt }),
   state: row.state,
   cadence: describeTiming(row.timing),
   timing: row.timing,
@@ -183,6 +220,11 @@ const OPERATION: Record<
 export const createManageSchedules = (
   context: ToolContext,
   organizationId?: string,
+  /**
+   * This run's settings, present only when the run needs nobody's approval
+   * (cloud sandbox, Full access): only such a run can create Agent tasks.
+   */
+  agentRun?: ScheduledAgentRunTemplate,
 ) =>
   tool({
     ...manageSchedulesTool,
@@ -194,22 +236,38 @@ export const createManageSchedules = (
       };
       let outcome: ScheduleEvent["outcome"] = "failed";
       let cadence: ScheduleEvent["cadence"];
+      let rejection: ScheduleRejectionReason | undefined;
+      const reject = (
+        reason: ScheduleRejectionReason,
+        message: string,
+      ): Failure => {
+        outcome = "rejected";
+        rejection = reason;
+        return {
+          success: false,
+          error: ERROR_FOR[reason] ?? "invalid",
+          reason,
+          message,
+        };
+      };
       try {
         // Re-checked on every call against the current plan, not the tier
-        // the run started with, so a stale assignment or a downgrade during
-        // a long run can't change schedules. Pausing stays available, as on
-        // the schedules page.
-        const enabled = await canAgentUseSchedules(
-          context.userID,
-          getCurrentAgentEntitlementContext({
-            userId: context.userID,
-            organizationId,
-          }).then(({ subscription }) => subscription),
-        );
+        // the run started with, so a downgrade during a long run can't
+        // change schedules. Pausing stays available, as on the schedules
+        // page.
+        const currentPlan = getCurrentAgentEntitlementContext({
+          userId: context.userID,
+          organizationId,
+        }).then(({ subscription }) => subscription);
+        const enabled = await canAgentUseSchedules(currentPlan);
         if (!enabled && action !== "pause") {
-          outcome = "rejected";
-          return failure(
-            "unavailable",
+          if (enabled === null)
+            return reject(
+              "plan_check_failed",
+              "Couldn't verify your plan. Nothing was changed. Try again in a moment.",
+            );
+          return reject(
+            "account_unavailable",
             "Schedules aren't available for this account.",
           );
         }
@@ -228,20 +286,41 @@ export const createManageSchedules = (
               .map(describeSchedule),
           };
         }
-        if (!input.schedule_id && action !== "create") {
-          outcome = "rejected";
-          return failure("invalid", "Give the schedule_id from list.");
-        }
+        if (!input.schedule_id && action !== "create")
+          return reject("invalid", "Give the schedule_id from list.");
         // Resolving the id from the owner's list first turns a stale or
         // invented id into not_found instead of a malformed-id error.
         const existing = input.schedule_id
           ? (await list()).find((row) => row.id === input.schedule_id)
           : undefined;
-        if (action !== "create" && !existing) {
-          outcome = "rejected";
-          return failure("not_found", "Schedule not found.");
-        }
+        if (action !== "create" && !existing)
+          return reject("not_found", "Schedule not found.");
         let id = existing?.id as Id<"finding_report_schedules"> | undefined;
+        const isAgent =
+          action === "create"
+            ? input.prompt !== undefined
+            : existing?.prompt !== undefined;
+        if (isAgent && action !== "pause") {
+          if (action !== "create")
+            return reject(
+              "requires_user_confirmation",
+              "Only the user can edit or resume an Agent task in /schedules.",
+            );
+          // The run passes no template unless it uses the cloud sandbox with
+          // Full access; which setting differs is not known here.
+          if (!agentRun)
+            return reject(
+              "requires_cloud_full_access",
+              "Agent tasks run unattended, so they need Agent mode with the cloud sandbox and Full access. Ask the user to switch, then try again.",
+            );
+          if (
+            !(await canUseScheduledAgentRuns(context.userID, await currentPlan))
+          )
+            return reject(
+              "agent_tasks_unavailable",
+              "Scheduled Agent tasks are unavailable right now. Try again later or schedule a Findings report (no prompt).",
+            );
+        }
         if (action === "pause" || action === "resume") {
           await db.mutation(api.findingReports.setState, {
             ...owner,
@@ -257,9 +336,13 @@ export const createManageSchedules = (
               name: input.name ?? existing?.name,
               timing,
             });
+            if (input.prompt !== undefined && !isAgent)
+              throw new Error(
+                "This schedule is a Findings report. Create a new schedule with a prompt instead.",
+              );
+            if (isAgent) validateAgentPrompt(input.prompt ?? existing?.prompt);
           } catch (error) {
-            outcome = "rejected";
-            return failure(
+            return reject(
               "invalid",
               error instanceof Error ? error.message : "Check the schedule.",
             );
@@ -269,6 +352,12 @@ export const createManageSchedules = (
             ...definition,
             ...(action === "update" && id && { id }),
             ...(organizationId && { organizationId }),
+            ...(isAgent && {
+              ...(input.prompt !== undefined && { prompt: input.prompt }),
+              agentRun,
+              // A new task continues this chat.
+              ...(action === "create" && { chatId: context.chatId }),
+            }),
           });
         }
         outcome = "success";
@@ -287,23 +376,23 @@ export const createManageSchedules = (
           action,
           schedule_id: id,
           ...(saved && { schedule: describeSchedule(saved) }),
+          ...(isAgent &&
+            action === "create" && {
+              note: `Saved paused. The user must review this task in /schedules and select Resume. Each run posts here and costs up to $${SCHEDULED_RUN_CAP_DOLLARS}.`,
+            }),
           manage_url: "/schedules",
         };
       } catch (error) {
         if (abortSignal?.aborted) throw error;
         // Convex rejects with fixed, user-facing strings (limits, archived,
         // not found); anything else stays generic.
-        if (error instanceof ConvexError && typeof error.data === "string") {
-          outcome = "rejected";
-          return failure(
-            error.data === "Schedule not found." ? "not_found" : "invalid",
-            error.data,
-          );
-        }
-        return failure(
-          "general",
-          "Schedules could not be updated. Try again later.",
-        );
+        if (error instanceof ConvexError && typeof error.data === "string")
+          return reject(rejectionReasonForMessage(error.data), error.data);
+        return {
+          success: false,
+          error: "general",
+          message: "Schedules could not be updated. Try again later.",
+        } satisfies Failure;
       } finally {
         try {
           phLogger.event(SCHEDULE_EVENT, {
@@ -312,8 +401,10 @@ export const createManageSchedules = (
               outcome,
               source: "agent",
               ...(action === "create" && { created: true }),
+              ...(input.prompt !== undefined && { kind: "agent" as const }),
               ...(action === "update" && { created: false }),
               ...(cadence && { cadence }),
+              rejection_reason: rejection,
             }),
             userId: context.userID,
           });

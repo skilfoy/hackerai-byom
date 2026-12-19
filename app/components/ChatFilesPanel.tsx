@@ -19,65 +19,25 @@ import {
   workspaceImageTypes,
   workspaceTextExtensions,
 } from "@/lib/workspace-preview/format";
-import { WORKSPACE_PREVIEW_LIMIT } from "@/lib/sandbox/workspace-files";
+import { WORKSPACE_PREVIEW_LIMIT } from "@/lib/sandbox/workspace-limits";
 import {
   downloadFile,
   type DownloadFileResult,
 } from "@/lib/utils/file-download";
 import {
+  readBounded,
   binarySaveLimit,
   DESKTOP_SAVE_LIMIT_MESSAGE,
   FileTooLargeError,
 } from "@/lib/utils/file-save-limits";
+import {
+  fetchRangePreviewBytes,
+  RangePreviewHttpError,
+} from "@/lib/utils/s3-range-preview";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
 const DiffView = dynamic(() => import("./DiffView").then((m) => m.DiffView), {
   ssr: false,
 });
-
-// Cancelling the body aborts a rejected transfer. Cleanup failures must not
-// replace the error the user sees.
-function discard(stream: { cancel(): Promise<void> } | null | undefined) {
-  void Promise.resolve()
-    .then(() => stream?.cancel())
-    .catch(() => {});
-}
-
-async function readBounded(
-  response: Response,
-  limit: number,
-  tooLargeMessage?: string,
-): Promise<Uint8Array<ArrayBuffer>> {
-  if (!response.ok || !response.body) {
-    discard(response.body);
-    throw new Error("Saved file is unavailable.");
-  }
-  // A declared length can reject early; only counted bytes can accept.
-  if (Number(response.headers.get("content-length")) > limit) {
-    discard(response.body);
-    throw new FileTooLargeError(tooLargeMessage);
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > limit) throw new FileTooLargeError(tooLargeMessage);
-      chunks.push(value);
-    }
-  } finally {
-    discard(reader);
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return bytes;
-}
 
 /** `compact` callers provide their own back navigation, so close actions hide. */
 export function CapturedFilePreview({
@@ -91,6 +51,7 @@ export function CapturedFilePreview({
 }) {
   const getUrl = useAction(api.s3Actions.getFileUrlAction);
   const [preview, setPreview] = useState<WorkspacePreview | null>(null);
+  const [previewTruncated, setPreviewTruncated] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [changes, setChanges] = useState(false);
@@ -99,6 +60,7 @@ export function CapturedFilePreview({
     const controller = new AbortController();
     let objectUrl: string | undefined;
     setPreview(null);
+    setPreviewTruncated(false);
     setError("");
     setChanges(false);
     if (file.text !== undefined) {
@@ -127,17 +89,30 @@ export function CapturedFilePreview({
       try {
         const url = await getUrl({ fileId: file.saved.fileId });
         if (!url) throw new Error("Saved file is unavailable.");
-        const bytes = await readBounded(
-          await fetch(url, { signal: controller.signal }),
-          WORKSPACE_PREVIEW_LIMIT,
-        );
-        if (controller.signal.aborted) return;
         if (imageType) {
+          const bytes = await readBounded(
+            await fetch(url, { signal: controller.signal }),
+            WORKSPACE_PREVIEW_LIMIT,
+          );
+          if (controller.signal.aborted) return;
           objectUrl = URL.createObjectURL(
             new Blob([bytes], { type: imageType }),
           );
           setPreview({ name: filename, path: file.path, url: objectUrl });
         } else {
+          // Fetch only the first 256 KB via HTTP Range so large saved text/log
+          // files preview without downloading or aborting the entire object.
+          const declaredSize = file.saved.sizeBytes ?? file.saved.size;
+          const rangePreview = await fetchRangePreviewBytes(
+            url,
+            WORKSPACE_PREVIEW_LIMIT,
+            {
+              signal: controller.signal,
+              knownSizeBytes:
+                typeof declaredSize === "number" ? declaredSize : undefined,
+            },
+          );
+          if (controller.signal.aborted) return;
           // Same as WorkspaceFilesPanel: invalid UTF-8 or NUL means binary,
           // so explain the next step instead of showing decoder output.
           const binary = new Error(
@@ -145,17 +120,24 @@ export function CapturedFilePreview({
           );
           let text: string;
           try {
-            text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+            text = new TextDecoder("utf-8", { fatal: true }).decode(
+              rangePreview.bytes,
+            );
           } catch {
             throw binary;
           }
           if (text.includes("\0")) throw binary;
+          setPreviewTruncated(rangePreview.truncated);
           setPreview({ name: filename, path: file.path, text });
         }
       } catch (cause) {
         if (!controller.signal.aborted)
           setError(
-            cause instanceof Error ? cause.message : "Preview unavailable.",
+            cause instanceof RangePreviewHttpError
+              ? "Saved file is unavailable."
+              : cause instanceof Error
+                ? cause.message
+                : "Preview unavailable.",
           );
       }
     }
@@ -164,7 +146,15 @@ export function CapturedFilePreview({
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [file.saved?.fileId, file.text, file.path, filename, getUrl]);
+  }, [
+    file.saved?.fileId,
+    file.saved?.size,
+    file.saved?.sizeBytes,
+    file.text,
+    file.path,
+    filename,
+    getUrl,
+  ]);
   const download = async () => {
     setBusy(true);
     setError("");
@@ -233,10 +223,17 @@ export function CapturedFilePreview({
           this view.
         </p>
       </FileSourceDetails>
-      {file.partial && (
+      {file.partial ? (
         <p role="status" className="px-2 text-xs text-muted-foreground">
           Captured excerpt · This is not the complete file.
         </p>
+      ) : (
+        previewTruncated && (
+          <p role="status" className="px-2 text-xs text-muted-foreground">
+            Preview truncated to the first 256 KB. Download the saved file to
+            view its full contents.
+          </p>
+        )
       )}
       {file.originalText !== undefined && (
         <Button

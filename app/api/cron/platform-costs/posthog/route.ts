@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { completedUtcDayWindow } from "@/lib/billing/platform-costs";
+import {
+  completedUtcDayWindow,
+  resolvePlatformCostSyncDays,
+} from "@/lib/billing/platform-costs";
 import { parsePostHogSpend } from "@/lib/billing/posthog-costs";
 import {
   fetchWithRetry,
@@ -28,8 +31,17 @@ export async function GET(request: Request) {
       { status: 503 },
     );
   }
+  const observedAt = Date.now();
+  const syncDays = resolvePlatformCostSyncDays(request.url, observedAt);
+  if (syncDays === null) {
+    return NextResponse.json(
+      { error: "Invalid days parameter" },
+      { status: 400 },
+    );
+  }
+  let phase: "configuration" | "cost_read" | "persist" | "response" =
+    "configuration";
   try {
-    const observedAt = Date.now();
     const token = requireEnvironment("POSTHOG_BILLING_READ_TOKEN");
     const organization = requireEnvironment("POSTHOG_BILLING_ORGANIZATION_ID");
     const projects = requireEnvironment("POSTHOG_BILLING_PROJECT_IDS");
@@ -45,7 +57,7 @@ export async function GET(request: Request) {
     ) {
       throw new Error("Invalid billing scope");
     }
-    const window = completedUtcDayWindow(observedAt, 35);
+    const window = completedUtcDayWindow(observedAt, syncDays);
     // The organization REST endpoint is beta-gated. The billing endpoint is
     // available to billing:read keys; pin its organization and customer, too.
     const url = new URL("https://us.posthog.com/api/billing/spend/");
@@ -55,6 +67,7 @@ export async function GET(request: Request) {
     url.searchParams.set("interval", "day");
     // PostHog requires a JSON array here, not comma-separated IDs.
     url.searchParams.set("team_ids", JSON.stringify(projectIds));
+    phase = "cost_read";
     const rows = await fetchWithRetry(
       url.toString(),
       { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
@@ -68,6 +81,7 @@ export async function GET(request: Request) {
         return parsePostHogSpend(payload, window.startDay, window.endDay);
       },
     );
+    phase = "persist";
     const result = await replaceCostWindow({
       vendor: "posthog",
       startDay: window.startDay,
@@ -75,15 +89,20 @@ export async function GET(request: Request) {
       observedAt,
       rows,
     });
+    phase = "response";
     logCostSync("info", "platform_cost_sync_completed", {
       vendor: "posthog",
+      window_days: syncDays,
       row_count: rows.length,
       ...result,
     });
     return NextResponse.json({ ok: true, rowCount: rows.length, ...result });
   } catch {
     // Provider errors can include response bodies or request authorization.
-    logCostSync("error", "platform_cost_sync_failed", { vendor: "posthog" });
+    logCostSync("error", "platform_cost_sync_failed", {
+      vendor: "posthog",
+      phase,
+    });
     return NextResponse.json({ error: "Cost sync failed" }, { status: 500 });
   }
 }

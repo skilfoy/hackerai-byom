@@ -8,6 +8,10 @@ import {
   TemplateError,
   InvalidArgumentError,
   CommandExitError,
+  SandboxNotRunningError,
+  SandboxUnreachableError,
+  ServiceBusyError,
+  GuestUnresponsiveError,
 } from "@e2b/code-interpreter";
 
 export {
@@ -20,7 +24,58 @@ export {
   TemplateError,
   InvalidArgumentError,
   CommandExitError,
+  SandboxNotRunningError,
+  SandboxUnreachableError,
+  ServiceBusyError,
+  GuestUnresponsiveError,
 };
+
+/** False when the SDK in use (or a test double) predates the error class. */
+function isSdkError(error: unknown, type: unknown): error is Error {
+  return typeof type === "function" && error instanceof type;
+}
+
+/** Runtime-only variant so structurally-equal SDK classes do not narrow `Error` to `never`. */
+function isSdkErrorInstance(error: unknown, type: unknown): boolean {
+  return typeof type === "function" && error instanceof type;
+}
+
+/**
+ * e2b 2.67 wraps a dropped connection whose health probe also failed in a
+ * SandboxUnreachableError (a TimeoutError) with the original error as its
+ * cause. Earlier SDKs surfaced that original error, so unwrap it to keep
+ * treating it as a transport failure rather than a sandbox timeout.
+ */
+export function unwrapE2BUnreachableError(error: unknown): unknown {
+  try {
+    if (isSdkError(error, SandboxUnreachableError) && error.cause !== undefined)
+      return error.cause;
+  } catch {
+    /* Keep the original value when its fields cannot be read. */
+  }
+  return error;
+}
+
+/**
+ * The proxy in front of the sandbox could not serve it: the sandbox was
+ * killed, reached its timeout or its agent's port was closed. e2b 2.67 raises
+ * these as SandboxNotRunningError or SandboxUnreachableError without a cause;
+ * earlier SDKs raised a TimeoutError mentioning "sandbox timeout".
+ */
+export function isE2BSandboxUnavailableError(error: unknown): boolean {
+  try {
+    if (
+      isSdkError(error, SandboxNotRunningError) ||
+      isSdkError(error, SandboxUnreachableError)
+    )
+      return error.cause === undefined;
+    return (
+      error instanceof TimeoutError && error.message.includes("sandbox timeout")
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * E2B error classification categories.
@@ -59,6 +114,7 @@ export type E2BErrorKind =
 /** Closed SDK identity for diagnostics; never read error names or messages. */
 export function getE2BErrorKind(error: unknown): E2BErrorKind {
   try {
+    error = unwrapE2BUnreachableError(error);
     if (error instanceof AuthenticationError) return "authentication";
     if (error instanceof NotFoundError) return "not_found";
     if (error instanceof TemplateError) return "template";
@@ -67,7 +123,8 @@ export function getE2BErrorKind(error: unknown): E2BErrorKind {
     if (error instanceof RateLimitError) return "rate_limit";
     if (error instanceof NotEnoughSpaceError) return "disk_space";
     if (error instanceof CommandExitError) return "command_exit";
-    if (error instanceof SandboxError) return "sandbox";
+    if (error instanceof SandboxError || isSdkError(error, ServiceBusyError))
+      return "sandbox";
     return error instanceof Error ? "other_error" : "non_error";
   } catch {
     return "unreadable";
@@ -132,6 +189,8 @@ export function getE2BConnectConflictMessageSignal(
   try {
     if (!(error instanceof SandboxError) || error.statusCode !== 409)
       return undefined;
+    if (isSdkError(error, GuestUnresponsiveError))
+      return "guest_agent_unresponsive";
   } catch {
     return undefined;
   }
@@ -163,6 +222,7 @@ export function getE2BConnectConflictMessageSignal(
  * against the SDK's error class hierarchy.
  */
 export function classifyE2BError(error: unknown): E2BErrorCategory {
+  error = unwrapE2BUnreachableError(error);
   if (!(error instanceof Error)) return "unknown";
 
   if (error instanceof CommandExitError) return "command_failure";
@@ -173,14 +233,14 @@ export function classifyE2BError(error: unknown): E2BErrorCategory {
   if (error instanceof NotEnoughSpaceError) return "disk_space";
   if (error instanceof NotFoundError) return "permanent";
   if (error instanceof TimeoutError) {
-    // The E2B SDK embeds distinct phrases for different timeout causes:
-    // - "sandbox timeout" → sandbox died/expired (permanent, won't recover)
-    // - "requestTimeoutMs" → our request timed out (transient, worth retrying)
-    // - "timeoutMs" → command execution exceeded its limit (transient)
-    if (error.message.includes("sandbox timeout")) return "permanent";
+    // A sandbox the proxy could not serve died or expired and won't recover.
+    // Request and command deadlines, and a sandbox that stopped while a
+    // request was in flight, stay retryable.
+    if (isE2BSandboxUnavailableError(error)) return "permanent";
     return "transient";
   }
   if (error instanceof SandboxError) return "transient";
+  if (isSdkErrorInstance(error, ServiceBusyError)) return "transient";
 
   // String-based fallback for edge cases
   if (error.message.includes("not running anymore")) return "permanent";
@@ -210,6 +270,7 @@ export function isE2BRateLimitError(error: unknown): boolean {
  * Returns null if the error is not a recognized E2B error.
  */
 export function getUserFacingE2BErrorMessage(error: unknown): string | null {
+  error = unwrapE2BUnreachableError(error);
   if (!(error instanceof Error)) return null;
 
   if (error instanceof AuthenticationError) {
@@ -225,7 +286,7 @@ export function getUserFacingE2BErrorMessage(error: unknown): string | null {
     return "Sandbox template is incompatible. Please contact HackerAI support.";
   }
   if (error instanceof TimeoutError) {
-    if (error.message.includes("sandbox timeout")) {
+    if (isE2BSandboxUnavailableError(error)) {
       return "Sandbox has expired.";
     }
     return "Sandbox operation timed out. The sandbox may be overloaded. Please try again.";
@@ -235,6 +296,9 @@ export function getUserFacingE2BErrorMessage(error: unknown): string | null {
   }
   if (error instanceof InvalidArgumentError) {
     return "Invalid sandbox configuration. Please contact HackerAI support.";
+  }
+  if (isSdkErrorInstance(error, ServiceBusyError)) {
+    return "Sandbox service is temporarily busy. Please try again.";
   }
 
   return null;

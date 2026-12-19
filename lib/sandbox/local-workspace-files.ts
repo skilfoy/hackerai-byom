@@ -42,6 +42,7 @@ const resultSchema = z.object({
     .string()
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
+  unchanged: z.literal(true).optional(),
   nextByteOffset: z
     .number()
     .int()
@@ -62,13 +63,29 @@ const fileResultSchema = resultSchema.required({
   revision: true,
   nextByteOffset: true,
 });
+const unchangedPreviewResultSchema = resultSchema.required({
+  unchanged: true,
+  size: true,
+  revision: true,
+});
 
-/** Resolve an authenticated owner connection, then pin every read to its session.
- * This path never acquires a sandbox or chooses a different environment.
+// Only a hint about the first line. A shell profile can emit the same
+// text, so this cannot establish that the Python reader ran.
+function readerStderrHint(stderr: string) {
+  if (stderr === "") return "empty";
+  if (/^Traceback \(most recent call last\):\r?\n/.test(stderr))
+    return "python_traceback";
+  if (stderr.startsWith("xcode-select: ")) return "xcode_select";
+  return "other";
+}
+
+/** Resolve an authenticated owner connection using the already-normalized
+ * environment preference, then pin every read to its session. This path never
+ * acquires a sandbox or chooses a different environment.
  */
 export async function accessLocalWorkspaceFiles(
   userId: string,
-  preference: string,
+  resolvedPreference: string,
   input: WorkspaceRequest,
   root?: string,
   progress: WorkspaceAccessProgress = {},
@@ -80,10 +97,6 @@ export async function accessLocalWorkspaceFiles(
   if (!serviceKey || !wsUrl || !tokenSecret)
     throw new WorkspaceFileError("workspace_unavailable", 503);
   const client = getConvexClient();
-  const resolvedPreference = await client.query(
-    api.localSandbox.resolveEnvironmentPreferenceForBackend,
-    { serviceKey, userId, preference },
-  );
   const connections = await client.query(
     api.localSandbox.listConnectionsForBackend,
     { serviceKey, userId },
@@ -129,14 +142,33 @@ export async function accessLocalWorkspaceFiles(
       ),
       { timeoutMs: 15_000, displayName: "Browse workspace files" },
     );
-    if (result.exitCode !== 0)
+    if (result.exitCode !== 0) {
+      // Only this reader result's own validated Desktop receipt; never output.
+      if (sandbox.isDesktopStopUnconfirmedResult(result))
+        throw new WorkspaceFileError("desktop_stop_unconfirmed", 503);
+      // Original list only: a closed label from this exact result's receipt.
+      const deliveredExit =
+        input.action === "list"
+          ? sandbox.deliveredExitCategory(result)
+          : undefined;
       throw new WorkspaceFileError(
-        // Only this reader result's own validated Desktop receipt; never output.
-        sandbox.isDesktopStopUnconfirmedResult(result)
-          ? "desktop_stop_unconfirmed"
-          : "local_reader_unavailable",
+        "local_reader_unavailable",
         503,
+        deliveredExit
+          ? {
+              local_reader_delivered_exit_v1: deliveredExit,
+              ...(deliveredExit === "exit_1" &&
+              typeof result.stderr === "string"
+                ? {
+                    local_reader_exit_1_stderr_v1: readerStderrHint(
+                      result.stderr,
+                    ),
+                  }
+                : {}),
+            }
+          : undefined,
       );
+    }
     progress.step = "decode";
     const parsed = JSON.parse(result.stdout);
     if (parsed.error) {
@@ -156,12 +188,23 @@ export async function accessLocalWorkspaceFiles(
         filesystemListDiagnostics("local", input.action, parsed),
       );
     }
-    const validated = (
+    const isListAction =
       input.action === "list" ||
       input.action === "status" ||
-      input.action === "resume"
+      input.action === "resume";
+    const isUnchangedPreview =
+      input.action === "preview" &&
+      Boolean(input.knownRevision) &&
+      parsed &&
+      typeof parsed === "object" &&
+      parsed.unchanged === true &&
+      parsed.revision === input.knownRevision;
+    const validated = (
+      isListAction
         ? listResultSchema
-        : fileResultSchema
+        : isUnchangedPreview
+          ? unchangedPreviewResultSchema
+          : fileResultSchema
     ).parse(parsed);
     return {
       ...validated,

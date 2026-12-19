@@ -1,9 +1,12 @@
 import { createCloudNetworkPrompt } from "@/lib/cloud-network/prompt";
 import { BrowserSessions } from "./utils/browser-sessions";
+import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
+import type { SavedLoginRunHooks } from "@/lib/saved-logins/shared/run-hooks";
 import { createBrowserHandoff } from "./browser-handoff";
 import { DefaultSandboxManager } from "./utils/sandbox-manager";
 import {
   HybridSandboxManager,
+  type LocalConnectionPin,
   type SandboxPreference,
 } from "./utils/hybrid-sandbox-manager";
 import { TodoManager } from "./utils/todo-manager";
@@ -45,7 +48,9 @@ import {
   createRecordFindingHuntCandidate,
   createStartFindingHunt,
 } from "./finding-hunts";
+import { createComposeBountyReport } from "./finding-bounty-report";
 import { createManageSchedules } from "./schedules";
+import type { ScheduledAgentRunTemplate } from "@/lib/schedules/agent-run";
 // match tool removed — usage analytics showed it wasn't being used enough to justify
 // the added complexity. The agent should use run_terminal_cmd with rg instead.
 // import { createMatch } from "./match";
@@ -77,7 +82,9 @@ import {
 } from "./utils/sandbox-types";
 import { getSandboxWithFallbackGuard } from "./utils/sandbox-fallback";
 import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
-import { E2B_COST_PER_MS } from "./utils/e2b-cost";
+import { e2bCostPerMs } from "./utils/e2b-cost";
+import { getE2BSandboxBilledResources } from "./utils/e2b-workspace-size";
+import { observeWorkspaceMemoryAtRunEnd } from "./utils/cloud-workspace-sizing";
 import { phLogger } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import type { CloudSandboxAcquisitionContext } from "./utils/cloud-sandbox";
@@ -95,6 +102,8 @@ export { isE2BSandbox };
 
 export type CreateToolsRuntimePolicy = {
   signal?: AbortSignal;
+  /** The one local connection this run may use (automatic continuation). */
+  localConnectionPin?: LocalConnectionPin;
   allowedToolNames?: readonly string[];
   additionalTools?: (context: ToolContext) => ToolSet;
   ptyScopeId?: string;
@@ -123,16 +132,28 @@ export type CreateToolsRuntimePolicy = {
   /** Expose variant hunt tools only when the caller already evaluated the
    * hunt rollout for this user. Starting a hunt re-checks the flag. */
   findingHuntToolsEnabled?: boolean;
+  /** Expose compose_bounty_report only when the caller already evaluated the
+   * bug bounty report rollout for this user. The tool re-checks the flag. */
+  findingBountyReportToolsEnabled?: boolean;
   /** Present only when the caller already found Schedules available for this
    * user; carries the request's organization for saved schedules. The tool
    * re-checks access on every call. */
-  scheduleTools?: { organizationId?: string };
+  scheduleTools?: {
+    organizationId?: string;
+    /** Present when this run can create Agent tasks; see createManageSchedules. */
+    agentRun?: ScheduledAgentRunTemplate;
+  };
   /** Durable Agent runs only: keep run-minted file-view preview URLs fresh
    * across tool rebuilds and provider requests (`renewProviderImageUrls`). */
   renewFileViewPreviewUrls?: boolean;
   /** With `renewFileViewPreviewUrls`: the user image URLs this run's
    * `processMessageFiles` call obtained from the owner-checked lookup. */
   ownerCheckedUserImageUrls?: readonly OwnerCheckedUserImageUrl[];
+  /** Durable parent Agent runs with saved logins enabled for this user:
+   * saving from a takeover, loading the chat's logins, and redaction. */
+  savedLogins?: SavedLoginRunHooks<AnySandbox>;
+  /** Scheduled runs load selected logins unattended and never accept saves. */
+  allowSavedLoginSaves?: boolean;
 };
 
 export type SandboxSessionUsage = {
@@ -179,10 +200,17 @@ export const createTools = (
   let providerSelectionRecorded = false;
   let sandboxBootInfo: SandboxBootInfo | null = null;
   let lastE2BSandbox: Sandbox | null = null;
+  // Closed E2B runtime, charged at the size of the client that ran it: a
+  // reconnect within a run can find the workspace at another size.
+  let e2bSettledCostDollars = 0;
+  const e2bCostOf = (ms: number, client: Sandbox | null) =>
+    ms * e2bCostPerMs(getE2BSandboxBilledResources(client));
   let runLeaseHeartbeat: E2BSandboxLeaseHeartbeat | null = null;
   // Set by run-end cleanup. A slow acquisition that publishes afterwards (for
   // example the turn-start background inventory) must not keep a lease alive.
   let runLeaseClosed = false;
+  let suspendedE2BLeaseWaitCount = 0;
+  let pendingHeartbeatStop: Promise<void> | null = null;
   let currentModelName = modelName;
   let sandboxOperationQueue: Promise<void> = Promise.resolve();
   let pendingSandbox: Promise<AnySandbox> | null = null;
@@ -218,11 +246,17 @@ export const createTools = (
   const trackSandboxUsage = (newSandbox: AnySandbox) => {
     sandbox = newSandbox;
     const provider = getCloudSandboxProviderForInstance(newSandbox);
+    const previousE2BSandbox = lastE2BSandbox;
+    const e2bClientChanged =
+      isE2BSandbox(newSandbox) && newSandbox !== previousE2BSandbox;
     if (isE2BSandbox(newSandbox)) {
       lastE2BSandbox = newSandbox;
       if (runLeaseClosed) {
         // Let the late client's sandbox auto-pause instead of holding the
         // acquisition lease; the run has already released its own.
+        void releaseE2BSandboxIdleLeaseBestEffort(newSandbox);
+      } else if (suspendedE2BLeaseWaitCount > 0) {
+        // Shorten a late client published while a wait is already suspended.
         void releaseE2BSandboxIdleLeaseBestEffort(newSandbox);
       } else if (runtimePolicy.keepE2BLeaseAliveForRun && !runLeaseHeartbeat) {
         runLeaseHeartbeat = startE2BSandboxLeaseHeartbeat(
@@ -235,10 +269,12 @@ export const createTools = (
     if (
       sandboxCostSegmentStartedAt !== null &&
       sandboxCostProvider !== null &&
-      sandboxCostProvider !== provider
+      (sandboxCostProvider !== provider || e2bClientChanged)
     ) {
-      sandboxAccumulatedRuntimeMs[sandboxCostProvider] +=
-        now - sandboxCostSegmentStartedAt;
+      const elapsedMs = now - sandboxCostSegmentStartedAt;
+      sandboxAccumulatedRuntimeMs[sandboxCostProvider] += elapsedMs;
+      if (sandboxCostProvider === "e2b")
+        e2bSettledCostDollars += e2bCostOf(elapsedMs, previousE2BSandbox);
       sandboxCostSegmentStartedAt = null;
     }
     if (provider !== null && sandboxCostSegmentStartedAt === null) {
@@ -294,6 +330,7 @@ export const createTools = (
           triggerRunId,
           chatId,
           cloudSandboxContext,
+          runtimePolicy.localConnectionPin,
         )
       : new DefaultSandboxManager(
           userID,
@@ -331,10 +368,23 @@ export const createTools = (
         runtimePolicy.onBrowserHandoffAbandoned,
       )
     : undefined;
+  const savedLogins = browserSessions ? runtimePolicy.savedLogins : undefined;
+  const savedLoginOutput = savedLogins
+    ? guardSavedLoginOutput(writer, savedLogins.redactor)
+    : undefined;
+  if (
+    savedLogins &&
+    browserSessions &&
+    runtimePolicy.allowSavedLoginSaves !== false
+  ) {
+    browserSessions.setLoginSaveHandler((sessionId, exportState) =>
+      savedLogins.saveFromHandoff(sessionId, exportState),
+    );
+  }
   const context: ToolContext = {
     browserSessions,
     sandboxManager,
-    writer,
+    writer: savedLoginOutput?.writer ?? writer,
     userLocation,
     todoManager,
     userID,
@@ -347,6 +397,9 @@ export const createTools = (
     backgroundProcessTracker,
     ptySessionManager,
     ptyParserLogBudget: createPtyParserLogBudget(),
+    redactSavedLoginText: savedLogins
+      ? (text) => savedLogins.redactor.redact(text)
+      : undefined,
     mode,
     modelName,
     getCurrentModelName: () => currentModelName,
@@ -441,10 +494,14 @@ export const createTools = (
           () => sandbox,
         ),
       }),
+      ...(runtimePolicy.findingBountyReportToolsEnabled && {
+        compose_bounty_report: createComposeBountyReport(context),
+      }),
       ...(runtimePolicy.scheduleTools && {
         manage_schedules: createManageSchedules(
           context,
           runtimePolicy.scheduleTools.organizationId,
+          runtimePolicy.scheduleTools.agentRun,
         ),
       }),
       ...(notesEnabled && {
@@ -463,9 +520,12 @@ export const createTools = (
       ...(runtimePolicy.additionalTools?.(context) ?? {}),
     };
 
-    const guardedTools = browserSessions
+    const browserGuardedTools = browserSessions
       ? browserSessions.guardTools(allTools, runtimePolicy.signal)
       : allTools;
+    const guardedTools = savedLoginOutput
+      ? savedLoginOutput.guardTools(browserGuardedTools)
+      : browserGuardedTools;
 
     if (runtimePolicy.allowedToolNames) {
       const allowed = new Set(runtimePolicy.allowedToolNames);
@@ -560,11 +620,13 @@ export const createTools = (
     }
 
     const runtimeMs = { ...sandboxAccumulatedRuntimeMs };
+    let e2bCostDollars = e2bSettledCostDollars;
     if (sandboxCostSegmentStartedAt !== null && sandboxCostProvider !== null) {
-      runtimeMs[sandboxCostProvider] +=
-        performance.now() - sandboxCostSegmentStartedAt;
+      const elapsedMs = performance.now() - sandboxCostSegmentStartedAt;
+      runtimeMs[sandboxCostProvider] += elapsedMs;
+      if (sandboxCostProvider === "e2b")
+        e2bCostDollars += e2bCostOf(elapsedMs, lastE2BSandbox);
     }
-    const e2bCostDollars = runtimeMs.e2b * E2B_COST_PER_MS;
     return {
       totalCostDollars: e2bCostDollars,
       e2bRuntimeMs: runtimeMs.e2b,
@@ -578,14 +640,69 @@ export const createTools = (
 
   const releaseE2BSandboxIdleLease = async (): Promise<boolean> => {
     if (!lastE2BSandbox) return false;
-    return releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox);
+    // Before the workspace pauses, so its next resume can grow its memory.
+    const [, released] = await Promise.all([
+      observeWorkspaceMemoryAtRunEnd(userID, lastE2BSandbox),
+      releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox),
+    ]);
+    return released;
+  };
+
+  const stopHeartbeat = async (): Promise<void> => {
+    const heartbeat = runLeaseHeartbeat;
+    runLeaseHeartbeat = null;
+    if (heartbeat) {
+      const previousStop = pendingHeartbeatStop;
+      const currentStop = Promise.all([
+        previousStop ?? Promise.resolve(),
+        heartbeat.stop(),
+      ])
+        .then(() => undefined)
+        .finally(() => {
+          if (pendingHeartbeatStop === currentStop) {
+            pendingHeartbeatStop = null;
+          }
+        });
+      pendingHeartbeatStop = currentStop;
+    }
+    await pendingHeartbeatStop;
   };
 
   const stopE2BSandboxRunLeaseHeartbeat = async (): Promise<void> => {
     runLeaseClosed = true;
-    const heartbeat = runLeaseHeartbeat;
-    runLeaseHeartbeat = null;
-    await heartbeat?.stop();
+    suspendedE2BLeaseWaitCount = 0;
+    await stopHeartbeat();
+  };
+
+  /**
+   * Pause the run-level lease heartbeat and shorten E2B's remaining idle tail
+   * right before Trigger suspends for human input or tool approval.
+   */
+  const suspendE2BSandboxLeaseForWait = async (): Promise<void> => {
+    if (runLeaseClosed) return;
+    suspendedE2BLeaseWaitCount += 1;
+    await stopHeartbeat();
+    if (lastE2BSandbox && !runLeaseClosed) {
+      await releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox);
+    }
+  };
+
+  const resumeE2BSandboxLeaseAfterWait = (): void => {
+    if (suspendedE2BLeaseWaitCount > 0) {
+      suspendedE2BLeaseWaitCount -= 1;
+    }
+    if (
+      suspendedE2BLeaseWaitCount === 0 &&
+      !runLeaseClosed &&
+      runtimePolicy.keepE2BLeaseAliveForRun &&
+      lastE2BSandbox &&
+      !runLeaseHeartbeat
+    ) {
+      runLeaseHeartbeat = startE2BSandboxLeaseHeartbeat(
+        () => lastE2BSandbox,
+        "run_heartbeat",
+      );
+    }
   };
 
   return {
@@ -606,6 +723,14 @@ export const createTools = (
       Promise.resolve([]),
     cleanupBrowserSessions: () =>
       browserSessions?.cleanup() ?? Promise.resolve(),
+    /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
+    loadSavedLogins: async (): Promise<string | undefined> => {
+      if (!savedLogins || !browserSessions) return undefined;
+      const current = await ensureSandbox();
+      if (!isE2BSandbox(current))
+        return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
+      return savedLogins.load(browserSessions, current);
+    },
     getSandbox,
     ensureSandbox,
     getTodoManager,
@@ -615,6 +740,8 @@ export const createTools = (
     getSandboxSessionUsage,
     releaseE2BSandboxIdleLease,
     stopE2BSandboxRunLeaseHeartbeat,
+    suspendE2BSandboxLeaseForWait,
+    resumeE2BSandboxLeaseAfterWait,
     setCurrentModelName,
     getToolsForModel,
     renewFileViewPreviewImageUrls: fileViewPreviewUrls?.renewProviderMessages,

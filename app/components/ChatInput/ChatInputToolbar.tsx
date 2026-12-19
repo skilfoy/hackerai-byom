@@ -28,6 +28,7 @@ export interface ChatInputToolbarProps extends SubmitStopButtonProps {
   attachmentsDisabled?: boolean;
   replyBack?: { onClick: () => void; disabled: boolean };
   goalControl?: React.ReactNode;
+  savedLoginControl?: React.ReactNode;
   goalMenu?: AttachmentButtonProps["goalMenu"];
   onAttachClick: AttachmentButtonProps["onAttachClick"];
   /** The environment is chosen only before a chat's first message. */
@@ -37,6 +38,7 @@ export interface ChatInputToolbarProps extends SubmitStopButtonProps {
 export function ChatInputToolbar({
   contextMeter,
   goalControl,
+  savedLoginControl,
   replyBack,
   goalMenu,
   onAttachClick,
@@ -56,6 +58,8 @@ export function ChatInputToolbar({
     setSandboxPreference,
     setSelectedModel,
     subscription,
+    freeAgentActivationStatus,
+    freeAgentGateActive = false,
   } = useGlobalState();
   const { user } = useAuth();
   const showContextMeter = Boolean(
@@ -68,8 +72,22 @@ export function ChatInputToolbar({
     user &&
     chatModeAccessResolved &&
     !paidAgentOnlyActive &&
-    !freeDesktopAgentOnlyActive,
+    !freeDesktopAgentOnlyActive &&
+    !freeAgentGateActive,
   );
+  // Only the final introductory reply changes a decision, so stay quiet before.
+  const showLastAskReplyHint = Boolean(
+    user &&
+    chatMode === "ask" &&
+    freeAgentActivationStatus?.variant === "test" &&
+    !freeAgentActivationStatus.requiresAgent &&
+    freeAgentActivationStatus.introLimit -
+      freeAgentActivationStatus.completedAskResponses ===
+      1,
+  );
+  // Without a selected computer the gate notice is the setup entry point.
+  const hideSandboxSelector =
+    freeAgentGateActive && sandboxPreference === "e2b";
   const showFreeAskComputerActivation = Boolean(
     chatModeAccessResolved &&
     user &&
@@ -129,7 +147,7 @@ export function ChatInputToolbar({
                 >
                   <AgentPermissionSelector analyticsSurface="chat_input" />
                 </div>
-                {showSandboxSelector ? (
+                {showSandboxSelector && !hideSandboxSelector ? (
                   <div
                     className="hidden min-w-16 max-w-max flex-1 md:block"
                     data-testid="chat-input-desktop-sandbox"
@@ -143,7 +161,16 @@ export function ChatInputToolbar({
                 ) : null}
               </>
             ) : null}
+            {savedLoginControl}
             {goalControl}
+            {showLastAskReplyHint ? (
+              <span
+                className="ml-auto min-w-0 truncate text-xs text-muted-foreground"
+                data-testid="free-ask-last-reply-hint"
+              >
+                1 free Ask reply left
+              </span>
+            ) : null}
           </>
         )}
       </div>
@@ -170,7 +197,9 @@ export function ChatInputToolbar({
           {...submitStopProps}
           chatMode={chatMode}
           isPaid={subscription !== "free"}
-          useNeutralAgentStyle={freeDesktopAgentOnlyActive}
+          useNeutralAgentStyle={
+            freeDesktopAgentOnlyActive || freeAgentGateActive
+          }
           isOnline={isOnline}
         />
       </div>

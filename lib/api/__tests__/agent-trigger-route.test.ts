@@ -52,6 +52,13 @@ const mockHandleInitialChatAndUserMessage = jest.fn<any>();
 const mockCancelAgentTriggerRun = jest.fn<any>();
 const mockCloseAgentApprovalSession = jest.fn<any>();
 const mockGetUserIDAndPro = jest.fn<any>();
+const mockRetestReminderAccess = jest.fn<any>();
+jest.mock("@/lib/schedules/access", () => ({
+  ...jest.requireActual<typeof import("@/lib/schedules/access")>(
+    "@/lib/schedules/access",
+  ),
+  canUseRetestReminders: mockRetestReminderAccess,
+}));
 const mockGetFeatureFlagResult = jest.fn<any>();
 const mockTriggerTask = jest.fn<any>();
 const mockGoalMutation = jest.fn<any>();
@@ -123,6 +130,26 @@ jest.mock("next/server", () => ({
   NextResponse: MockResponse,
 }));
 
+// Only the PostHog event transport is replaced; the admission helper is real.
+const mockPhEvent = jest.fn<any>();
+const mockPhFlush = jest.fn<any>().mockResolvedValue(undefined);
+jest.mock("@/lib/posthog/server", () => {
+  const actual = jest.requireActual<any>("@/lib/posthog/server");
+  return {
+    ...actual,
+    phLogger: {
+      ...actual.phLogger,
+      event: (...args: unknown[]) => mockPhEvent(...args),
+      flush: () => mockPhFlush(),
+    },
+  };
+});
+
+let mockSavedLoginsEnabled = true;
+jest.mock("@/lib/saved-logins/shared/policy", () => ({
+  isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
+}));
+
 jest.mock("@trigger.dev/sdk", () => ({
   auth: { createPublicToken: mockCreatePublicToken },
   idempotencyKeys: { create: jest.fn() },
@@ -164,12 +191,16 @@ jest.mock("@/lib/utils/sandbox-file-utils", () => ({
   hasLocalDesktopSourcePaths: jest.fn(),
   prepareLocalDesktopAttachmentsForTrigger: jest.fn(),
   rewriteSandboxFilePathsInMessages: jest.fn(),
+  rewriteSandboxFilePathsInText: jest.fn(),
   stripLocalDesktopSourcePaths: jest.fn((messages: unknown[]) => messages),
   uploadSandboxFiles: jest.fn(),
 }));
+// Lets the Desktop payload tests generate tags with the actual helpers.
+jest.mock("server-only", () => ({}), { virtual: true });
 
 const {
   AGENT_APPROVAL_TRIGGER_TAG_LIMIT,
+  AGENT_SESSION_START_MAX_BODY_BYTES,
   AGENT_TRIGGER_PAYLOAD_MAX_BYTES,
   buildAgentApprovalSessionId,
   buildAgentPermissionRunSnapshot,
@@ -221,6 +252,7 @@ describe("web request correlation at Agent dispatch", () => {
       userId: "user-1",
       subscription: "pro",
     });
+    mockRetestReminderAccess.mockReset().mockResolvedValue(false);
     usePersistedChats();
     getUserCustomization.mockResolvedValue(null);
     stripLocalDesktopSourcePaths.mockImplementation(
@@ -428,6 +460,33 @@ describe("web request correlation at Agent dispatch", () => {
     },
   );
 
+  it("refuses a reminder send when the flag is off before saving or dispatching", async () => {
+    const response = await start("/api/agent", "full_access", requestId, {
+      retestReminder: true,
+    });
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      cause: "Retest reminders are currently disabled.",
+    });
+    expect(mockRetestReminderAccess).toHaveBeenCalledWith("user-1", "pro");
+    expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+    expect(sessions.start).not.toHaveBeenCalled();
+  });
+
+  it("admits a reminder send when the flag is on", async () => {
+    mockRetestReminderAccess.mockResolvedValue(true);
+
+    const response = await start("/api/agent", "full_access", requestId, {
+      retestReminder: true,
+    });
+
+    expect(response.status).toBe(200);
+    expect(mockRetestReminderAccess).toHaveBeenCalledWith("user-1", "pro");
+    expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves valid history and empty parts arrays", async () => {
     const messages = [
       {
@@ -460,12 +519,18 @@ describe("web request correlation at Agent dispatch", () => {
       });
       const response = await start("/api/agent", mode, requestId, {
         freeQuotaSubject: "untrusted-request-identity",
+        freeAllowanceReset: {
+          version: 2,
+          variant: "test",
+          anchorMs: Date.now() - 8 * 86_400_000,
+        },
         sandboxPreference: "desktop",
       });
       expect(response.status).toBe(200);
       // Desktop runs start an approval session in every mode.
       const payload = sessions.start.mock.calls[0][0].triggerConfig.basePayload;
       expect(payload.freeQuotaSubject).toBe("new-shared-mailbox-quota");
+      expect(payload.freeAllowanceReset).toBeUndefined();
     },
   );
 
@@ -606,7 +671,7 @@ describe("web request correlation at Agent dispatch", () => {
       expect(mockTriggerTask).not.toHaveBeenCalled();
     });
 
-    it("keeps the client task list in ordinary full_access payloads", async () => {
+    it("omits the client task list in ordinary full_access payloads too (worker hydrates from Convex)", async () => {
       const response = await start("/api/agent", "full_access", requestId, {
         todos,
       });
@@ -615,7 +680,7 @@ describe("web request correlation at Agent dispatch", () => {
       expect(sessions.start).not.toHaveBeenCalled();
       expect(mockTriggerTask.mock.calls[0][1]).toMatchObject({
         agentPermissionMode: "full_access",
-        baseTodos: todos,
+        baseTodos: [],
       });
     });
 
@@ -703,13 +768,545 @@ describe("web request correlation at Agent dispatch", () => {
       });
 
       expect(response.status).toBe(200);
-      expect(sessions.start.mock.calls[0][0].triggerConfig.basePayload).toEqual(
+      const basePayload =
+        sessions.start.mock.calls[0][0].triggerConfig.basePayload;
+      expect(basePayload).toEqual(
         expect.objectContaining({
           messages: preparedMessages,
           localDesktopAttachmentsPrepared: true,
           baseTodos: [],
         }),
       );
+      // An envelope that fits keeps today's exact full-payload contract.
+      expect(basePayload).not.toHaveProperty(
+        "localDesktopAttachmentTagOverlay",
+      );
+    });
+
+    describe("prepared Desktop history over the sessions.start limit", () => {
+      const files = require("@/lib/utils/sandbox-file-utils");
+      const fallback = require("@/lib/ai/tools/utils/sandbox-fallback");
+      const actualFiles = jest.requireActual<
+        typeof import("@/lib/utils/sandbox-file-utils")
+      >("@/lib/utils/sandbox-file-utils");
+      const overlayHelpers =
+        require("@/lib/utils/local-desktop-attachment-overlay") as typeof import("@/lib/utils/local-desktop-attachment-overlay");
+      const UPLOAD_BASE = "/home/synthetic/.hackerai/uploads";
+      // Synthetic 40-hex commit of this app build.
+      const BUILD = "0123456789abcdef0123456789abcdef01234567";
+      const sourcePath = (n: number) =>
+        `/Users/synthetic/Desktop/scan-${n}.txt`;
+      const localFile = (n: number, name = `scan-${n}.txt`) => ({
+        type: "file",
+        mediaType: "text/plain",
+        name,
+        size: 12,
+        storage: "local-desktop",
+        localAttachmentId: `att-${n}`,
+        localPath: sourcePath(n),
+      });
+      // Synthetic stand-in for the observed request: 11 messages, about
+      // 980 KB of harmless repeated assistant output, one earlier local file
+      // and one attached to the current turn.
+      const duplicatedHistory = () =>
+        Array.from({ length: 11 }, (_, index) =>
+          index % 2 === 1
+            ? {
+                id: `assistant-${index}`,
+                role: "assistant",
+                parts: [{ type: "text", text: "scan output ".repeat(16_300) }],
+              }
+            : {
+                id: `user-${index}`,
+                role: "user",
+                parts: [
+                  { type: "text", text: `Turn ${index}` },
+                  ...(index === 0 || index === 10 ? [localFile(index)] : []),
+                ],
+              },
+        );
+      const ENV_KEYS = [
+        "VERCEL_ENV",
+        "VERCEL_GIT_COMMIT_SHA",
+        "TRIGGER_AUTOMATIC_SKEW_VERSION_PROTECTION",
+        "TRIGGER_EXTERNAL_DEPLOYMENT_ID",
+        "TRIGGER_VERSION",
+      ] as const;
+      type DeploymentEnv = Partial<Record<(typeof ENV_KEYS)[number], string>>;
+      const previousEnv = Object.fromEntries(
+        ENV_KEYS.map((key) => [key, process.env[key]]),
+      );
+      const setDeployment = (env: DeploymentEnv) => {
+        for (const key of ENV_KEYS) {
+          if (env[key] === undefined) delete process.env[key];
+          else process.env[key] = env[key];
+        }
+      };
+      // Today's Production shape: automatic skew protection, no explicit or
+      // legacy pin, web and worker built from the same commit.
+      const sameBuild = (target: "production" | "preview"): DeploymentEnv => ({
+        VERCEL_ENV: target,
+        VERCEL_GIT_COMMIT_SHA: BUILD,
+        TRIGGER_AUTOMATIC_SKEW_VERSION_PROTECTION: "1",
+      });
+
+      beforeEach(() => {
+        files.hasLocalDesktopSourcePaths.mockImplementation(
+          actualFiles.hasLocalDesktopSourcePaths,
+        );
+        files.stripLocalDesktopSourcePaths.mockImplementation(
+          actualFiles.stripLocalDesktopSourcePaths,
+        );
+        files.prepareLocalDesktopAttachmentsForTrigger.mockImplementation(
+          (messages: any) =>
+            actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+              messages,
+              UPLOAD_BASE,
+            ),
+        );
+        files.rewriteSandboxFilePathsInMessages.mockImplementation(
+          actualFiles.rewriteSandboxFilePathsInMessages,
+        );
+        files.rewriteSandboxFilePathsInText.mockImplementation(
+          actualFiles.rewriteSandboxFilePathsInText,
+        );
+        files.uploadSandboxFiles.mockResolvedValue({
+          failedCount: 0,
+          pathRewrites: [],
+        });
+        mockSandboxContext.mockResolvedValue(undefined);
+        fallback.getSandboxWithFallbackGuard.mockResolvedValue({
+          sandbox: { close: jest.fn<any>().mockResolvedValue(undefined) },
+        });
+        setDeployment(sameBuild("production"));
+      });
+
+      afterEach(() => {
+        files.hasLocalDesktopSourcePaths.mockReset();
+        files.prepareLocalDesktopAttachmentsForTrigger.mockReset();
+        files.uploadSandboxFiles.mockReset();
+        setDeployment(previousEnv);
+      });
+
+      const startDesktop = (
+        messages: unknown[],
+        extra: Record<string, unknown> = {},
+      ) =>
+        start("/api/agent", "full_access", requestId, {
+          sandboxPreference: "desktop",
+          messages,
+          ...extra,
+        });
+      const tagTexts = (overlay: any): string =>
+        overlay.entries.map((entry: any) => entry.text).join("\n");
+      const lastWarn = (warn: jest.SpiedFunction<typeof console.warn>) =>
+        JSON.parse(warn.mock.calls.at(-1)![0] as string);
+
+      it.each([
+        ["/api/agent", "production"],
+        ["/api/agent-long", "production"],
+        ["/api/agent", "preview"],
+        ["/api/agent-long", "preview"],
+      ] as const)(
+        "starts %s on %s once with only the generated tags of the saved turns",
+        async (endpoint, target) => {
+          setDeployment(sameBuild(target));
+          const messages = duplicatedHistory();
+          expect(serializedBytes(messages)).toBeGreaterThan(975_000);
+
+          const response = await start(endpoint, "full_access", requestId, {
+            sandboxPreference: "desktop",
+            messages,
+          });
+
+          expect(response.status).toBe(200);
+          expect(sessions.start).toHaveBeenCalledTimes(1);
+          expect(mockTriggerTask).not.toHaveBeenCalled();
+          const envelope = sessions.start.mock.calls[0][0];
+          const basePayload = envelope.triggerConfig.basePayload;
+          // Positively pinned to this build, so the serialized bytes are the
+          // wire bytes: the SDK keeps an explicit id and adds nothing.
+          const wire = JSON.parse(JSON.stringify(envelope));
+          expect(wire.triggerConfig.externalDeploymentId).toBe(BUILD);
+          expect(wire.triggerConfig).not.toHaveProperty("lockToVersion");
+          expect(serializedBytes(envelope)).toBeLessThanOrEqual(
+            AGENT_SESSION_START_MAX_BODY_BYTES,
+          );
+          expect(basePayload.messages).toEqual([]);
+          expect(basePayload.localDesktopAttachmentsPrepared).toBe(true);
+          const overlay = basePayload.localDesktopAttachmentTagOverlay;
+          const savedParts = (id: string) =>
+            actualFiles
+              .stripLocalDesktopSourcePaths(messages as any[])
+              .find((message: any) => message.id === id)!.parts;
+          expect(overlay).toMatchObject({
+            version: 1,
+            latestUserMessageId: "user-10",
+            latestUserFileBinding: overlayHelpers.getLocalDesktopFileBinding(
+              savedParts("user-10"),
+            ),
+            entries: [
+              {
+                messageId: "user-0",
+                fileBinding: overlayHelpers.getLocalDesktopFileBinding(
+                  savedParts("user-0"),
+                ),
+              },
+              {
+                messageId: "user-10",
+                fileBinding: overlayHelpers.getLocalDesktopFileBinding(
+                  savedParts("user-10"),
+                ),
+              },
+            ],
+          });
+          expect(overlay.entries[0].text).toMatch(
+            /filename="scan-0.txt".*staging="not_requested_this_run"/,
+          );
+          expect(overlay.entries[1].text).toMatch(
+            /filename="scan-10.txt".*staging="requested_this_run"/,
+          );
+          // The same staged file is uploaded exactly once for this turn.
+          expect(files.uploadSandboxFiles).toHaveBeenCalledTimes(1);
+          expect(files.uploadSandboxFiles.mock.calls[0][0]).toEqual([
+            expect.objectContaining({ path: sourcePath(10) }),
+          ]);
+          const serialized = JSON.stringify(envelope);
+          expect(serialized).not.toContain(sourcePath(0));
+          expect(serialized).not.toContain(sourcePath(10));
+          expect(serialized).not.toContain("scan output");
+          // Approval identity, pin and metadata are those of the full envelope.
+          expect(envelope).toMatchObject({
+            type: "agent-long-approval.v2",
+            externalId: basePayload.approvalSessionId,
+            taskIdentifier: "agent-long",
+            metadata: {
+              approvalSessionId: basePayload.approvalSessionId,
+              approvalExternalDeploymentId: BUILD,
+              requestMessageCount: 11,
+              triggerPayloadMessageCount: 0,
+            },
+          });
+          expect(await response.json()).toMatchObject({
+            runId: "run-approval",
+            approvalSessionId: basePayload.approvalSessionId,
+          });
+          expect(mockHandleInitialChatAndUserMessage).toHaveBeenCalledTimes(1);
+          expect(mockReplaceActiveTriggerRun).toHaveBeenCalledWith(
+            expect.objectContaining({
+              triggerRunId: "run-approval",
+              approvalSessionId: basePayload.approvalSessionId,
+            }),
+            expect.anything(),
+          );
+        },
+      );
+
+      it("accepts an explicit deployment id that names this build", async () => {
+        setDeployment({
+          VERCEL_ENV: "preview",
+          VERCEL_GIT_COMMIT_SHA: BUILD,
+          TRIGGER_EXTERNAL_DEPLOYMENT_ID: BUILD,
+        });
+
+        const response = await startDesktop(duplicatedHistory());
+
+        expect(response.status).toBe(200);
+        expect(sessions.start.mock.calls[0][0].triggerConfig).toMatchObject({
+          externalDeploymentId: BUILD,
+          basePayload: { messages: [] },
+        });
+      });
+
+      it("sends the fallback staging path chosen during upload", async () => {
+        const messages = duplicatedHistory();
+        const planned = actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+          messages as any,
+          UPLOAD_BASE,
+        ).sandboxFiles[0].localPath;
+        files.uploadSandboxFiles.mockResolvedValue({
+          failedCount: 0,
+          pathRewrites: [{ from: planned, to: "/tmp/hackerai-fallback/s.txt" }],
+        });
+
+        const response = await startDesktop(messages);
+
+        expect(response.status).toBe(200);
+        const overlay =
+          sessions.start.mock.calls[0][0].triggerConfig.basePayload
+            .localDesktopAttachmentTagOverlay;
+        expect(tagTexts(overlay)).toContain(
+          'local_path="/tmp/hackerai-fallback/s.txt" staging="requested_this_run"',
+        );
+        expect(tagTexts(overlay)).not.toContain(planned);
+      });
+
+      // Without positive proof the route sends the unchanged envelope, and
+      // Trigger's own 413 keeps today's handled response.
+      const expectOriginalHandled413 = async (
+        response: any,
+        warn: jest.SpiedFunction<typeof console.warn>,
+      ) => {
+        expect(response.status).toBe(413);
+        expect(response.headers.get("x-hackerai-agent-start-rejection")).toBe(
+          "trigger_payload_too_large",
+        );
+        expect(sessions.start).toHaveBeenCalledTimes(1);
+        const basePayload =
+          sessions.start.mock.calls[0][0].triggerConfig.basePayload;
+        expect(basePayload.messages.length).toBeGreaterThan(0);
+        expect(basePayload).not.toHaveProperty(
+          "localDesktopAttachmentTagOverlay",
+        );
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(lastWarn(warn)).toMatchObject({
+          event: "agent_trigger_payload_rejected",
+          reason: "trigger_api_413",
+          trigger_api_method: "sessions.start",
+        });
+      };
+
+      it.each<[string, DeploymentEnv]>(
+        (["production", "preview"] as const).flatMap((target) => [
+          [
+            `${target} with an explicit pin to another release`,
+            {
+              ...sameBuild(target),
+              TRIGGER_EXTERNAL_DEPLOYMENT_ID: "release-a",
+            },
+          ],
+          [
+            `${target} with a malformed commit`,
+            { ...sameBuild(target), VERCEL_GIT_COMMIT_SHA: "commit-a" },
+          ],
+          [
+            `${target} with an abbreviated commit`,
+            {
+              ...sameBuild(target),
+              VERCEL_GIT_COMMIT_SHA: BUILD.slice(0, 12),
+              TRIGGER_EXTERNAL_DEPLOYMENT_ID: BUILD.slice(0, 12),
+            },
+          ],
+          [
+            `${target} with a legacy worker-version pin`,
+            { ...sameBuild(target), TRIGGER_VERSION: "20261013.1" },
+          ],
+        ]),
+      )("keeps the handled 413 on %s", async (_case, env) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        setDeployment(env);
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory()),
+          warn,
+        );
+      });
+
+      it("keeps the handled 413 on an unpinned preview", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        setDeployment({ VERCEL_ENV: "preview", VERCEL_GIT_COMMIT_SHA: BUILD });
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory()),
+          warn,
+        );
+        expect(
+          sessions.start.mock.calls[0][0].triggerConfig,
+        ).not.toHaveProperty("externalDeploymentId");
+      });
+
+      it("keeps the pin-required refusal on an unpinned production", async () => {
+        jest.spyOn(console, "warn").mockImplementation(() => {});
+        setDeployment({
+          VERCEL_ENV: "production",
+          VERCEL_GIT_COMMIT_SHA: BUILD,
+        });
+
+        const response = await startDesktop(duplicatedHistory());
+
+        expect(response.status).toBe(400);
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+      });
+
+      it.each<[string, Record<string, unknown>]>([
+        ["regenerate", { regenerate: true }],
+        ["a manual resume", { isAutoContinue: true }],
+      ])(
+        "keeps the full envelope for %s, whose latest turn this request did not save",
+        async (_kind, extra) => {
+          const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+          getChatById.mockResolvedValue({
+            id: "chat-1",
+            user_id: "user-1",
+            update_time: 1,
+          });
+
+          await expectOriginalHandled413(
+            await startDesktop(duplicatedHistory(), extra),
+            warn,
+          );
+        },
+      );
+
+      it("keeps the full envelope for a goal start", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        mockGoalMutation.mockReset().mockResolvedValue({ generation: 1 });
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory(), {
+            goal: {
+              action: "start",
+              objective: "Synthetic objective",
+              criteria: ["Synthetic criterion"],
+            },
+          }),
+          warn,
+        );
+        expect(
+          sessions.start.mock.calls[0][0].triggerConfig.basePayload,
+        ).toMatchObject({ goalGeneration: 1 });
+      });
+
+      it("keeps the full envelope when preparation did not report its tags", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        files.prepareLocalDesktopAttachmentsForTrigger.mockImplementation(
+          (messages: any) => {
+            const { attachmentTags: _omitted, ...rest } =
+              actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+                messages,
+                UPLOAD_BASE,
+              );
+            return rest;
+          },
+        );
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory()),
+          warn,
+        );
+      });
+
+      it("keeps the full envelope when a Desktop file has no stable local identity", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const messages = duplicatedHistory().map((message: any) =>
+          message.id === "user-0"
+            ? {
+                ...message,
+                parts: message.parts.map((part: any) =>
+                  part.type === "file"
+                    ? { ...part, localAttachmentId: undefined }
+                    : part,
+                ),
+              }
+            : message,
+        );
+
+        await expectOriginalHandled413(await startDesktop(messages), warn);
+      });
+
+      it("rejects tags that cannot fit sessions.start before dispatch", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        // Every saved user turn attached a local file with a long name.
+        const messages = Array.from({ length: 100 }, (_, index) => ({
+          id: `user-${index}`,
+          role: "user",
+          parts: [
+            localFile(index, `${"long-report-name-".repeat(5)}${index}.txt`),
+          ],
+        }));
+        // The fixture is valid overlay input; only its size refuses it.
+        const overlay = overlayHelpers.buildLocalDesktopAttachmentTagOverlay({
+          attachmentTags: actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+            messages as any,
+            UPLOAD_BASE,
+          ).attachmentTags,
+          persistedMessages: actualFiles.stripLocalDesktopSourcePaths(
+            messages as any,
+          ),
+          rawLocalPaths: [],
+        });
+        expect(serializedBytes(overlay)).toBeGreaterThan(
+          AGENT_SESSION_START_MAX_BODY_BYTES,
+        );
+
+        const response = await startDesktop(messages);
+
+        expect(response.status).toBe(413);
+        expect(response.headers.get("x-hackerai-agent-start-rejection")).toBe(
+          "trigger_payload_too_large",
+        );
+        // No network attempt, no tasks.trigger downgrade, no run to own.
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(lastWarn(warn)).toMatchObject({
+          event: "agent_trigger_payload_rejected",
+          reason: "payload_limit_exceeded",
+          trigger_api_method: "sessions.start",
+          trigger_payload_limit_bytes: AGENT_SESSION_START_MAX_BODY_BYTES,
+          trigger_payload_message_count: 0,
+        });
+        const rejected = lastWarn(warn);
+        expect(rejected.trigger_request_body_bytes).toBeGreaterThan(
+          AGENT_SESSION_START_MAX_BODY_BYTES,
+        );
+        expect(rejected.trigger_payload_bytes).toBeLessThan(
+          rejected.trigger_request_body_bytes,
+        );
+      });
+
+      describe("an envelope just under the limit", () => {
+        // One user turn with a local file, padded so the prepared envelope
+        // lands a little under 32 KiB. Probed once, then sent for real.
+        const nearLimit = async (env: DeploymentEnv) => {
+          setDeployment(env);
+          const turn = (chatId: string, pad: string) =>
+            startDesktop(
+              [
+                {
+                  id: "user-near",
+                  role: "user",
+                  parts: [{ type: "text", text: pad }, localFile(1)],
+                },
+              ],
+              { chatId },
+            );
+          expect((await turn("chat-probe-1", "")).status).toBe(200);
+          const probeBytes = serializedBytes(sessions.start.mock.calls[0][0]);
+          const target = AGENT_SESSION_START_MAX_BODY_BYTES - 200;
+          const response = await turn(
+            "chat-probe-2",
+            "p".repeat(target - probeBytes),
+          );
+          const envelope = sessions.start.mock.calls[1][0];
+          expect(serializedBytes(envelope)).toBe(target);
+          return { response, envelope };
+        };
+
+        it.each<[string, DeploymentEnv]>([
+          [
+            "under a legacy worker-version pin",
+            { VERCEL_ENV: "preview", TRIGGER_VERSION: "20261013.1" },
+          ],
+          ["on an unpinned preview", { VERCEL_ENV: "preview" }],
+          ["pinned to this build", sameBuild("production")],
+        ])(
+          "is sent unchanged %s, without a reserve for an absent id",
+          async (_case, env) => {
+            const { response, envelope } = await nearLimit(env);
+
+            expect(response.status).toBe(200);
+            expect(sessions.start).toHaveBeenCalledTimes(2);
+            expect(envelope.triggerConfig.basePayload.messages).toHaveLength(1);
+            expect(envelope.triggerConfig.basePayload).not.toHaveProperty(
+              "localDesktopAttachmentTagOverlay",
+            );
+            expect(mockTriggerTask).not.toHaveBeenCalled();
+          },
+        );
+      });
     });
   });
 
@@ -773,6 +1370,88 @@ describe("web request correlation at Agent dispatch", () => {
       ).status,
     ).toBe(200);
     expect(mockResolveWorkspaceRegion).not.toHaveBeenCalled();
+  });
+
+  describe("saved logins chosen before the first message", () => {
+    const { getFunctionName } = require("convex/server");
+    const selections = () =>
+      mockGoalMutation.mock.calls.filter(
+        ([reference]: [unknown]) =>
+          getFunctionName(reference) === "savedLogins:setForChatForBackend",
+      );
+    beforeEach(() => {
+      mockSavedLoginsEnabled = true;
+    });
+
+    it("applies the choice to the new chat before the run starts", async () => {
+      const response = await start("/api/agent", "full_access", requestId, {
+        sandboxPreference: "e2b",
+        savedLoginIds: ["login-a", "login-b"],
+      });
+      expect(response.status).toBe(200);
+      expect(selections()).toHaveLength(1);
+      expect(selections()[0][1]).toEqual({
+        serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY,
+        userId: "user-1",
+        chatId: "chat-1",
+        savedLoginIds: ["login-a", "login-b"],
+      });
+      const selectionOrder =
+        mockGoalMutation.mock.invocationCallOrder[
+          mockGoalMutation.mock.calls.indexOf(selections()[0])
+        ];
+      expect(
+        mockHandleInitialChatAndUserMessage.mock.invocationCallOrder[0],
+      ).toBeLessThan(selectionOrder);
+      expect(selectionOrder).toBeLessThan(
+        mockTriggerTask.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("ignores the choice when saved logins are off or the chat already exists", async () => {
+      mockSavedLoginsEnabled = false;
+      await start("/api/agent", "full_access", requestId, {
+        savedLoginIds: ["login-a"],
+      });
+      mockSavedLoginsEnabled = true;
+      await start("/api/agent", "full_access", requestId, {
+        savedLoginIds: ["login-a"],
+      });
+      // The second request found chat-1; its picker writes through setForChat.
+      expect(selections()).toHaveLength(0);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(2);
+    });
+
+    it("rejects a malformed choice", async () => {
+      for (const savedLoginIds of [
+        "login-a",
+        ["login-a", "login-b", "login-c"],
+        [7],
+      ]) {
+        const response = await start("/api/agent", "full_access", requestId, {
+          savedLoginIds,
+        });
+        expect(response.status).toBe(400);
+      }
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+    });
+
+    it("still starts the run when the choice cannot be applied", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockGoalMutation.mockImplementation(async (reference: unknown) => {
+        if (getFunctionName(reference) === "savedLogins:setForChatForBackend")
+          throw new Error("Saved login not found");
+        return null;
+      });
+      const response = await start("/api/agent", "full_access", requestId, {
+        savedLoginIds: ["login-gone"],
+      });
+      expect(response.status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls.flat().join(" ")).toContain(
+        "saved_login_selection_failed",
+      );
+    });
   });
 
   it.each(["desktop", "desktop-environment:test", "e2b"])(
@@ -860,6 +1539,21 @@ describe("web request correlation at Agent dispatch", () => {
       [...mockGoalQuery.mock.calls, ...mockGoalMutation.mock.calls].filter(
         ([reference]) => getFunctionName(reference) === name,
       );
+    // AuthKit returns the session binding only to a caller that opts in.
+    const signedIn = (binding: string | undefined) =>
+      mockGetUserIDAndPro.mockImplementation(
+        async (
+          _req: unknown,
+          _onPhase: unknown,
+          _onAuthKitPhase: unknown,
+          options?: { sessionBinding?: boolean },
+        ) => ({
+          userId: "user-1",
+          subscription: "pro",
+          ...(options?.sessionBinding &&
+            binding !== undefined && { authSessionBinding: binding }),
+        }),
+      );
     beforeEach(() => {
       getChatById.mockResolvedValue({
         id: "chat-1",
@@ -868,6 +1562,7 @@ describe("web request correlation at Agent dispatch", () => {
         update_time: 1,
       });
       mockGoalMutation.mockResolvedValue([]);
+      signedIn("session-binding-a");
     });
     const automatic = {
       isAutoContinue: true,
@@ -879,6 +1574,7 @@ describe("web request correlation at Agent dispatch", () => {
       userId: "user-1",
       claimedAt: 1,
       sandboxPreference: "desktop-environment:computer-1",
+      connectionId: "returned-connection",
     };
 
     it("starts an automatic continuation only with the server's claim", async () => {
@@ -894,26 +1590,107 @@ describe("web request correlation at Agent dispatch", () => {
       expect(sessions.start).not.toHaveBeenCalled();
 
       mockGoalQuery.mockResolvedValue(claim);
-      const started = await start(
-        "/api/agent",
-        "full_access",
-        requestId,
-        automatic,
-      );
+      const started = await start("/api/agent", "full_access", requestId, {
+        ...automatic,
+        // Never trusted from the request: only the claim names it.
+        localAutoContinueConnectionId: "client-chosen-connection",
+      });
       expect(started.status).toBe(200);
-      // The manual Resume's resume context, labeled as the server's.
+      // Claimed for this request's own validated sign-in session.
+      expect(callsTo("agentLocalAutoContinues:getClaim").at(-1)?.[1]).toEqual(
+        expect.objectContaining({
+          stoppedRunId: "run_stopped",
+          authSessionBinding: "session-binding-a",
+        }),
+      );
+      // The manual Resume's resume context, labeled as the server's, and
+      // pinned to the exact connection that claimed it.
       expect(
         sessions.start.mock.calls[0][0].triggerConfig.basePayload,
       ).toMatchObject({
         resumeFromFinishReason: "local-connection-lost",
         resumeTrigger: "automatic",
         localAutoContinueOfRunId: "run_stopped",
+        localAutoContinueConnectionId: "returned-connection",
       });
       // An automatic start never cancels itself as a user action.
       expect(callsTo("agentLocalAutoContinues:cancelForChat")).toEqual([]);
     });
 
     it.each([
+      ["a matching hosted worker build", "e".repeat(40), undefined, 200],
+      ["missing commit metadata", undefined, undefined, 503],
+      ["a conflicting version override", "e".repeat(40), "20261208.1", 503],
+    ])(
+      "handles %s for hosted automatic starts",
+      async (_scenario, sha, version, status) => {
+        const env = jest.replaceProperty(process, "env", {
+          ...process.env,
+          VERCEL_ENV: "preview",
+          VERCEL_GIT_COMMIT_SHA: sha,
+          TRIGGER_VERSION: version,
+          TRIGGER_EXTERNAL_DEPLOYMENT_ID: "alias-for-an-older-build",
+        });
+        try {
+          mockGoalQuery.mockResolvedValue(claim);
+          const response = await start(
+            "/api/agent",
+            "full_access",
+            requestId,
+            automatic,
+          );
+          expect(response.status).toBe(status);
+          if (status === 200) {
+            expect(sessions.start.mock.calls[0][0].triggerConfig).toMatchObject(
+              {
+                externalDeploymentId: sha,
+              },
+            );
+          } else {
+            expect(sessions.start).not.toHaveBeenCalled();
+            expect(mockTriggerTask).not.toHaveBeenCalled();
+          }
+        } finally {
+          env.restore();
+        }
+      },
+    );
+
+    it("refuses an automatic start from a request without a proven sign-in session", async () => {
+      signedIn(undefined);
+      mockGoalQuery.mockResolvedValue(claim);
+      const response = await start(
+        "/api/agent",
+        "full_access",
+        requestId,
+        automatic,
+      );
+      expect(response.status).toBe(409);
+      expect(callsTo("agentLocalAutoContinues:getClaim")).toEqual([]);
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(sessions.start).not.toHaveBeenCalled();
+    });
+
+    it("keeps a manual Resume unbound to any session or connection", async () => {
+      signedIn(undefined);
+      const response = await start("/api/agent", "full_access", requestId, {
+        isAutoContinue: true,
+        sandboxPreference: "desktop-environment:computer-1",
+      });
+      expect(response.status).toBe(200);
+      expect(mockGetUserIDAndPro.mock.calls[0][3]).toEqual({
+        sessionBinding: false,
+      });
+      const payload =
+        sessions.start.mock.calls[0]?.[0].triggerConfig.basePayload ??
+        mockTriggerTask.mock.calls[0][1];
+      expect(payload).toMatchObject({ resumeTrigger: "manual" });
+      expect(payload).not.toHaveProperty("localAutoContinueConnectionId");
+    });
+
+    it.each([
+      // A claim from before connection pinning names no connection to pin.
+      ["a claim without its connection", { connectionId: undefined }, {}],
       ["another user's chat", { userId: "someone-else" }, {}],
       // A generic preference could select whichever Desktop is connected.
       ["any connected Desktop", {}, { sandboxPreference: "desktop" }],
@@ -1407,6 +2184,235 @@ describe("web request correlation at Agent dispatch", () => {
       warn.mockRestore();
       jest.useRealTimers();
     }
+  });
+
+  describe("a slow run finalization", () => {
+    const pending = <T>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const slowWarnings = (warn: { mock: { calls: unknown[][] } }) =>
+      warn.mock.calls
+        .map(([line]) => {
+          try {
+            return JSON.parse(line as string);
+          } catch {
+            return undefined;
+          }
+        })
+        .filter((entry) => entry?.event === "agent_start_slow_request");
+
+    it.each(["/api/agent", "/api/agent-long"] as const)(
+      "names the blocked token and association awaits on %s, and not earlier stages",
+      async (endpoint) => {
+        jest.useFakeTimers();
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const dispatch = pending<{ id: string }>();
+        const token = pending<string>();
+        const association = pending<unknown>();
+        mockTriggerTask.mockReturnValueOnce(dispatch.promise);
+        mockCreatePublicToken.mockReturnValueOnce(token.promise);
+        mockReplaceActiveTriggerRun.mockReturnValueOnce(association.promise);
+        try {
+          const response = start(endpoint, "full_access", requestId);
+          await jest.advanceTimersByTimeAsync(10_000);
+          let warnings = slowWarnings(warn);
+          expect(warnings).toHaveLength(1);
+          expect(warnings[0].stage).toBe("tasks.trigger");
+          expect(warnings[0]).not.toHaveProperty("run_finalization_step");
+
+          dispatch.resolve({ id: "run-existing" });
+          await jest.advanceTimersByTimeAsync(10_000);
+          warnings = slowWarnings(warn);
+          expect(warnings).toHaveLength(2);
+          // The existing event, unchanged except for the one new field.
+          expect(warnings[1]).toEqual({
+            timestamp: expect.any(String),
+            level: "warn",
+            event: "agent_start_slow_request",
+            service: "hackerai-web",
+            environment: expect.any(String),
+            endpoint,
+            request_id: requestId,
+            user_id: "user-1",
+            chat_id: "chat-1",
+            trigger_run_id: "run-existing",
+            stage: "create_tokens_and_associate_run",
+            run_finalization_step: "create_tokens",
+            elapsed_ms: 20_000,
+          });
+          expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+
+          token.resolve("test-token");
+          await jest.advanceTimersByTimeAsync(10_000);
+          warnings = slowWarnings(warn);
+          expect(warnings).toHaveLength(3);
+          expect(warnings[2]).toMatchObject({
+            stage: "create_tokens_and_associate_run",
+            run_finalization_step: "associate_run",
+            elapsed_ms: 30_000,
+          });
+
+          association.resolve({
+            previousRunId: null,
+            previousApprovalSessionId: null,
+          });
+          expect((await response).status).toBe(200);
+          expect(jest.getTimerCount()).toBe(0);
+          expect(mockCreatePublicToken).toHaveBeenCalledTimes(1);
+          expect(mockCreatePublicToken).toHaveBeenCalledWith({
+            scopes: { read: { runs: ["run-existing"] } },
+            expirationTime: "6h",
+          });
+          expect(mockReplaceActiveTriggerRun).toHaveBeenCalledTimes(1);
+          expect(mockReplaceActiveTriggerRun).toHaveBeenCalledWith(
+            {
+              expectedRunId: null,
+              expectedApprovalSessionId: null,
+              chatId: "chat-1",
+              triggerRunId: "run-existing",
+              approvalSessionId: null,
+            },
+            expect.anything(),
+          );
+          expect(
+            mockCreatePublicToken.mock.invocationCallOrder[0],
+          ).toBeLessThan(
+            mockReplaceActiveTriggerRun.mock.invocationCallOrder[0],
+          );
+          expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+          expect(mockCloseAgentApprovalSession).not.toHaveBeenCalled();
+          expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+        } finally {
+          dispatch.resolve({ id: "run-existing" });
+          token.resolve("test-token");
+          association.resolve(null);
+          warn.mockRestore();
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it("names a blocked read-back after a lost association response, not the association", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const readBack = pending<unknown>();
+      mockReplaceActiveTriggerRun.mockRejectedValueOnce(
+        new ChatSDKError(
+          "offline:database",
+          "Database temporarily unavailable",
+          {
+            db_operation: "chats.replaceActiveTriggerRun",
+            db_outcome_unknown: true,
+          },
+        ),
+      );
+      getChatById.mockImplementation((args: { id: string }) =>
+        mockReplaceActiveTriggerRun.mock.calls.length > 0
+          ? readBack.promise
+          : readPersistedChat(args),
+      );
+      try {
+        const response = start("/api/agent", "full_access", requestId);
+        await jest.advanceTimersByTimeAsync(10_000);
+        const warnings = slowWarnings(warn);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatchObject({
+          stage: "create_tokens_and_associate_run",
+          run_finalization_step: "association_read_back",
+        });
+
+        readBack.resolve({
+          id: "chat-1",
+          user_id: "user-1",
+          active_trigger_run_id: "run-existing",
+        });
+        expect((await response).status).toBe(200);
+        expect(jest.getTimerCount()).toBe(0);
+        expect(mockReplaceActiveTriggerRun).toHaveBeenCalledTimes(1);
+        expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+        expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+      } finally {
+        readBack.resolve(null);
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it("names the blocked holder read and cleanup after a token failure", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+      const holderRead = pending<unknown>();
+      const cancel = pending<boolean>();
+      mockCreatePublicToken.mockRejectedValueOnce(
+        new Error("claims request failed"),
+      );
+      getChatById.mockImplementation((args: { id: string }) =>
+        mockCreatePublicToken.mock.calls.length > 0
+          ? holderRead.promise
+          : readPersistedChat(args),
+      );
+      mockCancelAgentTriggerRun.mockReturnValueOnce(cancel.promise);
+      try {
+        const response = start("/api/agent", "full_access", requestId);
+        await jest.advanceTimersByTimeAsync(10_000);
+        let warnings = slowWarnings(warn);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatchObject({
+          stage: "create_tokens_and_associate_run",
+          run_finalization_step: "failed_start_holder_read",
+        });
+
+        holderRead.resolve({ id: "chat-1", user_id: "user-1" });
+        await jest.advanceTimersByTimeAsync(10_000);
+        warnings = slowWarnings(warn);
+        expect(warnings).toHaveLength(2);
+        expect(warnings[1]).toMatchObject({
+          stage: "create_tokens_and_associate_run",
+          run_finalization_step: "failed_start_cleanup",
+        });
+
+        cancel.resolve(true);
+        expect((await response).status).toBe(500);
+        expect(jest.getTimerCount()).toBe(0);
+        expect(mockCancelAgentTriggerRun).toHaveBeenCalledWith("run-existing");
+        expect(mockSetActiveTriggerRun).toHaveBeenCalledWith(
+          {
+            chatId: "chat-1",
+            triggerRunId: null,
+            approvalSessionId: null,
+            expectedRunId: "run-existing",
+            clearApprovalPending: true,
+          },
+          expect.anything(),
+        );
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        // The route failure payload is unchanged.
+        const failures = error.mock.calls
+          .map(([line]) => {
+            try {
+              return JSON.parse(line as string);
+            } catch {
+              return undefined;
+            }
+          })
+          .filter((entry) => entry?.event === "agent_route_failed");
+        expect(failures).toHaveLength(1);
+        expect(failures[0]).not.toHaveProperty("run_finalization_step");
+      } finally {
+        holderRead.resolve(null);
+        cancel.resolve(true);
+        warn.mockRestore();
+        error.mockRestore();
+        jest.useRealTimers();
+      }
+    });
   });
 });
 
@@ -3287,9 +4293,9 @@ describe("goal reservations on oversized dispatch", () => {
         }),
       );
       const oversizedText = "x".repeat(AGENT_TRIGGER_PAYLOAD_MAX_BYTES);
-      if (path === "ask_approval") {
-        // Approval sessions omit the client task list, so prepared Desktop
-        // messages (still sent inline) exceed the app's payload guard.
+      if (path === "full_access" || path === "ask_approval") {
+        // Both full_access and ask_approval omit client todos from Trigger
+        // payloads, so prepared Desktop messages exceed the app's payload guard.
         const {
           hasLocalDesktopSourcePaths,
           prepareLocalDesktopAttachmentsForTrigger,
@@ -3328,13 +4334,10 @@ describe("goal reservations on oversized dispatch", () => {
             },
             agentPermissionMode:
               path === "ask_approval" ? "ask_approval" : "full_access",
-            ...(path === "ask_approval"
+            ...(path === "full_access" || path === "ask_approval"
               ? { sandboxPreference: "desktop" }
               : {}),
-            todos:
-              path === "full_access"
-                ? [{ id: "todo", content: oversizedText, status: "pending" }]
-                : [],
+            todos: [],
           }),
         } as any,
       );
@@ -3404,6 +4407,198 @@ describe("goal reservations on oversized dispatch", () => {
       expect(mockTriggerTask).not.toHaveBeenCalled();
     },
   );
+
+  describe("goal reservations refused while a run is active", () => {
+    const { sessions } = require("@trigger.dev/sdk");
+    const UNSETTLED = "Wait for the current run to settle before resuming";
+    const ACTIVE = "Pause or stop the active run first";
+    const resume = { action: "resume", expectedGeneration: 5 };
+    const start = {
+      action: "start",
+      expectedGeneration: 7,
+      objective: "Create marker",
+      criteria: ["Marker exists"],
+      maxRuns: 1,
+    };
+    const send = (
+      endpoint: "/api/agent" | "/api/agent-long",
+      goal: Record<string, unknown> = resume,
+    ) =>
+      createAgentTriggerPost({ endpoint })({
+        headers: new Headers(),
+        cookies: { get: () => undefined },
+        json: async () => ({
+          chatId: "goal-chat",
+          messages: [
+            {
+              id: "input",
+              role: "user",
+              parts: [{ type: "text", text: "Resume goal" }],
+            },
+          ],
+          goal,
+          agentPermissionMode: "full_access",
+        }),
+      } as any);
+    beforeEach(() => {
+      persistedChats.set("goal-chat", { id: "goal-chat", user_id: "owner" });
+      jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    const refusals = [
+      {
+        action: "resume",
+        goal: resume,
+        data: UNSETTLED,
+        call: { action: "resume", generation: 5 },
+        cause:
+          "Check /goal status. If a run is active, wait for it to finish before resuming.",
+      },
+      {
+        action: "start",
+        goal: start,
+        data: ACTIVE,
+        call: { expectedGeneration: 7, objective: "Create marker" },
+        cause:
+          "Check /goal status. Pause or stop the active run before starting another goal.",
+      },
+    ];
+
+    it.each(
+      refusals.flatMap((refusal) =>
+        (["/api/agent", "/api/agent-long"] as const).map(
+          (endpoint) => [refusal.action, endpoint, refusal] as const,
+        ),
+      ),
+    )(
+      "returns 409 for a refused goal %s from %s before saving, releasing or dispatching",
+      async (_, endpoint, { goal, data, call, cause }) => {
+        mockGoalMutation.mockRejectedValueOnce(new ConvexError(data));
+        const response = await send(endpoint, goal);
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          code: "bad_request:api",
+          message:
+            "The request couldn't be processed. Please check your input and try again.",
+          cause,
+        });
+        // The refused reservation is the only goal write: nothing to release.
+        expect(mockGoalMutation).toHaveBeenCalledTimes(1);
+        expect(mockGoalMutation).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining(call),
+        );
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each<[string, unknown, Record<string, unknown>, boolean]>([
+      [
+        "a goal start refused with the resume data",
+        new ConvexError(UNSETTLED),
+        start,
+        false,
+      ],
+      [
+        "a goal resume refused with the start data",
+        new ConvexError(ACTIVE),
+        resume,
+        false,
+      ],
+      [
+        "another start ConvexError",
+        new ConvexError(
+          "The goal changed. Reopen it before sending your edit.",
+        ),
+        start,
+        false,
+      ],
+      ...refusals.flatMap(
+        ({ action, goal, data }): [string, unknown, typeof goal, boolean][] => [
+          [
+            `a new chat's ${action} refused after its message is saved`,
+            new ConvexError(data),
+            goal,
+            true,
+          ],
+          [
+            `a plain Error carrying the ${action} data`,
+            Object.assign(new Error(data), { data }),
+            goal,
+            false,
+          ],
+          [
+            `a ${action} ConvexError with an accessor instead of server data`,
+            Object.defineProperty(new ConvexError("Other"), "data", {
+              get: () => data,
+            }),
+            goal,
+            false,
+          ],
+          [
+            `a ${action} ConvexError whose data only contains the message`,
+            new ConvexError({ message: data }),
+            goal,
+            false,
+          ],
+        ],
+      ),
+      [
+        "another resume ConvexError",
+        new ConvexError("Goal changed. Reload before changing it."),
+        resume,
+        false,
+      ],
+    ])("keeps the generic 500 for %s", async (_, failure, goal, newChat) => {
+      if (newChat) persistedChats.clear();
+      mockGoalMutation.mockRejectedValueOnce(failure);
+      const response = await send("/api/agent", goal);
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({
+        code: "bad_request:api",
+        message: "Something went wrong. Please try again later.",
+        cause: "Failed to start agent run",
+      });
+      expect(mockGoalMutation).toHaveBeenCalledTimes(1);
+      expect(mockHandleInitialChatAndUserMessage).toHaveBeenCalledTimes(
+        newChat ? 1 : 0,
+      );
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["resume", "persisting its message", resume, UNSETTLED],
+      ["start", "persisting its message", start, ACTIVE],
+      ["start", "marking its message", start, ACTIVE],
+    ] as const)(
+      "releases the %s reservation and keeps the 500 when %s fails with the refusal data",
+      async (_, step, goal, data) => {
+        if (step === "marking its message")
+          mockGoalMutation
+            .mockResolvedValueOnce({ generation: 1 })
+            .mockRejectedValueOnce(new ConvexError(data));
+        else
+          mockHandleInitialChatAndUserMessage.mockRejectedValueOnce(
+            new ConvexError(data),
+          );
+        expect((await send("/api/agent", goal)).status).toBe(500);
+        expect(mockGoalMutation).toHaveBeenCalledTimes(
+          step === "marking its message" ? 3 : 2,
+        );
+        expect(mockGoalMutation).toHaveBeenLastCalledWith(expect.anything(), {
+          serviceKey: "synthetic",
+          chatId: "goal-chat",
+          userId: "owner",
+          generation: 1,
+        });
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+      },
+    );
+  });
 });
 
 describe("goal reconciliation failures at Agent start", () => {
@@ -3467,61 +4662,138 @@ describe("goal reconciliation failures at Agent start", () => {
       }),
     } as any);
 
-  it.each([
-    ["/api/agent", "get_goal", "goal_chat_unavailable"],
-    ["/api/agent-long", "finish_goal", "chat_access_suspended"],
-  ] as const)(
-    "adds the finite %s %s failure to the existing 500 without admitting the run",
-    async (endpoint, step, kind) => {
-      const failure = Object.assign(
-        new ConvexError("[Request ID: ABCDEF0123456789] Server Error"),
-        {
-          data:
-            step === "get_goal"
-              ? "Goal chat unavailable"
-              : {
-                  code: "CHAT_ACCESS_SUSPENDED",
-                  message: "suspension-data-canary",
-                },
-        },
-      );
-      if (step === "get_goal") mockGoalQuery.mockRejectedValueOnce(failure);
-      else mockGoalMutation.mockRejectedValueOnce(failure);
-      const response = await start(endpoint);
-      expect(response.status).toBe(500);
-      expect(await response.json()).toEqual({
-        code: "bad_request:api",
-        message: "Something went wrong. Please try again later.",
-        cause: "Failed to start agent run",
+  const expectNothingAdmitted = () => {
+    expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+    expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+    expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+    expect(sessions.start).not.toHaveBeenCalled();
+    expect(JSON.stringify(mockPhEvent.mock.calls)).not.toContain(
+      "agent_run_admitted",
+    );
+  };
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "returns %s 404 for the owner's deleting chat before reconciling its goal",
+    async (endpoint) => {
+      getChatById.mockResolvedValue({
+        id: "chat-1",
+        user_id: "user-1",
+        deletion_started_at: 1,
       });
-      expect(error).toHaveBeenCalledTimes(1);
-      const diagnostic = JSON.parse(error.mock.calls[0][0] as string);
-      expect(diagnostic).toMatchObject({
-        event: "agent_route_failed",
+      const response = await start(endpoint);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ code: "not_found:chat" });
+      expect(mockReconcileGoal).not.toHaveBeenCalled();
+      expect(mockGoalQuery).not.toHaveBeenCalled();
+      expect(mockGoalMutation).not.toHaveBeenCalled();
+      expect(mockRetrieveRun).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expectNothingAdmitted();
+    },
+  );
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "keeps %s 403 for another user's chat, even while it is deleting",
+    async (endpoint) => {
+      getChatById.mockResolvedValue({
+        id: "chat-1",
+        user_id: "other-user",
+        deletion_started_at: 1,
+      });
+      const response = await start(endpoint);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "forbidden:chat" });
+      expect(mockReconcileGoal).not.toHaveBeenCalled();
+      expect(mockGoalQuery).not.toHaveBeenCalled();
+      expectNothingAdmitted();
+    },
+  );
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "returns %s 404 when the goal read says the owner's chat is unavailable",
+    async (endpoint) => {
+      // The deployed rejection: a real ConvexError whose data is exactly this.
+      mockGoalQuery.mockRejectedValueOnce(
+        Object.assign(
+          new ConvexError(
+            "[Request ID: ABCDEF0123456789] Server Error message-canary",
+          ),
+          { data: "Goal chat unavailable" },
+        ),
+      );
+      const response = await start(endpoint);
+      expect(response.status).toBe(404);
+      const body = await response.json();
+      expect(body).toEqual({
+        code: "not_found:chat",
+        message:
+          "The requested chat was not found. Please check the chat ID and try again.",
+        cause: "This chat is unavailable. Start a new chat to continue.",
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(warn.mock.calls[0][0] as string)).toMatchObject({
+        event: "agent_start_goal_chat_unavailable",
         endpoint,
         action: "start",
         stage: "reconcile_goal",
         goal_reconciliation_diagnostic_version: 1,
-        goal_reconciliation_step: step,
-        goal_reconciliation_failure_kind: kind,
+        goal_reconciliation_step: "get_goal",
+        goal_reconciliation_failure_kind: "goal_chat_unavailable",
         goal_reconciliation_convex_request_id: "abcdef0123456789",
       });
-      expect(JSON.stringify(error.mock.calls)).not.toContain("canary");
-      expect(warn).not.toHaveBeenCalled();
-      // The failed read or settlement is not retried or followed by recovery.
+      expect(error).not.toHaveBeenCalled();
+      const surfaced = JSON.stringify([warn.mock.calls, body]);
+      expect(surfaced).not.toContain("canary");
+      expect(surfaced).not.toContain("Server Error");
+      // The unavailable read is not retried or followed by recovery.
+      expect(mockReconcileGoal).toHaveBeenCalledTimes(1);
       expect(mockGoalQuery).toHaveBeenCalledTimes(1);
-      expect(mockRetrieveRun).toHaveBeenCalledTimes(
-        step === "get_goal" ? 0 : 1,
-      );
-      expect(mockGoalMutation).toHaveBeenCalledTimes(
-        step === "get_goal" ? 0 : 1,
-      );
-      expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
-      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
-      expect(mockTriggerTask).not.toHaveBeenCalled();
-      expect(sessions.start).not.toHaveBeenCalled();
+      expect(mockRetrieveRun).not.toHaveBeenCalled();
+      expect(mockGoalMutation).not.toHaveBeenCalled();
+      expectNothingAdmitted();
     },
   );
+
+  it("adds the finite /api/agent-long finish_goal suspension to the existing 500 without admitting the run", async () => {
+    mockGoalMutation.mockRejectedValueOnce(
+      Object.assign(
+        new ConvexError("[Request ID: ABCDEF0123456789] Server Error"),
+        {
+          data: {
+            code: "CHAT_ACCESS_SUSPENDED",
+            message: "suspension-data-canary",
+          },
+        },
+      ),
+    );
+    const response = await start("/api/agent-long");
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      code: "bad_request:api",
+      message: "Something went wrong. Please try again later.",
+      cause: "Failed to start agent run",
+    });
+    expect(error).toHaveBeenCalledTimes(1);
+    const diagnostic = JSON.parse(error.mock.calls[0][0] as string);
+    expect(diagnostic).toMatchObject({
+      event: "agent_route_failed",
+      endpoint: "/api/agent-long",
+      action: "start",
+      stage: "reconcile_goal",
+      goal_reconciliation_diagnostic_version: 1,
+      goal_reconciliation_step: "finish_goal",
+      goal_reconciliation_failure_kind: "chat_access_suspended",
+      goal_reconciliation_convex_request_id: "abcdef0123456789",
+    });
+    expect(JSON.stringify(error.mock.calls)).not.toContain("canary");
+    expect(warn).not.toHaveBeenCalled();
+    // The failed settlement is not retried or followed by recovery.
+    expect(mockGoalQuery).toHaveBeenCalledTimes(1);
+    expect(mockRetrieveRun).toHaveBeenCalledTimes(1);
+    expect(mockGoalMutation).toHaveBeenCalledTimes(1);
+    expectNothingAdmitted();
+  });
 
   it("does not attribute a later dispatch failure to completed reconciliation", async () => {
     mockGoalQuery.mockResolvedValueOnce({ state: "paused" });
@@ -3568,5 +4840,169 @@ describe("goal reconciliation failures at Agent start", () => {
     expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
     expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
     expect(mockTriggerTask).not.toHaveBeenCalled();
+  });
+});
+
+describe("agent_run_admitted at Agent start", () => {
+  const { idempotencyKeys } = require("@trigger.dev/sdk");
+  const { getUserCustomization } = require("@/lib/db/actions");
+  const { after } = require("next/server");
+  const previousSecret = process.env.AGENT_RUN_CORRELATION_SECRET;
+  const PROMPT = "private-prompt-canary";
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockResolveWorkspaceRegion
+      .mockReset()
+      .mockImplementation(
+        async ({ preferredRegion }: { preferredRegion: string }) =>
+          preferredRegion,
+      );
+    mockReplaceActiveTriggerRun.mockReset().mockResolvedValue({
+      previousRunId: null,
+      previousApprovalSessionId: null,
+    });
+    process.env.AGENT_RUN_CORRELATION_SECRET = "test-only-correlation-secret";
+    mockGetUserIDAndPro.mockResolvedValue({
+      userId: "user-1",
+      subscription: "pro",
+    });
+    usePersistedChats();
+    getUserCustomization.mockResolvedValue(null);
+    idempotencyKeys.create.mockImplementation(async (parts: string[]) =>
+      parts.join(":"),
+    );
+    mockTriggerTask.mockReset().mockResolvedValue({ id: "run-admitted" });
+    mockSetActiveTriggerRun.mockResolvedValue("updated");
+    mockCreatePublicToken.mockReset().mockResolvedValue("test-token");
+    mockPhEvent.mockReset();
+    mockPhFlush.mockReset().mockResolvedValue(undefined);
+    jest.mocked(after).mockReset();
+    jest.spyOn(console, "info").mockImplementation(() => {});
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (previousSecret === undefined)
+      delete process.env.AGENT_RUN_CORRELATION_SECRET;
+    else process.env.AGENT_RUN_CORRELATION_SECRET = previousSecret;
+  });
+
+  const start = (body: Record<string, unknown> = {}) =>
+    createAgentTriggerPost({ endpoint: "/api/agent" })({
+      headers: new Headers(),
+      json: async () => ({
+        chatId: "chat-1",
+        agentPermissionMode: "full_access",
+        messages: [
+          {
+            id: "message-1",
+            role: "user",
+            parts: [{ type: "text", text: PROMPT }],
+          },
+        ],
+        ...body,
+      }),
+    } as any);
+
+  const admittedEvents = () =>
+    mockPhEvent.mock.calls.filter(([name]) => name === "agent_run_admitted");
+
+  it("records one privacy-safe admission for the owned run and flushes it after the response", async () => {
+    const response = await start();
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ runId: "run-admitted" });
+    expect(admittedEvents()).toHaveLength(1);
+    const [, fields] = admittedEvents()[0] as [string, Record<string, unknown>];
+    expect(fields).toEqual({
+      userId: "user-1",
+      eventUuid: expect.stringMatching(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      ),
+      trigger_run_id: "run-admitted",
+      subscription_tier: "pro",
+      is_auto_continue: false,
+      mode: "agent",
+      analytics_definition_version: 1,
+      $process_person_profile: false,
+      $geoip_disable: true,
+    });
+    const serialized = JSON.stringify(fields);
+    for (const secret of [PROMPT, "chat-1", "test-token"])
+      expect(serialized).not.toContain(secret);
+
+    // Delivery is registered for after the response.
+    const callbacks = jest.mocked(after).mock.calls.map(([task]) => task);
+    expect(callbacks.length).toBeGreaterThan(0);
+    await Promise.all(callbacks.map((task) => (task as () => unknown)()));
+    expect(mockPhFlush).toHaveBeenCalled();
+  });
+
+  it("reports an automatic continuation as such", async () => {
+    await start({ isAutoContinue: true });
+
+    expect(admittedEvents()).toHaveLength(1);
+    expect(admittedEvents()[0][1]).toMatchObject({ is_auto_continue: true });
+  });
+
+  it("shares one stable identity when the same run is admitted again", async () => {
+    await start();
+    await start();
+    mockTriggerTask.mockResolvedValue({ id: "run-other" });
+    await start();
+
+    const ids = admittedEvents().map(
+      ([, fields]) => (fields as { eventUuid: string }).eventUuid,
+    );
+    expect(ids).toHaveLength(3);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+  });
+
+  it.each<[string, () => void]>([
+    [
+      "the Trigger dispatch fails",
+      () => mockTriggerTask.mockRejectedValue(new Error("queue unavailable")),
+    ],
+    [
+      "run access tokens cannot be created",
+      () =>
+        mockCreatePublicToken.mockRejectedValue(new Error("auth unavailable")),
+    ],
+    [
+      "another run owns the chat",
+      () => mockReplaceActiveTriggerRun.mockResolvedValue("stale"),
+    ],
+    [
+      "the chat was deleted while starting",
+      () => mockReplaceActiveTriggerRun.mockResolvedValue("not_found"),
+    ],
+  ])("records nothing when %s", async (_, arrange) => {
+    arrange();
+
+    const response = await start();
+
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(admittedEvents()).toEqual([]);
+  });
+
+  it("keeps a successful admission when the telemetry sink throws", async () => {
+    mockPhEvent.mockImplementation(() => {
+      throw new Error("posthog unavailable");
+    });
+    jest.mocked(after).mockImplementation(() => {
+      throw new Error("outside request scope");
+    });
+
+    const response = await start();
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      runId: "run-admitted",
+      publicAccessToken: "test-token",
+    });
   });
 });

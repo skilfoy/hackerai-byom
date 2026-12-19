@@ -1,5 +1,10 @@
 import type { AnySandbox } from "@/types";
 import type { AttachmentLocalCopyOwnerStage } from "@/lib/centrifugo/receiver-diagnostics";
+import type {
+  DesktopCommandOrigin,
+  DesktopSetupProbe,
+  DesktopShellCaller,
+} from "./centrifugo-sandbox";
 import { isCentrifugoSandbox, isE2BSandbox } from "./sandbox-types";
 
 export type AttachmentCommandFailureContext = {
@@ -104,8 +109,9 @@ export function throwIfAttachmentAborted(
 }
 
 /** Run only this attachment's command; cancellation must not kill a shared sandbox.
- * `copyOwnerStage` is server-internal and reaches only the Centrifugo receiver;
- * provider SDK options keep their exact shape. */
+ * `copyOwnerStage`, `commandOrigin` and `setupProbe` are server-internal and
+ * reach only the Centrifugo receiver; provider SDK options keep their exact
+ * shape. `setupProbe` is forwarded only with a `sandbox_setup` origin. */
 export async function runAttachmentCommand(
   sandbox: AnySandbox,
   command: string,
@@ -116,15 +122,35 @@ export async function runAttachmentCommand(
     requestTimeoutMs?: number;
   },
   copyOwnerStage?: AttachmentLocalCopyOwnerStage,
+  commandOrigin?: DesktopCommandOrigin,
+  setupProbe?: DesktopSetupProbe,
+  shellCaller?: DesktopShellCaller,
 ) {
   signal?.throwIfAborted();
+  // A tuple keeps every unaffected call at its exact arity.
+  const setupMarker: [DesktopSetupProbe?, DesktopShellCaller?] =
+    commandOrigin !== "sandbox_setup" || setupProbe === undefined
+      ? []
+      : setupProbe === "shell_detection" && shellCaller !== undefined
+        ? [setupProbe, shellCaller]
+        : [setupProbe];
   if (!signal) {
     try {
-      return await (copyOwnerStage && isCentrifugoSandbox(sandbox)
-        ? sandbox.commands.run(command, options, copyOwnerStage)
-        : options
-          ? sandbox.commands.run(command, options)
-          : sandbox.commands.run(command));
+      if (commandOrigin && isCentrifugoSandbox(sandbox)) {
+        return await sandbox.commands.run(
+          command,
+          options,
+          copyOwnerStage,
+          commandOrigin,
+          ...setupMarker,
+        );
+      }
+      if (copyOwnerStage && isCentrifugoSandbox(sandbox)) {
+        return await sandbox.commands.run(command, options, copyOwnerStage);
+      }
+      return await (options
+        ? sandbox.commands.run(command, options)
+        : sandbox.commands.run(command));
     } catch (error) {
       try {
         if (isE2BSandbox(sandbox))
@@ -137,9 +163,19 @@ export async function runAttachmentCommand(
   }
   if (!isE2BSandbox(sandbox)) {
     try {
+      const runOptions = { ...options, signal };
+      if (commandOrigin) {
+        return await sandbox.commands.run(
+          command,
+          runOptions,
+          copyOwnerStage,
+          commandOrigin,
+          ...setupMarker,
+        );
+      }
       return await (copyOwnerStage
-        ? sandbox.commands.run(command, { ...options, signal }, copyOwnerStage)
-        : sandbox.commands.run(command, { ...options, signal }));
+        ? sandbox.commands.run(command, runOptions, copyOwnerStage)
+        : sandbox.commands.run(command, runOptions));
     } catch (error) {
       if (
         signal.aborted &&

@@ -7,17 +7,27 @@ jest.mock("next/server", () => ({}));
 jest.mock("@/lib/posthog/server", () => ({ phLogger: { warn: jest.fn() } }));
 class MockResponse {
   readonly status: number;
+  readonly headers: Record<string, string>;
   constructor(
     private body: unknown,
-    init?: { status?: number },
+    init?: { status?: number; headers?: Record<string, string> },
   ) {
     this.status = init?.status ?? 200;
+    this.headers = init?.headers ?? {};
   }
-  static json(body: unknown, init?: { status?: number }) {
+  static json(
+    body: unknown,
+    init?: { status?: number; headers?: Record<string, string> },
+  ) {
     return new MockResponse(body, init);
   }
   async json() {
     return this.body;
+  }
+  async text() {
+    return this.body === null || this.body === undefined
+      ? ""
+      : String(this.body);
   }
 }
 Object.defineProperty(globalThis, "Response", {
@@ -36,14 +46,21 @@ jest.mock("@/lib/findings/retest-policy", () => ({
 jest.mock("@/lib/findings/agent-retest-service", () => ({
   getAgentRetestHistory: (...args: unknown[]) => mockHistory(...args),
 }));
+jest.mock("@/lib/schedules/access", () => ({
+  getRetestReminderArm: (...args: unknown[]) => mockReminders(...args),
+}));
 import * as route from "../route";
 
 const mockEnabled = jest.fn(),
-  mockHistory = jest.fn();
+  mockHistory = jest.fn(),
+  mockReminders = jest.fn();
 
-const get = (findingId: string | null) =>
+const get = (findingId: string | null, ifNoneMatch?: string) =>
   ({
     signal: new AbortController().signal,
+    headers: new Headers(
+      ifNoneMatch ? { "if-none-match": ifNoneMatch } : undefined,
+    ),
     nextUrl: {
       searchParams: new URLSearchParams(findingId ? { findingId } : {}),
     },
@@ -53,6 +70,7 @@ describe("/api/finding-retests", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockEnabled.mockResolvedValue(true);
+    mockReminders.mockResolvedValue(null);
   });
 
   it("requires a signed-in user before reading anything", async () => {
@@ -107,6 +125,16 @@ describe("/api/finding-retests", () => {
       chat_title: "Scan",
       retests,
     });
+
+    // Users in the experiment get their arm, control included, so the
+    // browser can record exposure for both.
+    for (const arm of ["test", "control"]) {
+      mockReminders.mockResolvedValue(arm);
+      expect(await (await route.GET(get("finding-1"))).json()).toMatchObject({
+        reminder_arm: arm,
+      });
+    }
+    expect(mockReminders).toHaveBeenLastCalledWith("owner", "pro");
   });
 
   it("hides findings the user can't read and rejects invalid IDs", async () => {
@@ -123,6 +151,42 @@ describe("/api/finding-retests", () => {
     expect(JSON.stringify(await response.json())).not.toContain(
       "secret detail",
     );
+  });
+
+  it("returns private ETag headers and 304 Not Modified on matching If-None-Match after auth", async () => {
+    mockHistory.mockResolvedValue({
+      available: true,
+      finding: {
+        finding_id: "finding-1",
+        chat_id: "chat-1",
+        chat_title: "Scan",
+        updated_at: 5,
+      },
+      retests: [],
+    });
+
+    const first = (await route.GET(
+      get("finding-1"),
+    )) as unknown as MockResponse;
+    expect(first.status).toBe(200);
+    expect(first.headers["Cache-Control"]).toBe("private, no-cache");
+    expect(first.headers.Vary).toBe("Cookie");
+    expect(first.headers.ETag).toMatch(/^W\/"/);
+
+    const cached = (await route.GET(
+      get("finding-1", first.headers.ETag),
+    )) as unknown as MockResponse;
+    expect(cached.status).toBe(304);
+    expect(cached.headers["Cache-Control"]).toBe("private, no-cache");
+    expect(cached.headers.Vary).toBe("Cookie");
+    expect(await cached.text()).toBe("");
+
+    const unauthorized = new ChatSDKError("unauthorized:auth");
+    jest
+      .spyOn(unauthorized, "toResponse")
+      .mockReturnValue({ status: 401 } as Response);
+    jest.mocked(getUserIDAndPro).mockRejectedValueOnce(unauthorized);
+    expect((await route.GET(get("finding-1", "*"))).status).toBe(401);
   });
 
   it("has no write or run endpoints", () => {

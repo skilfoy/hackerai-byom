@@ -11,6 +11,13 @@ import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandbox";
 import { logger } from "@/lib/logger";
 import { acquireTeamInvitationLock } from "@/lib/billing/team-invitation-lock";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
+import {
+  claimEvidenceDeletion,
+  getEvidenceHoldRefusal,
+} from "@/lib/evidence-holds";
+import { ConvexError } from "convex/values";
+import { ChatSDKError } from "@/lib/errors";
 
 const mockConvexMutation = jest.fn();
 const mockMembershipLockAssertOwned = jest.fn();
@@ -120,6 +127,18 @@ jest.mock("../../workos", () => ({
 
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { flush: jest.fn().mockResolvedValue(undefined) },
+}));
+
+jest.mock("@/lib/suspensions", () => ({
+  assertUserCanAccessChatHistory: jest.fn(),
+}));
+
+const heldResponse = { status: 403 } as Response;
+const mockReleaseDeletionClaim = jest.fn();
+jest.mock("@/lib/evidence-holds", () => ({
+  getEvidenceHoldRefusal: jest.fn().mockResolvedValue(null),
+  claimEvidenceDeletion: jest.fn(),
+  evidenceHoldResponse: jest.fn(() => heldResponse),
 }));
 
 const mockGetUserIDWithFreshLoginContext =
@@ -243,7 +262,95 @@ describe("POST /api/delete-account", () => {
     mockDeleteOrganization.mockResolvedValue(undefined as never);
     mockCancelSubscription.mockResolvedValue({} as never);
     mockDeleteCustomer.mockResolvedValue({} as never);
+    mockReleaseDeletionClaim.mockResolvedValue(undefined);
+    jest
+      .mocked(claimEvidenceDeletion)
+      .mockResolvedValue({ release: mockReleaseDeletionClaim });
   });
+
+  it("refuses a banned account before any destructive step", async () => {
+    const banned = new ChatSDKError("forbidden:chat", "Account suspended");
+    const refusal = { status: 403 } as Response;
+    jest.spyOn(banned, "toResponse").mockReturnValue(refusal);
+    jest.mocked(assertUserCanAccessChatHistory).mockRejectedValueOnce(banned);
+
+    await expect(POST(request() as any)).resolves.toBe(refusal);
+    expect(assertUserCanAccessChatHistory).toHaveBeenCalledWith("user_123");
+    expect(mockListOrganizationMemberships).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockFenceAndGetActiveAgentResourcesForUser).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+    expect(mockDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it("refuses a held account before any destructive step", async () => {
+    const refusal = { status: 403 } as Response;
+    jest.mocked(getEvidenceHoldRefusal).mockResolvedValueOnce(refusal);
+
+    await expect(POST(request() as any)).resolves.toBe(refusal);
+    expect(getEvidenceHoldRefusal).toHaveBeenCalledWith("user_123");
+    expect(mockListOrganizationMemberships).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+    expect(mockDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it("returns the same refusal when Convex finds a hold placed after the check", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockConvexMutation.mockImplementation(async (functionReference) => {
+      if (functionReference === "userDeletion.beginUserDataDeletionByService")
+        throw new ConvexError({ code: "EVIDENCE_HOLD", message: "held" });
+      return null;
+    });
+
+    await expect(POST(request() as any)).resolves.toBe(heldResponse);
+    expect(mockDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it("refuses a hold placed after deletion began before destroying anything outside Convex", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    jest
+      .mocked(claimEvidenceDeletion)
+      .mockRejectedValueOnce(
+        new ConvexError({ code: "EVIDENCE_HOLD", message: "held" }),
+      );
+
+    await expect(POST(request() as any)).resolves.toBe(heldResponse);
+    expect(claimEvidenceDeletion).toHaveBeenCalledWith("user_123");
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalledWith(
+      "userDeletion.deleteAllUserDataByService",
+      expect.anything(),
+    );
+    expect(mockDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "keeps operator holds out from the sandbox step until the request ends (fails=%s)",
+    async (fails) => {
+      mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+      const started = Promise.withResolvers<void>();
+      const deletion = Promise.withResolvers<void>();
+      mockDeleteUser.mockImplementationOnce(() => {
+        started.resolve();
+        return deletion.promise;
+      });
+      const pending = POST(request() as any);
+      await started.promise;
+      expect(mockReleaseDeletionClaim).not.toHaveBeenCalled();
+      if (fails) deletion.reject(new Error("boom"));
+      else deletion.resolve();
+      const response = await pending;
+
+      expect(response.status).toBe(fails ? 500 : 200);
+      expect(
+        jest.mocked(claimEvidenceDeletion).mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        mockTerminateCloudSandboxesForUser.mock.invocationCallOrder[0],
+      );
+      expect(mockReleaseDeletionClaim).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([false, true])(
     "flushes buffered diagnostics after the response when cleanup fails=%s",

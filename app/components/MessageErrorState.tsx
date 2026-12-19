@@ -10,6 +10,7 @@ import {
 } from "@/app/components/extra-usage/BuyExtraUsageDialog";
 import { api } from "@/convex/_generated/api";
 import { toast } from "sonner";
+import { isTauriEnvironment, openCreditCheckout } from "@/app/hooks/useTauri";
 import { MemoizedMarkdown } from "./MemoizedMarkdown";
 import {
   ChatSDKError,
@@ -17,6 +18,7 @@ import {
   isNetworkStreamError,
 } from "@/lib/errors";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { useStartNewChat } from "@/app/hooks/useStartNewChat";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
@@ -45,6 +47,7 @@ import {
 import type { RetryOptions } from "../hooks/useChatHandlers";
 import { decideExtraUsageResumeRetry } from "@/lib/chat/extra-usage-resume-retry";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 
 interface MessageErrorStateProps {
   error: Error;
@@ -103,6 +106,7 @@ const MessageErrorContent = ({
   mode,
 }: MessageErrorStateProps) => {
   const { subscription, setSelectedModel } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const startNewChat = useStartNewChat();
   const structuredStreamError = useMemo(
     () => deserializeChatSDKErrorFromStream(error),
@@ -116,14 +120,37 @@ const MessageErrorContent = ({
     displayError instanceof ChatSDKError ? displayError.metadata : undefined;
   const resetTimestamp = metadata?.resetTimestamp as number | undefined;
   const capReason = metadata?.capReason as LimitCapReason | undefined;
+  // The free refill and the return of monthly limits happen once, so their
+  // countdowns must not read as a recurring reset.
+  const countdownLabel =
+    metadata?.allowancePeriod === "refill"
+      ? "One-time refill in"
+      : metadata?.allowancePeriod === "intro"
+        ? "Monthly limits resume in"
+        : "Resets in";
   const reconnectHelpId = useId();
   const upgradeImpressionRef = useRef(false);
   const addCreditImpressionRef = useRef(false);
   const paidDailyFreeAllowanceImpressionRef = useRef(false);
 
-  const [timeRemaining, setTimeRemaining] = useState<number>(0);
+  const hasResetTimestamp =
+    typeof resetTimestamp === "number" && Number.isFinite(resetTimestamp);
+  const [expiredResetTimestamp, setExpiredResetTimestamp] = useState<
+    number | null
+  >(null);
+  const isCountdownActive =
+    hasResetTimestamp && expiredResetTimestamp !== resetTimestamp;
+  const now = useVisibleSecondTick(isCountdownActive);
+  const timeRemaining = isCountdownActive
+    ? Math.max(0, resetTimestamp - now)
+    : 0;
+  if (isCountdownActive && now >= resetTimestamp) {
+    setExpiredResetTimestamp(resetTimestamp);
+  }
   const [showBuyDialog, setShowBuyDialog] = useState(false);
   const [isPurchasing, setIsPurchasing] = useState(false);
+  // Desktop pays in the system browser and the chat doesn't retry by itself.
+  const [checkoutOpenedInBrowser, setCheckoutOpenedInBrowser] = useState(false);
   const [isUpdatingPayment, setIsUpdatingPayment] = useState(false);
   const createPurchaseSession = useAction(
     api.extraUsageActions.createPurchaseSession,
@@ -135,19 +162,6 @@ const MessageErrorContent = ({
     api.extraUsage.getExtraUsageSettings,
     showBuyDialog ? {} : "skip",
   );
-
-  useEffect(() => {
-    if (!resetTimestamp) return;
-
-    const update = () =>
-      setTimeRemaining(Math.max(0, resetTimestamp - Date.now()));
-    update();
-    const interval = setInterval(update, 1_000);
-    return () => {
-      clearInterval(interval);
-      setTimeRemaining(0);
-    };
-  }, [resetTimestamp]);
 
   // Extract error message - check for cause first, then message
   const errorMessage = formatTaskUiCopy(
@@ -175,8 +189,11 @@ const MessageErrorContent = ({
   // while the spending limit resets each calendar month.
   const isSpendingLimitBlock =
     isRateLimitError && isPaidUser && capReason === "extra_usage_cap";
-  const canUpgrade = shouldShowUpgradeCta({ subscription, capReason });
-  const extraUsageCta = getExtraUsageLimitCta({ subscription, capReason });
+  const canUpgrade =
+    billingEnabled && shouldShowUpgradeCta({ subscription, capReason });
+  const extraUsageCta = billingEnabled
+    ? getExtraUsageLimitCta({ subscription, capReason })
+    : null;
   const limitType = getLimitTypeForCapReason(capReason);
   const isConcurrencyLimit = limitType === "concurrency";
   const upgradeCtaText =
@@ -251,7 +268,7 @@ const MessageErrorContent = ({
       ...(decision.retry ? {} : { skipped_reason: decision.reason }),
       cap_reason: capReason,
     });
-    if (decision.retry) onRetry();
+    if (decision.retry) onRetry({ source: "extra_usage_resume" });
   }, [onRetry, capReason]);
 
   const handlePurchaseCredits = async (amountDollars: number) => {
@@ -263,7 +280,9 @@ const MessageErrorContent = ({
         baseUrl: window.location.origin,
         checkoutAttemptId,
         returnPath: getCurrentReturnPath(),
-        resumeAfterPurchase: true,
+        // Desktop finishes checkout in the system browser. Its return page
+        // must not retry this chat there; the app offers Continue instead.
+        resumeAfterPurchase: !isTauriEnvironment(),
         enableExtraUsageAfterPurchase: true,
       });
 
@@ -283,7 +302,14 @@ const MessageErrorContent = ({
           stripe_checkout_session_id: result.checkoutSessionId,
         }),
       );
-      window.location.href = result.url;
+      if (
+        await openCreditCheckout(result.url, {
+          nextStep: "Finish paying there, then select Continue here.",
+        })
+      ) {
+        setShowBuyDialog(false);
+        setCheckoutOpenedInBrowser(true);
+      }
     } catch (error) {
       console.error("Failed to purchase credits:", error);
       toast.error("Failed to purchase credits");
@@ -443,7 +469,7 @@ const MessageErrorContent = ({
         )}
         {isRateLimitError && !isSpendingLimitBlock && timeRemaining > 0 && (
           <p className="text-xs text-muted-foreground mt-1">
-            Resets in {formatCountdown(timeRemaining)}
+            {countdownLabel} {formatCountdown(timeRemaining)}
           </p>
         )}
         {canUsePaidDailyFreeAllowance && (
@@ -473,17 +499,23 @@ const MessageErrorContent = ({
       <div className="flex gap-2 flex-wrap">
         {isRateLimitError ? (
           <>
-            {showRateLimitRetry && (
-              <Button
-                variant="destructive"
-                size="sm"
-                onClick={() => onRetry()}
-                disabled={timeRemaining > 0 && !isPaidUser}
-              >
-                {timeRemaining > 0 && !isPaidUser
-                  ? `Try again in ${formatCountdown(timeRemaining)}`
-                  : "Try Again"}
+            {checkoutOpenedInBrowser ? (
+              <Button variant="default" size="sm" onClick={() => onRetry()}>
+                Continue
               </Button>
+            ) : (
+              showRateLimitRetry && (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => onRetry()}
+                  disabled={timeRemaining > 0 && !isPaidUser}
+                >
+                  {timeRemaining > 0 && !isPaidUser
+                    ? `Try again in ${formatCountdown(timeRemaining)}`
+                    : "Try Again"}
+                </Button>
+              )
             )}
             {showRateLimitUsage && (
               <Button
@@ -496,7 +528,11 @@ const MessageErrorContent = ({
             )}
             {extraUsageCta && (
               <Button
-                variant={isDirectAddCredits ? "default" : "outline"}
+                variant={
+                  isDirectAddCredits && !checkoutOpenedInBrowser
+                    ? "default"
+                    : "outline"
+                }
                 size="sm"
                 disabled={isPurchasing || isUpdatingPayment}
                 onClick={() => {
@@ -642,7 +678,11 @@ const MessageErrorContent = ({
         isLoading={isPurchasing}
         recommendedAmountDollars={recommendedPurchaseAmountDollars}
         title="Add credits and continue"
-        description="Choose how much extra usage to add. Your stopped task will retry after payment succeeds."
+        description={
+          isTauriEnvironment()
+            ? "Choose how much extra usage to add. Checkout opens in your browser. Once payment succeeds, select Continue here."
+            : "Choose how much extra usage to add. Your stopped task will retry after payment succeeds."
+        }
       />
     </div>
   );

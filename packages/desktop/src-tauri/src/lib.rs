@@ -1,4 +1,7 @@
 mod authorization_client;
+// Unpooled connector helper remains for diagnostic unit tests now that all
+// authorization operations share pooled clients.
+#[allow(dead_code)]
 mod authorization_connector_diagnostics;
 mod authorization_response_diagnostics;
 mod authorization_send_diagnostics;
@@ -12,6 +15,8 @@ mod file_read_tests;
 mod file_save;
 mod keep_awake;
 mod lifecycle_diagnostics;
+#[cfg(target_os = "macos")]
+mod macos_lifecycle;
 mod notifications;
 mod platform;
 mod pty;
@@ -117,26 +122,34 @@ async fn save_binary_file_with_dialog(
     filename: String,
     content_base64: String,
 ) -> Result<Option<String>, String> {
-    use base64::Engine;
     if content_base64.len() > 24 * 1024 * 1024 {
         return Err("Report is too large".to_string());
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(content_base64)
-        .map_err(|_| "Invalid report encoding".to_string())?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(content_base64)
+            .map_err(|_| "Invalid report encoding".to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     save_report_with_dialog(app, window, filename, bytes).await
 }
 
 #[tauri::command]
-fn open_downloads_folder(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    let path = app
-        .path()
-        .download_dir()
-        .map_err(|error| error.to_string())?;
-    app.opener()
-        .open_path(path.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|error| error.to_string())
+async fn open_downloads_folder(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_opener::OpenerExt;
+        let path = app
+            .path()
+            .download_dir()
+            .map_err(|error| error.to_string())?;
+        app.opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 async fn save_report_with_dialog(
@@ -285,12 +298,17 @@ fn guess_media_type(path: &std::path::Path) -> String {
 }
 
 #[tauri::command]
-fn get_local_file_metadata(
+async fn get_local_file_metadata<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     path: String,
-    grants: tauri::State<'_, SelectedLocalFiles>,
 ) -> Result<LocalFileMetadata, String> {
-    let path_buf = selected_file_path(&grants, &path)?;
-    local_file_metadata(&path, &path_buf)
+    tauri::async_runtime::spawn_blocking(move || {
+        let grants = app.state::<SelectedLocalFiles>();
+        let path_buf = selected_file_path(&grants, &path)?;
+        local_file_metadata(&path, &path_buf)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn local_file_metadata(path: &str, path_buf: &Path) -> Result<LocalFileMetadata, String> {
@@ -363,67 +381,99 @@ fn generated_text_attachment_path(
 }
 
 #[tauri::command]
-fn write_generated_text_attachment(
+async fn write_generated_text_attachment(
     app: tauri::AppHandle,
     attachment_id: String,
     file_name: String,
     content: String,
 ) -> Result<LocalFileMetadata, String> {
-    let _operation = update_safety::UPDATE_GATE.operation()?;
-    let path = generated_text_attachment_path(&app, &attachment_id, &file_name, true)?;
-    fs::write(&path, content.as_bytes()).map_err(|e| format!("Write error: {}", e))?;
-    local_file_metadata(&path.to_string_lossy(), &path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = update_safety::UPDATE_GATE.operation()?;
+        let path = generated_text_attachment_path(&app, &attachment_id, &file_name, true)?;
+        fs::write(&path, content.as_bytes()).map_err(|e| format!("Write error: {}", e))?;
+        local_file_metadata(&path.to_string_lossy(), &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn read_generated_text_attachment(
+async fn read_generated_text_attachment(
     app: tauri::AppHandle,
     attachment_id: String,
     file_name: String,
 ) -> Result<LocalTextFileData, String> {
-    let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
-    let metadata = local_file_metadata(&path.to_string_lossy(), &path)?;
-    let content = fs::read_to_string(&metadata.path).map_err(|e| format!("Read error: {}", e))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
+        let metadata = local_file_metadata(&path.to_string_lossy(), &path)?;
+        let content =
+            fs::read_to_string(&metadata.path).map_err(|e| format!("Read error: {}", e))?;
 
-    Ok(LocalTextFileData {
-        path: metadata.path,
-        name: metadata.name,
-        media_type: metadata.media_type,
-        size: metadata.size,
-        last_modified: metadata.last_modified,
-        content,
+        Ok(LocalTextFileData {
+            path: metadata.path,
+            name: metadata.name,
+            media_type: metadata.media_type,
+            size: metadata.size,
+            last_modified: metadata.last_modified,
+            content,
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn remove_generated_text_attachment_at(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Remove error: {}", error)),
+    }
+    // Remove the empty `<attachment_id>` directory when no sibling files remain.
+    if let Some(parent) = path.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn remove_generated_text_attachment(
+async fn remove_generated_text_attachment(
     app: tauri::AppHandle,
     attachment_id: String,
     file_name: String,
 ) -> Result<(), String> {
-    let _operation = update_safety::UPDATE_GATE.operation()?;
-    let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Remove error: {}", error)),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = update_safety::UPDATE_GATE.operation()?;
+        let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
+        remove_generated_text_attachment_at(&path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn read_local_file(
+async fn read_local_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     path: String,
-    grants: tauri::State<'_, SelectedLocalFiles>,
 ) -> Result<LocalFileData, String> {
-    read_local_file_data(path, None, &grants)
+    tauri::async_runtime::spawn_blocking(move || {
+        let grants = app.state::<SelectedLocalFiles>();
+        read_local_file_data(path, None, &grants)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
-#[tauri::command(async)]
-fn read_local_preview_file(
+#[tauri::command]
+async fn read_local_preview_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     path: String,
-    grants: tauri::State<'_, SelectedLocalFiles>,
 ) -> Result<LocalFileData, String> {
-    read_local_file_data(path, Some(10 * 1024 * 1024), &grants)
+    tauri::async_runtime::spawn_blocking(move || {
+        let grants = app.state::<SelectedLocalFiles>();
+        read_local_file_data(path, Some(10 * 1024 * 1024), &grants)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn read_local_file_data(
@@ -774,9 +824,33 @@ fn write_desktop_file(
     Ok(())
 }
 
-async fn handle_file_stat(body: &str) -> Result<String, String> {
+/// The closed `std::io::ErrorKind` class of a file_stat's own metadata read
+/// error, read before the error is formatted. Never a path, errno or text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FileStatErrorKind {
+    PermissionDenied,
+    NotADirectory,
+    Other,
+}
+
+impl FileStatErrorKind {
+    fn of(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// A desktop file request's exact error string, with the closed class only
+/// when it is a file_stat's own metadata read error.
+type ObservedFileError = (String, Option<FileStatErrorKind>);
+
+async fn handle_file_stat(body: &str) -> Result<String, ObservedFileError> {
     let req: FileStatRequest =
-        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+        serde_json::from_str(body).map_err(|e| (format!("Invalid JSON: {}", e), None))?;
     let path = std::path::Path::new(&req.path);
 
     let payload = match tokio::fs::metadata(path).await {
@@ -793,10 +867,13 @@ async fn handle_file_stat(body: &str) -> Result<String, String> {
             "kind": "missing",
             "path": req.path,
         }),
-        Err(error) => return Err(format!("Metadata error: {}", error)),
+        Err(error) => {
+            let kind = FileStatErrorKind::of(error.kind());
+            return Err((format!("Metadata error: {}", error), Some(kind)));
+        }
     };
 
-    serde_json::to_string(&payload).map_err(|e| e.to_string())
+    serde_json::to_string(&payload).map_err(|e| (e.to_string(), None))
 }
 
 /// Appends `bytes` decoded like `String::from_utf8_lossy` without letting `out`
@@ -823,6 +900,52 @@ fn push_lossy_utf8_within(out: &mut String, bytes: &[u8], max_len: usize) -> boo
         }
     }
     true
+}
+
+/// Reads at most `max_bytes` bytes of one line (through `b'\n'` or EOF) into
+/// `line`, preventing unbounded memory allocation on multi-GB single-line files.
+/// Returns `true` when the line still had unread bytes past `max_bytes`.
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    line.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(false);
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let line_chunk_len = newline_pos + 1;
+            let allowed = max_bytes.saturating_sub(total);
+            if line_chunk_len <= allowed {
+                line.extend_from_slice(&available[..line_chunk_len]);
+                reader.consume(line_chunk_len);
+                return Ok(false);
+            } else {
+                line.extend_from_slice(&available[..allowed]);
+                reader.consume(allowed);
+                return Ok(true);
+            }
+        }
+        let allowed = max_bytes.saturating_sub(total);
+        if available.len() <= allowed {
+            let take = available.len();
+            line.extend_from_slice(available);
+            total += take;
+            reader.consume(take);
+            if total == max_bytes {
+                let next = reader.fill_buf().await?;
+                return Ok(!next.is_empty());
+            }
+        } else {
+            line.extend_from_slice(&available[..allowed]);
+            reader.consume(allowed);
+            return Ok(true);
+        }
+    }
 }
 
 async fn handle_file_read(body: &str) -> Result<String, String> {
@@ -882,43 +1005,71 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|e| format!("Open error: {}", e))?;
-    let mut reader = tokio::io::BufReader::new(file);
-    let mut line = Vec::<u8>::new();
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
     let mut line_no = 0u64;
+
+    // Scan skipped prefix lines in fixed 64 KiB chunks counting `b'\n'`
+    // without allocating any per-line buffer.
+    if range_start > 1 {
+        let target_skips = range_start - 1;
+        while line_no < target_skips {
+            let available = reader
+                .fill_buf()
+                .await
+                .map_err(|e| format!("Read error: {}", e))?;
+            if available.is_empty() {
+                break;
+            }
+            let mut consumed = 0usize;
+            for (idx, &byte) in available.iter().enumerate() {
+                if byte == b'\n' {
+                    line_no += 1;
+                    consumed = idx + 1;
+                    if line_no == target_skips {
+                        break;
+                    }
+                }
+            }
+            if line_no < target_skips {
+                consumed = available.len();
+            }
+            reader.consume(consumed);
+        }
+    }
+
+    let mut line = Vec::<u8>::new();
     let mut content = String::new();
     let mut truncated = false;
     let start_line = if range_start > 0 { range_start } else { 1 };
 
     loop {
-        line.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut line)
+        if range_start > 0 && range_end != -1 && line_no >= range_end as u64 {
+            break;
+        }
+        // Check EOF before checking `remaining == 0` so an exact-fit read is
+        // never falsely marked truncated.
+        let available = reader
+            .fill_buf()
             .await
             .map_err(|e| format!("Read error: {}", e))?;
-        if bytes_read == 0 {
+        if available.is_empty() {
             break;
         }
         line_no += 1;
-
-        if range_start > 0 && line_no < range_start {
-            continue;
-        }
-        if range_start > 0 && range_end != -1 && line_no > range_end as u64 {
-            break;
-        }
 
         let remaining = max_result_bytes.saturating_sub(content.len());
         if remaining == 0 {
             truncated = true;
             break;
         }
-        // Each source byte decodes to at least one output byte, so `remaining`
-        // bytes (plus room for one incomplete trailing character) always reach
-        // the cap; the rest of a long line is never decoded.
-        let window = &line[..line.len().min(remaining.saturating_add(3))];
-        if !push_lossy_utf8_within(&mut content, window, max_result_bytes)
-            || window.len() < line.len()
-        {
+        // Each source byte decodes to at least one output byte, and `+ 4` keeps
+        // any valid UTF-8 scalar starting before the cap intact so it is dropped
+        // whole rather than turned into a false replacement character.
+        let cap = remaining.saturating_add(4);
+        let hit_cap = read_line_bounded(&mut reader, &mut line, cap)
+            .await
+            .map_err(|e| format!("Read error: {}", e))?;
+        if !push_lossy_utf8_within(&mut content, &line, max_result_bytes) || hit_cap {
             truncated = true;
             break;
         }
@@ -938,22 +1089,25 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
 async fn handle_file_write(body: &str) -> Result<String, String> {
     let req: FileWriteRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let path = std::path::Path::new(&req.path);
-
-    if req.is_base64 {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&req.content)
-            .map_err(|e| format!("Base64 decode error: {}", e))?;
-        write_desktop_file(path, req.allowed_root.as_deref(), &bytes, false)?;
-    } else {
-        write_desktop_file(
-            path,
-            req.allowed_root.as_deref(),
-            req.content.as_bytes(),
-            false,
-        )?;
-    }
+    tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(&req.path);
+        if req.is_base64 {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&req.content)
+                .map_err(|e| format!("Base64 decode error: {}", e))?;
+            write_desktop_file(&path, req.allowed_root.as_deref(), &bytes, false)
+        } else {
+            write_desktop_file(
+                &path,
+                req.allowed_root.as_deref(),
+                req.content.as_bytes(),
+                false,
+            )
+        }
+    })
+    .await
+    .map_err(|e| format!("Write task failed: {}", e))??;
 
     Ok(r#"{"ok":true}"#.to_string())
 }
@@ -961,22 +1115,25 @@ async fn handle_file_write(body: &str) -> Result<String, String> {
 async fn handle_file_append(body: &str) -> Result<String, String> {
     let req: FileAppendRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let path = std::path::Path::new(&req.path);
-
-    if req.is_base64 {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&req.content)
-            .map_err(|e| format!("Base64 decode error: {}", e))?;
-        write_desktop_file(path, req.allowed_root.as_deref(), &bytes, true)?;
-    } else {
-        write_desktop_file(
-            path,
-            req.allowed_root.as_deref(),
-            req.content.as_bytes(),
-            true,
-        )?;
-    }
+    tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(&req.path);
+        if req.is_base64 {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&req.content)
+                .map_err(|e| format!("Base64 decode error: {}", e))?;
+            write_desktop_file(&path, req.allowed_root.as_deref(), &bytes, true)
+        } else {
+            write_desktop_file(
+                &path,
+                req.allowed_root.as_deref(),
+                req.content.as_bytes(),
+                true,
+            )
+        }
+    })
+    .await
+    .map_err(|e| format!("Append task failed: {}", e))??;
 
     Ok(r#"{"ok":true}"#.to_string())
 }
@@ -987,15 +1144,33 @@ async fn handle_file_remove(body: &str) -> Result<String, String> {
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
     let path = std::path::Path::new(&req.path);
 
-    if path.is_dir() {
-        tokio::fs::remove_dir_all(path)
-            .await
-            .map_err(|e| format!("Remove error: {}", e))?;
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|e| format!("Remove error: {}", e))?;
+    #[cfg(windows)]
+    let remove_result = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        // On Windows, `symlink_metadata().is_dir()` is false for directory
+        // symlinks, and `remove_file` fails on them. `remove_dir` unlinks both
+        // live and dangling directory symlinks without touching their target.
+        if metadata.file_type().is_symlink()
+            && (metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+        {
+            tokio::fs::remove_dir(path).await
+        } else if metadata.is_dir() {
+            tokio::fs::remove_dir_all(path).await
+        } else {
+            tokio::fs::remove_file(path).await
+        }
+    };
+    #[cfg(not(windows))]
+    let remove_result = if metadata.is_dir() {
+        tokio::fs::remove_dir_all(path).await
     } else {
-        tokio::fs::remove_file(path)
-            .await
-            .map_err(|e| format!("Remove error: {}", e))?;
-    }
+        tokio::fs::remove_file(path).await
+    };
+    remove_result.map_err(|e| format!("Remove error: {}", e))?;
 
     Ok(r#"{"ok":true}"#.to_string())
 }
@@ -1025,28 +1200,60 @@ async fn handle_file_list(body: &str) -> Result<String, String> {
 async fn dispatch_desktop_file_request(
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    dispatch_desktop_file_request_observed(request)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+/// The same single dispatch, keeping a file_stat metadata error's closed
+/// class beside its unchanged string.
+async fn dispatch_desktop_file_request_observed(
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ObservedFileError> {
     let request_type = request
         .get("type")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "Desktop file request is missing a type".to_string())?;
-    let body = serde_json::to_string(&request)
-        .map_err(|error| format!("Failed to serialize desktop file request: {}", error))?;
+        .ok_or_else(|| ("Desktop file request is missing a type".to_string(), None))?;
+    let body = serde_json::to_string(&request).map_err(|error| {
+        (
+            format!("Failed to serialize desktop file request: {}", error),
+            None,
+        )
+    })?;
 
+    let unobserved = |error: String| (error, None);
     let response = match request_type {
         "file_stat" => handle_file_stat(&body).await,
-        "file_read" => handle_file_read(&body).await,
-        "file_write" => handle_file_write(&body).await,
-        "file_append" => handle_file_append(&body).await,
-        "file_remove" => handle_file_remove(&body).await,
-        "file_list" => handle_file_list(&body).await,
-        _ => Err(format!(
+        "file_read" => handle_file_read(&body).await.map_err(unobserved),
+        "file_write" => handle_file_write(&body).await.map_err(unobserved),
+        "file_append" => handle_file_append(&body).await.map_err(unobserved),
+        "file_remove" => handle_file_remove(&body).await.map_err(unobserved),
+        "file_list" => handle_file_list(&body).await.map_err(unobserved),
+        _ => Err(unobserved(format!(
             "Unsupported desktop file request type: {}",
             request_type
-        )),
+        ))),
     }?;
 
     serde_json::from_str(&response)
-        .map_err(|error| format!("Failed to parse desktop file response: {}", error))
+        .map_err(|error| unobserved(format!("Failed to parse desktop file response: {}", error)))
+}
+
+/// The exact original rejection, as a string. Only with a literal `true`
+/// opt-in is a file_stat's own metadata read error instead that same message
+/// beside its closed v1 kind; a found or missing path is never a rejection.
+fn authorized_file_rejection(
+    (error, kind): ObservedFileError,
+    include_file_stat_error_kind: &Option<serde_json::Value>,
+) -> tauri::ipc::InvokeError {
+    let opted_in = *include_file_stat_error_kind == Some(serde_json::Value::Bool(true));
+    match kind.filter(|_| opted_in) {
+        Some(kind) => tauri::ipc::InvokeError(serde_json::json!({
+            "message": error,
+            "fileStatError": { "version": 1, "kind": kind },
+        })),
+        None => tauri::ipc::InvokeError::from(error),
+    }
 }
 
 #[cfg(test)]
@@ -1123,6 +1330,9 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
         None::<fn(authorization_response_diagnostics::ResponseReadTiming)>,
         false,
         false,
+        false,
+        false,
+        false,
     )
     .await
 }
@@ -1131,6 +1341,11 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
 /// timing only when the connector and timing observers also exist.
 /// `include_connector_tcp_progress` is honored only on Windows beside the
 /// connector observer, and only for the send failure's snapshot.
+/// `include_connector_tcp_timing`, only beside it, makes a trustworthy
+/// `tcp_connected` snapshot v5 with that call's TCP offsets.
+/// `include_connector_pool_checkout` likewise, only for the shared Windows
+/// stream client. `include_connector_client_retirement`, only beside it, sends
+/// that send's v3 snapshot after its lease settles, as v4 with the outcome.
 #[allow(clippy::too_many_arguments)]
 async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     authorization_id: &str,
@@ -1144,6 +1359,9 @@ async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     response_read_timing_observer: Option<J>,
     include_read_timing_connector: bool,
     include_connector_tcp_progress: bool,
+    include_connector_tcp_timing: bool,
+    include_connector_pool_checkout: bool,
+    include_connector_client_retirement: bool,
 ) -> Result<serde_json::Value, String>
 where
     F: FnOnce(
@@ -1180,13 +1398,16 @@ where
     let endpoint = desktop_authorization_endpoint(&loaded_url)?;
     let origin_class = authorization_origin_class(&loaded_url);
 
-    // Without a connector observer a per-POST client stays unlayered.
-    let (client, connector_phase) = authorization_client::client(
+    let (client, connector_phase, shared_lease) = authorization_client::client(
         operation,
         &endpoint,
         connector_phase_observer,
         include_connector_tcp_progress,
+        include_connector_tcp_timing,
+        include_connector_pool_checkout,
+        include_connector_client_retirement,
     )
+    .await
     .map_err(|_| "Desktop authorization client unavailable".to_string())?;
     let request = client
         .post(endpoint)
@@ -1195,6 +1416,11 @@ where
     let send_scope = connector_phase
         .as_ref()
         .map(authorization_connector_diagnostics::ConnectorPhaseReport::scope);
+    // Only with the retirement opt-in: sends a held v3 snapshot once this
+    // POST's own lease has settled below.
+    let lease_settled_connector = connector_phase
+        .as_ref()
+        .and_then(authorization_connector_diagnostics::ConnectorPhaseReport::after_lease);
     // The same connector record, read again only at the response headers.
     let read_timing_connector = connector_phase
         .as_ref()
@@ -1216,8 +1442,14 @@ where
         send_scope,
         authorization_send_diagnostics::observed_send(request, origin_class, send_failure_observer),
     )
-    .await
-    .map_err(|_| "Desktop operation authorization unavailable".to_string())?;
+    .await;
+    let retirement = shared_lease.and_then(|lease| lease.after_send(&response));
+    // In the same poll as the failure, before the result is returned.
+    if let Some(connector) = lease_settled_connector {
+        connector.settle(retirement);
+    }
+    let response =
+        response.map_err(|_| "Desktop operation authorization unavailable".to_string())?;
     // Only a successful send has headers to time; the connector record is
     // copied here, before the body is read or any observer runs.
     let read_timing = read_clock.map(ResponseReadClock::headers_received);
@@ -1251,11 +1483,14 @@ fn authorized_operation_type<'a>(
 }
 
 #[tauri::command]
-async fn authorized_desktop_file_request(
-    window: tauri::WebviewWindow,
+async fn authorized_desktop_file_request<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
     authorization_id: String,
     message: serde_json::Value,
-) -> Result<serde_json::Value, String> {
+    // Outside the signed message; only literal `true` opts in to a file_stat
+    // metadata error's closed kind. Older frontends omit it.
+    include_file_stat_error_kind: Option<serde_json::Value>,
+) -> Result<serde_json::Value, tauri::ipc::InvokeError> {
     let message = redeem_authorized_message(&authorization_id, message, &window).await?;
     let kind = authorized_operation_type(
         &message,
@@ -1290,7 +1525,9 @@ async fn authorized_desktop_file_request(
         }),
         _ => serde_json::json!({ "type": kind, "path": path }),
     };
-    dispatch_desktop_file_request(request).await
+    dispatch_desktop_file_request_observed(request)
+        .await
+        .map_err(|error| authorized_file_rejection(error, &include_file_stat_error_kind))
 }
 
 #[tauri::command]
@@ -1365,11 +1602,29 @@ struct DesktopOsInfo {
 }
 
 #[tauri::command]
-fn get_desktop_os_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopOsInfo {
+async fn get_desktop_os_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopOsInfo {
+    static OS_RELEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
+    };
+    // Cache OS version off-thread so Linux never spawns `lsb_release` and
+    // macOS never re-parses `SystemVersion.plist` on every challenge.
+    let release = if let Some(cached) = OS_RELEASE.get() {
+        cached.clone()
+    } else {
+        tauri::async_runtime::spawn_blocking(|| {
+            OS_RELEASE
+                .get_or_init(|| os_info::get().version().to_string())
+                .clone()
+        })
+        .await
+        .unwrap_or_else(|_| {
+            OS_RELEASE
+                .get_or_init(|| os_info::get().version().to_string())
+                .clone()
+        })
     };
     let page_generation = app
         .try_state::<StreamCommandState>()
@@ -1377,11 +1632,24 @@ fn get_desktop_os_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopOs
     DesktopOsInfo {
         platform: std::env::consts::OS.to_string(),
         arch: arch.to_string(),
-        release: os_info::get().version().to_string(),
+        release,
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
         lifecycle: app
             .try_state::<lifecycle_diagnostics::LifecycleDiagnostics>()
             .map(|diagnostics| diagnostics.snapshot(page_generation)),
+    }
+}
+
+#[tauri::command]
+fn get_desktop_window_visible(window: tauri::WebviewWindow) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        macos_lifecycle::window_visible()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
     }
 }
 
@@ -1404,7 +1672,7 @@ async fn execute_stream_command(
     if input.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     }
-    let owned = match state.launch(admission, &command_id, &mut cmd).await? {
+    let owned = match state.launch(admission, &command_id, cmd).await? {
         stream_lifecycle::Launch::Started(owned) => owned,
         stream_lifecycle::Launch::Canceled => {
             let _ = on_event.send(StreamEvent::Exit { exit_code: 130 });
@@ -1475,6 +1743,20 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // makes that channel's send failure snapshot v2 with the single call's
     // TCP progress when trustworthy. Anything else keeps the exact v1.
     include_connector_tcp_progress: Option<serde_json::Value>,
+    // Only literal `true`, beside the TCP progress opt-in and only on
+    // Windows, makes that snapshot v5 with the single call's first TCP
+    // attempt and stream offsets when trustworthy. Anything else keeps v2.
+    include_connector_tcp_timing: Option<serde_json::Value>,
+    // Only literal `true`, beside the connector channel and only on Windows,
+    // makes that channel's snapshot of a send timeout with no connector call
+    // v3 when that send was seen checking out a pooled connection. Anything
+    // else keeps the exact v1 or v2.
+    include_connector_pool_checkout: Option<serde_json::Value>,
+    // Only literal `true`, beside the pool checkout opt-in and only on
+    // Windows, sends that v3 snapshot after the same send's shared client
+    // lease settles, as v4 with what it found under the slot's lock.
+    // Anything else keeps the exact v1 to v3.
+    include_connector_client_retirement: Option<serde_json::Value>,
     // Only literal `true` opts in to the fence origin beside the exact fence
     // rejection; anything else keeps every rejection an exact string.
     include_stream_fence_origin: Option<serde_json::Value>,
@@ -1501,6 +1783,16 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     include_stream_fence_darwin_stop: Option<serde_json::Value>,
     // Only literal true beside the origin and cleanup opt-ins.
     include_stream_fence_windows_leader_wait: Option<serde_json::Value>,
+    // Only literal `true`, beside the origin opt-in and independent of the
+    // others, adds which path recorded an `owner_process_error` origin.
+    include_stream_fence_process_error_source: Option<serde_json::Value>,
+    // Only literal `true`, beside the origin and process error source
+    // opt-ins, adds why an `unproven_launch` source was unconfirmed.
+    include_stream_fence_unproven_launch: Option<serde_json::Value>,
+    // Only literal `true`, beside all three unproven launch opt-ins above,
+    // upgrades an `unexpected_resume` path to its v2 receipt with the closed
+    // resume count class, when recorded.
+    include_stream_fence_resume_count: Option<serde_json::Value>,
 }
 
 impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
@@ -1566,6 +1858,15 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             include_connector_tcp_progress: CommandArg::from_command(item(
                 "includeConnectorTcpProgress",
             ))?,
+            include_connector_tcp_timing: CommandArg::from_command(item(
+                "includeConnectorTcpTiming",
+            ))?,
+            include_connector_pool_checkout: CommandArg::from_command(item(
+                "includeConnectorPoolCheckout",
+            ))?,
+            include_connector_client_retirement: CommandArg::from_command(item(
+                "includeConnectorClientRetirement",
+            ))?,
             include_stream_fence_origin: CommandArg::from_command(item(
                 "includeStreamFenceOrigin",
             ))?,
@@ -1590,19 +1891,32 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             include_stream_fence_windows_leader_wait: CommandArg::from_command(item(
                 "includeStreamFenceWindowsLeaderWait",
             ))?,
+            include_stream_fence_process_error_source: CommandArg::from_command(item(
+                "includeStreamFenceProcessErrorSource",
+            ))?,
+            include_stream_fence_unproven_launch: CommandArg::from_command(item(
+                "includeStreamFenceUnprovenLaunch",
+            ))?,
+            include_stream_fence_resume_count: CommandArg::from_command(item(
+                "includeStreamFenceResumeCount",
+            ))?,
         })
     }
 }
 
-/// Route `execute_authorized_stream_command` to its synchronous dispatcher and
-/// every other command to the generated handler. Tauri has already applied
-/// the ACL in `Webview::on_message` before any invoke handler runs.
+/// Route `execute_authorized_stream_command` and `execute_authorized_pty_create`
+/// to their synchronous dispatchers so page-generation admission is captured on
+/// the IPC thread before any async await or blocking spawn runs. Every other
+/// command goes to the generated handler. Tauri has already applied the ACL in
+/// `Webview::on_message` before any invoke handler runs.
 fn with_authorized_stream_dispatch<R: tauri::Runtime>(
     generated: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke| {
         if invoke.message.command() == AUTHORIZED_STREAM_COMMAND {
             dispatch_authorized_stream_command(invoke)
+        } else if invoke.message.command() == AUTHORIZED_PTY_CREATE_COMMAND {
+            dispatch_authorized_pty_create(invoke)
         } else {
             generated(invoke)
         }
@@ -1654,7 +1968,12 @@ fn respond_authorized_stream_command<R: tauri::Runtime>(
 /// its first source and final group probe class, as one closed v1 receipt.
 /// Separately, with the origin and owner phase opt-ins, a
 /// `cancel_wait_timeout` origin's recorded owner phase is added as that
-/// origin's sibling.
+/// origin's sibling. Separately, with the origin and process error source
+/// opt-ins, an `owner_process_error` origin's recorded path is added as that
+/// origin's sibling. With the unproven launch opt-in as well, an
+/// `unproven_launch` source's recorded path is joined by why it was
+/// unconfirmed. With the resume count opt-in too, an `unexpected_resume`
+/// path whose closed resume count class was recorded is its v2 receipt.
 #[allow(clippy::too_many_arguments)]
 fn authorized_stream_rejection(
     state: &StreamCommandState,
@@ -1667,6 +1986,9 @@ fn authorized_stream_rejection(
     include_stream_fence_stop_request_source: bool,
     include_stream_fence_darwin_stop: bool,
     include_stream_fence_windows_leader_wait: bool,
+    include_stream_fence_process_error_source: bool,
+    include_stream_fence_unproven_launch: bool,
+    include_stream_fence_resume_count: bool,
 ) -> tauri::ipc::InvokeError {
     let fence_rejection =
         include_stream_fence_origin && error == stream_lifecycle::STOP_UNCONFIRMED;
@@ -1730,6 +2052,30 @@ fn authorized_stream_rejection(
     {
         rejection["streamFenceCancelWaitOwnerPhase"] = serde_json::json!(phase);
     }
+    // Recorded only with its own `owner_process_error` origin, never beside
+    // a cleanup leg or owner phase.
+    if let Some(source) = receipts
+        .process_error_source
+        .filter(|_| include_stream_fence_process_error_source)
+    {
+        rejection["streamFenceProcessErrorSource"] = serde_json::json!(source);
+        // Recorded only with its own `unproven_launch` source.
+        if let Some(unproven) = receipts
+            .unproven_launch
+            .filter(|_| include_stream_fence_unproven_launch)
+        {
+            // Only an `unexpected_resume` path with a recorded resume count
+            // has a v2 receipt; every other path, and every request without
+            // the resume count opt-in, keeps v1.
+            rejection["streamFenceUnprovenLaunch"] = match receipts
+                .unproven_launch_resume_count
+                .filter(|_| include_stream_fence_resume_count)
+            {
+                Some(resume_count) => serde_json::json!(resume_count),
+                None => serde_json::json!(unproven),
+            };
+        }
+    }
     tauri::ipc::InvokeError(rejection)
 }
 
@@ -1763,6 +2109,9 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         on_authorization_response_read_timing_diagnostic,
         include_response_read_timing_connector,
         include_connector_tcp_progress,
+        include_connector_tcp_timing,
+        include_connector_pool_checkout,
+        include_connector_client_retirement,
         include_stream_fence_origin,
         include_stream_fence_cleanup,
         include_stream_fence_windows_taskkill,
@@ -1771,6 +2120,9 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_stop_request_source,
         include_stream_fence_darwin_stop,
         include_stream_fence_windows_leader_wait,
+        include_stream_fence_process_error_source,
+        include_stream_fence_unproven_launch,
+        include_stream_fence_resume_count,
     } = request;
     let webview = || AsRef::<tauri::Webview<R>>::as_ref(&window).clone();
     let response_channel =
@@ -1877,6 +2229,13 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_response_read_timing_connector == Some(serde_json::Value::Bool(true)),
         // Likewise the v1 connector snapshot; ignored off Windows.
         cfg!(windows) && include_connector_tcp_progress == Some(serde_json::Value::Bool(true)),
+        // Likewise the v2 snapshot; v5 only beside the progress opt-in.
+        cfg!(windows) && include_connector_tcp_timing == Some(serde_json::Value::Bool(true)),
+        // Likewise; v3 only for a send timeout seen checking out a pooled
+        // connection.
+        cfg!(windows) && include_connector_pool_checkout == Some(serde_json::Value::Bool(true)),
+        // Likewise; v4 only for that v3 snapshot, once its lease settled.
+        cfg!(windows) && include_connector_client_retirement == Some(serde_json::Value::Bool(true)),
     )
     .await?;
     authorized_operation_type(&message, &["command"])?;
@@ -1899,6 +2258,12 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_darwin_stop == Some(serde_json::Value::Bool(true));
     let include_stream_fence_windows_leader_wait =
         include_stream_fence_windows_leader_wait == Some(serde_json::Value::Bool(true));
+    let include_stream_fence_process_error_source =
+        include_stream_fence_process_error_source == Some(serde_json::Value::Bool(true));
+    let include_stream_fence_unproven_launch =
+        include_stream_fence_unproven_launch == Some(serde_json::Value::Bool(true));
+    let include_stream_fence_resume_count =
+        include_stream_fence_resume_count == Some(serde_json::Value::Bool(true));
     let keep_awake = window.try_state::<keep_awake::KeepAwake>();
     let _awake = keep_awake.as_deref().map(keep_awake::KeepAwake::activity);
     execute_stream_command(
@@ -1926,6 +2291,9 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
             include_stream_fence_stop_request_source,
             include_stream_fence_darwin_stop,
             include_stream_fence_windows_leader_wait,
+            include_stream_fence_process_error_source,
+            include_stream_fence_unproven_launch,
+            include_stream_fence_resume_count,
         )
     })
 }
@@ -1939,14 +2307,19 @@ async fn cancel_stream_command(
     Ok(state.cancel(&command_id).await)
 }
 
-/// The admitting document is gone: stop the streamed commands it owns.
+/// The admitting document is gone: stop the streamed commands and PTY sessions it owns.
 fn invalidate_page_generation<R: tauri::Runtime>(app: &tauri::AppHandle<R>, cause: &str) {
+    let stopped_ptys = app
+        .try_state::<PtyState>()
+        .map_or(0, |pty_state| pty_state.request_stop_all());
     if let Some(streams) = app.try_state::<StreamCommandState>() {
         let (generation, stopping) = streams.invalidate();
         log::info!(
-            "Desktop page generation {generation} after {cause}; stopping {} streamed command(s) from the previous page",
+            "Desktop page generation {generation} after {cause}; stopping {} streamed command(s) and {stopped_ptys} PTY session(s) from the previous page",
             stopping.len()
         );
+    } else if stopped_ptys > 0 {
+        log::info!("Desktop stopping {stopped_ptys} PTY session(s) after {cause}");
     }
 }
 
@@ -1958,9 +2331,7 @@ fn stop_native_work_on_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         .try_state::<StreamCommandState>()
         .map(|streams| streams.invalidate_for_exit().1);
     if let Some(pty_state) = app.try_state::<PtyState>() {
-        if let Ok(mut manager) = pty_state.lock() {
-            manager.stop_all();
-        }
+        pty_state.stop_all();
     }
     if let Some(cleanups) = streams {
         if !stream_lifecycle::resolved_blocking(&cleanups, EXIT_STREAM_CLEANUP_WAIT) {
@@ -1975,8 +2346,105 @@ fn stop_native_work_on_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// WebKitGTK does not reload after losing its web process; the document and
-/// its output channels are gone, so its commands must stop.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const MAX_WEB_PROCESS_RELOADS_IN_WINDOW: usize = 3;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const WEB_PROCESS_CRASH_WINDOW: Duration = Duration::from_secs(30);
+
+/// Last trusted main-frame URL committed in the main WebView so web-process
+/// crash recovery can navigate back instead of no-op reloading `about:blank`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct LastTrustedMainUrl(std::sync::Mutex<Option<url::Url>>);
+
+/// Excludes transient auth/logout routes (which may carry one-time tokens or
+/// callback states in query strings) from being retained or replayed on crash recovery.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_recoverable_trusted_main_url(url: &url::Url) -> bool {
+    if !validate_origin(url.as_str()) {
+        return false;
+    }
+    let path = url.path();
+    const NON_RECOVERABLE_PREFIXES: [&str; 5] = [
+        "/desktop-callback",
+        "/desktop-login",
+        "/callback",
+        "/logout",
+        "/api/auth",
+    ];
+    !NON_RECOVERABLE_PREFIXES.iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn fallback_url_for_blank_reload(
+    current: Option<&url::Url>,
+    last_trusted: Option<&url::Url>,
+) -> Option<url::Url> {
+    let is_blank = match current {
+        None => true,
+        Some(url) => url.scheme() == "about" || url.as_str().is_empty(),
+    };
+    if !is_blank {
+        return None;
+    }
+    if let Some(trusted) = last_trusted {
+        return Some(trusted.clone());
+    }
+    let default_url = if cfg!(debug_assertions) {
+        "http://localhost:3000"
+    } else {
+        "https://hackerai.co"
+    };
+    url::Url::parse(default_url).ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_reload_linux_web_process(reason: lifecycle_diagnostics::WebProcessTermination) -> bool {
+    reason != lifecycle_diagnostics::WebProcessTermination::Api
+}
+
+/// Bounds automatic WebView reloads after repeated web-content process
+/// terminations so a persistent crash cannot spin in an infinite reload loop.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+struct WebProcessCrashBreaker {
+    max_reloads: usize,
+    window: Duration,
+    timestamps: std::collections::VecDeque<std::time::Instant>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl WebProcessCrashBreaker {
+    fn new(max_reloads: usize, window: Duration) -> Self {
+        Self {
+            max_reloads,
+            window,
+            timestamps: std::collections::VecDeque::with_capacity(max_reloads),
+        }
+    }
+
+    fn allow_reload(&mut self, now: std::time::Instant) -> bool {
+        while let Some(&oldest) = self.timestamps.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= self.max_reloads {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
+    }
+}
+
+/// WebKitGTK does not auto-reload after losing its web process: stop commands
+/// owned by the gone document, then trigger a bounded reload/navigation so
+/// Linux users recover instead of staying on a permanent blank window.
 #[cfg(target_os = "linux")]
 fn watch_linux_web_process(app: &tauri::App) {
     let Some(window) = app.get_webview_window("main") else {
@@ -1984,11 +2452,15 @@ fn watch_linux_web_process(app: &tauri::App) {
         return;
     };
     let handle = app.handle().clone();
+    let crash_breaker = std::sync::Mutex::new(WebProcessCrashBreaker::new(
+        MAX_WEB_PROCESS_RELOADS_IN_WINDOW,
+        WEB_PROCESS_CRASH_WINDOW,
+    ));
     let observed = window.with_webview(move |webview| {
         use webkit2gtk::WebViewExt;
         webview
             .inner()
-            .connect_web_process_terminated(move |_, reason| {
+            .connect_web_process_terminated(move |web_view, reason| {
                 let reason = lifecycle_diagnostics::WebProcessTermination::from(reason);
                 log::warn!("Desktop web process terminated: {reason:?}");
                 if let Some(diagnostics) =
@@ -1997,6 +2469,33 @@ fn watch_linux_web_process(app: &tauri::App) {
                     diagnostics.record_web_process_termination(reason);
                 }
                 invalidate_page_generation(&handle, "web process termination");
+                if !should_reload_linux_web_process(reason) {
+                    return;
+                }
+                let allow_reload = crash_breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .allow_reload(std::time::Instant::now());
+                if allow_reload {
+                    let current_url = web_view
+                        .uri()
+                        .and_then(|uri| url::Url::parse(uri.as_str()).ok());
+                    let last_trusted = handle
+                        .try_state::<LastTrustedMainUrl>()
+                        .and_then(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    if let Some(fallback) =
+                        fallback_url_for_blank_reload(current_url.as_ref(), last_trusted.as_ref())
+                    {
+                        web_view.load_uri(fallback.as_str());
+                    } else {
+                        web_view.reload();
+                    }
+                } else {
+                    log::error!(
+                        "Linux web process terminated repeatedly (>{MAX_WEB_PROCESS_RELOADS_IN_WINDOW} times within {}s); skipping automatic reload",
+                        WEB_PROCESS_CRASH_WINDOW.as_secs()
+                    );
+                }
             });
     });
     if observed.is_err() {
@@ -2116,6 +2615,8 @@ async fn start_dev_auth_server(app_handle: tauri::AppHandle) {
                     log::info!("Dev auth: navigating to callback");
 
                     if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
                         let _ = window.set_focus();
                         if let Ok(parsed_url) = callback_url.parse() {
                             let _ = window.navigate(parsed_url);
@@ -2148,12 +2649,12 @@ fn get_last_update_check_file(app: &tauri::AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join("last_update_check"))
 }
 
-fn should_check_for_updates(app: &tauri::AppHandle) -> bool {
+async fn should_check_for_updates(app: &tauri::AppHandle) -> bool {
     let Some(file_path) = get_last_update_check_file(app) else {
         return true;
     };
 
-    match fs::read_to_string(&file_path) {
+    tokio::task::spawn_blocking(move || match fs::read_to_string(&file_path) {
         Ok(content) => {
             let last_check: u64 = content.trim().parse().unwrap_or(0);
             let now = SystemTime::now()
@@ -2163,26 +2664,31 @@ fn should_check_for_updates(app: &tauri::AppHandle) -> bool {
             now.saturating_sub(last_check) >= UPDATE_CHECK_INTERVAL.as_secs()
         }
         Err(_) => true,
-    }
+    })
+    .await
+    .unwrap_or(true)
 }
 
-fn save_update_check_timestamp(app: &tauri::AppHandle) {
+async fn save_update_check_timestamp(app: &tauri::AppHandle) {
     let Some(file_path) = get_last_update_check_file(app) else {
         return;
     };
 
-    if let Some(parent) = file_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = file_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
 
-    if let Err(e) = fs::write(&file_path, now.to_string()) {
-        log::warn!("Failed to save update check timestamp: {}", e);
-    }
+        if let Err(e) = fs::write(&file_path, now.to_string()) {
+            log::warn!("Failed to save update check timestamp: {}", e);
+        }
+    })
+    .await;
 }
 
 fn get_allowed_hosts() -> Vec<String> {
@@ -2276,6 +2782,9 @@ fn handle_auth_deep_link(app: &tauri::AppHandle, url: &url::Url) {
                 };
 
                 if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
                     // Get and validate origin from deep link query params
                     let origin = url
                         .query_pairs()
@@ -2350,15 +2859,26 @@ async fn check_update(
     Ok(update)
 }
 
+/// Shows a native message dialog without blocking a Tokio worker thread.
+async fn show_message_dialog(
+    dialog: tauri_plugin_dialog::MessageDialogBuilder<tauri::Wry>,
+) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dialog.show(move |accepted| {
+        let _ = tx.send(accepted);
+    });
+    rx.await.unwrap_or(false)
+}
+
 /// Native prompts in the update sequence. Tests script the answers.
 trait UpdatePrompts {
     /// "Update Available": true downloads the feed's latest release.
-    fn offer(&mut self, version: &str) -> bool;
+    async fn offer(&mut self, version: &str) -> bool;
     /// "Ready to install": final consent for the verified download of `version`.
-    fn approve(&mut self, version: &str) -> bool;
+    async fn approve(&mut self, version: &str) -> bool;
     /// "Update not started": the refusal never reached the installer.
-    fn retry(&mut self, message: &str) -> bool;
-    fn stop(&mut self, outcome: UpdateStop);
+    async fn retry(&mut self, message: &str) -> bool;
+    async fn stop(&mut self, outcome: UpdateStop);
 }
 
 #[derive(Debug)]
@@ -2368,6 +2888,25 @@ enum UpdateStop {
     DownloadFailed,
     NotPrepared,
     InstallFailed(String),
+}
+
+#[derive(Clone)]
+enum UpdateGateRef {
+    Static(&'static update_safety::UpdateGate),
+    #[cfg(test)]
+    Shared(std::sync::Arc<update_safety::UpdateGate>),
+}
+
+impl std::ops::Deref for UpdateGateRef {
+    type Target = update_safety::UpdateGate;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(gate) => gate,
+            #[cfg(test)]
+            Self::Shared(gate) => gate,
+        }
+    }
 }
 
 /// A release is the same only if the feed still offers these exact signed bytes.
@@ -2383,7 +2922,7 @@ struct UpdateFlow<'a, B> {
     updater: B,
     check_timeout: Duration,
     download_timeout: Duration,
-    gate: &'a update_safety::UpdateGate,
+    gate: UpdateGateRef,
     directory: Option<&'a Path>,
     current_version: &'a str,
 }
@@ -2397,9 +2936,11 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
         &self,
         offered: &str,
         prompts: &mut impl UpdatePrompts,
-        mut install: impl FnMut(&tauri_plugin_updater::Update, Vec<u8>) -> Result<(), String>,
+        mut install: impl FnMut(&tauri_plugin_updater::Update, Vec<u8>) -> Result<(), String>
+            + Send
+            + 'static,
     ) {
-        if !prompts.offer(offered) {
+        if !prompts.offer(offered).await {
             return;
         }
         // The approved release and its verified bytes, awaiting a recheck.
@@ -2408,45 +2949,59 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
             // Never fall back to a previously captured release.
             let latest = match self.check().await {
                 Ok(Some(update)) => update,
-                Ok(None) => return prompts.stop(UpdateStop::NoLongerOffered),
+                Ok(None) => return prompts.stop(UpdateStop::NoLongerOffered).await,
                 Err(error) => {
                     log::warn!("Desktop update recheck failed: {error}");
-                    return prompts.stop(UpdateStop::CheckFailed(error.to_string()));
+                    return prompts
+                        .stop(UpdateStop::CheckFailed(error.to_string()))
+                        .await;
                 }
             };
             if let Some((approved, bytes)) = ready.take() {
                 if same_release(&approved, &latest) {
                     drop(latest);
                     let Some(directory) = self.directory else {
-                        return prompts.stop(UpdateStop::NotPrepared);
+                        return prompts.stop(UpdateStop::NotPrepared).await;
                     };
-                    let mut download = Some(bytes);
-                    let result = update_safety::install_after_approval(
-                        self.gate,
-                        directory,
-                        self.current_version,
-                        &approved.version,
-                        true,
-                        || {
-                            let bytes = download
-                                .take()
-                                .expect("verified download available before installation");
-                            install(&approved, bytes)
-                        },
-                    );
+                    let gate = self.gate.clone();
+                    let dir_owned = directory.to_path_buf();
+                    let from_owned = self.current_version.to_string();
+                    let joined = tokio::task::spawn_blocking(move || {
+                        let mut download = Some(bytes);
+                        let result = update_safety::install_after_approval(
+                            &gate,
+                            &dir_owned,
+                            &from_owned,
+                            &approved.version,
+                            true,
+                            || {
+                                let bytes = download
+                                    .take()
+                                    .expect("verified download available before installation");
+                                install(&approved, bytes)
+                            },
+                        );
+                        (result, approved, download, install)
+                    })
+                    .await;
+                    let (result, approved, download, returned_install) = match joined {
+                        Ok(tuple) => tuple,
+                        Err(_) => return prompts.stop(UpdateStop::NotPrepared).await,
+                    };
+                    install = returned_install;
                     match (result, download) {
                         (Ok(()), _) => return,
                         // A busy gate or receipt failure never handed bytes to
                         // the installer. Keep them for a retry that rechecks.
                         (Err(message), Some(bytes)) => {
-                            if !prompts.retry(&message) {
+                            if !prompts.retry(&message).await {
                                 return;
                             }
                             ready = Some((approved, bytes));
                             continue;
                         }
                         (Err(message), None) => {
-                            return prompts.stop(UpdateStop::InstallFailed(message))
+                            return prompts.stop(UpdateStop::InstallFailed(message)).await;
                         }
                     }
                 }
@@ -2461,12 +3016,12 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     log::warn!("Desktop update download or signature verification failed: {error}");
-                    return prompts.stop(UpdateStop::DownloadFailed);
+                    return prompts.stop(UpdateStop::DownloadFailed).await;
                 }
             };
             // Windows exits inside install(), so this is the final consent
             // on every platform. Never put restart approval after install.
-            if !prompts.approve(&latest.version) {
+            if !prompts.approve(&latest.version).await {
                 return;
             }
             ready = Some((latest, bytes));
@@ -2477,44 +3032,65 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
 struct NativeUpdatePrompts<'a>(&'a tauri::AppHandle);
 
 impl UpdatePrompts for NativeUpdatePrompts<'_> {
-    fn offer(&mut self, version: &str) -> bool {
+    async fn offer(&mut self, version: &str) -> bool {
         use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
-        update_dialog(self.0, format!(
-                "Version {} is available. Download the update? You will be asked before anything is installed.",
-                version
-            ))
+        show_message_dialog(
+            update_dialog(
+                self.0,
+                format!(
+                    "Version {} is available. Download the update? You will be asked before anything is installed.",
+                    version
+                ),
+            )
             .title("Update Available")
             .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::OkCancelCustom("Download".into(), "Not now".into()))
-            .blocking_show()
-    }
-
-    fn approve(&mut self, version: &str) -> bool {
-        use tauri_plugin_dialog::MessageDialogButtons;
-        update_dialog(self.0, format!("Install version {}? Desktop will close. Save your work and close terminal sessions first. It will not install while local commands or file operations are active. If Desktop does not reopen, open it yourself to confirm the version.", version))
-            .title("Ready to install")
-            .buttons(MessageDialogButtons::OkCancelCustom("Install now".into(), "Later".into()))
-            .blocking_show()
-    }
-
-    fn retry(&mut self, message: &str) -> bool {
-        use tauri_plugin_dialog::MessageDialogButtons;
-        update_dialog(
-            self.0,
-            format!(
-                "{}\n\nChoose Install now to try again. Desktop will close.",
-                message
-            ),
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Download".into(),
+                "Not now".into(),
+            )),
         )
-        .title("Update not started")
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Install now".into(),
-            "Later".into(),
-        ))
-        .blocking_show()
+        .await
     }
 
-    fn stop(&mut self, outcome: UpdateStop) {
+    async fn approve(&mut self, version: &str) -> bool {
+        use tauri_plugin_dialog::MessageDialogButtons;
+        show_message_dialog(
+            update_dialog(
+                self.0,
+                format!(
+                    "Install version {}? Desktop will close. Save your work and close terminal sessions first. It will not install while local commands or file operations are active. If Desktop does not reopen, open it yourself to confirm the version.",
+                    version
+                ),
+            )
+            .title("Ready to install")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Install now".into(),
+                "Later".into(),
+            )),
+        )
+        .await
+    }
+
+    async fn retry(&mut self, message: &str) -> bool {
+        use tauri_plugin_dialog::MessageDialogButtons;
+        show_message_dialog(
+            update_dialog(
+                self.0,
+                format!(
+                    "{}\n\nChoose Install now to try again. Desktop will close.",
+                    message
+                ),
+            )
+            .title("Update not started")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Install now".into(),
+                "Later".into(),
+            )),
+        )
+        .await
+    }
+
+    async fn stop(&mut self, outcome: UpdateStop) {
         use tauri_plugin_dialog::MessageDialogKind;
         const UNCHANGED: &str =
             "Your current app has not been changed. Choose Help > Check for Updates to try again.";
@@ -2543,10 +3119,7 @@ impl UpdatePrompts for NativeUpdatePrompts<'_> {
                 ("Update did not finish", MessageDialogKind::Error, message)
             }
         };
-        update_dialog(self.0, message)
-            .title(title)
-            .kind(kind)
-            .blocking_show();
+        let _ = show_message_dialog(update_dialog(self.0, message).title(title).kind(kind)).await;
     }
 }
 
@@ -2577,32 +3150,41 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
         updater: || app.updater_builder(),
         check_timeout: UPDATE_CHECK_TIMEOUT,
         download_timeout: UPDATE_DOWNLOAD_TIMEOUT,
-        gate: &update_safety::UPDATE_GATE,
+        gate: UpdateGateRef::Static(&update_safety::UPDATE_GATE),
         directory: directory.as_deref(),
         current_version: &current_version,
     };
     match flow.check().await {
         Ok(Some(update)) => {
+            save_update_check_timestamp(&app).await;
             log::info!("Update available: {}", update.version);
             let offered = update.version;
-            flow.run(&offered, &mut NativeUpdatePrompts(&app), |update, bytes| {
-                update.install(bytes).map_err(|error| {
-                    log::error!("Desktop update installation failed: {error}");
-                    "The installer reported an error, and Desktop cannot confirm what changed. Close and reopen HackerAI Desktop to check its version before trying again.".to_string()
-                })?;
-                app.restart();
-            })
+            let restart_app = app.clone();
+            flow.run(
+                &offered,
+                &mut NativeUpdatePrompts(&app),
+                move |update, bytes| {
+                    update.install(bytes).map_err(|error| {
+                        log::error!("Desktop update installation failed: {error}");
+                        "The installer reported an error, and Desktop cannot confirm what changed. Close and reopen HackerAI Desktop to check its version before trying again.".to_string()
+                    })?;
+                    restart_app.restart();
+                },
+            )
             .await;
         }
         Ok(None) => {
+            save_update_check_timestamp(&app).await;
             if silent {
                 log::info!("No updates available (auto-check)");
             } else {
                 log::info!("No updates available");
-                let _ = update_dialog(&app, "You're running the latest version.")
-                    .kind(MessageDialogKind::Info)
-                    .title("No Updates")
-                    .blocking_show();
+                let _ = show_message_dialog(
+                    update_dialog(&app, "You're running the latest version.")
+                        .kind(MessageDialogKind::Info)
+                        .title("No Updates"),
+                )
+                .await;
             }
         }
         Err(e) => {
@@ -2610,10 +3192,12 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
                 log::warn!("Auto-update check failed: {}", e);
             } else {
                 log::error!("Failed to check for updates: {}", e);
-                let _ = update_dialog(&app, format!("Failed to check for updates: {}", e))
-                    .kind(MessageDialogKind::Error)
-                    .title("Update Error")
-                    .blocking_show();
+                let _ = show_message_dialog(
+                    update_dialog(&app, format!("Failed to check for updates: {}", e))
+                        .kind(MessageDialogKind::Error)
+                        .title("Update Error"),
+                )
+                .await;
             }
         }
     }
@@ -2621,11 +3205,78 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
 
 // ── PTY Commands ─────────────────────────────────────────────────────
 
-type PtyState = std::sync::Arc<std::sync::Mutex<pty::PtyManager>>;
+type PtyState = std::sync::Arc<pty::PtyManager>;
 
-#[tauri::command]
+const AUTHORIZED_PTY_CREATE_COMMAND: &str = "execute_authorized_pty_create";
+
+struct AuthorizedPtyCreateRequest<R: tauri::Runtime> {
+    state: PtyState,
+    generation: u64,
+    window: tauri::WebviewWindow<R>,
+    authorization_id: String,
+    message: serde_json::Value,
+    on_data: tauri::ipc::Channel<String>,
+}
+
+impl<R: tauri::Runtime> AuthorizedPtyCreateRequest<R> {
+    fn from_invoke(
+        message: &tauri::ipc::InvokeMessage<R>,
+        acl: &Option<Vec<tauri::utils::acl::resolved::ResolvedCommand>>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        use tauri::ipc::{CommandArg, CommandItem};
+        let item = |key: &'static str| CommandItem {
+            plugin: None,
+            name: AUTHORIZED_PTY_CREATE_COMMAND,
+            key,
+            message,
+            acl,
+        };
+        let state = tauri::State::<PtyState>::from_command(item("state"))?
+            .inner()
+            .clone();
+        let generation = state.generation();
+        Ok(Self {
+            state,
+            generation,
+            window: CommandArg::from_command(item("window"))?,
+            authorization_id: CommandArg::from_command(item("authorizationId"))?,
+            message: CommandArg::from_command(item("message"))?,
+            on_data: CommandArg::from_command(item("onData"))?,
+        })
+    }
+}
+
+/// Runs synchronously while the IPC is dispatched, so the PTY generation is
+/// the sending page's even if authorization redemption or spawn runs after a
+/// page replacement.
+fn dispatch_authorized_pty_create<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) -> bool {
+    let tauri::ipc::Invoke {
+        message,
+        resolver,
+        acl,
+    } = invoke;
+    match AuthorizedPtyCreateRequest::from_invoke(&message, &acl) {
+        Ok(request) => respond_authorized_pty_create(resolver, request),
+        Err(error) => resolver.invoke_error(error),
+    }
+    true
+}
+
+fn respond_authorized_pty_create<R: tauri::Runtime>(
+    resolver: tauri::ipc::InvokeResolver<R>,
+    request: AuthorizedPtyCreateRequest<R>,
+) {
+    resolver.respond_async(async move {
+        execute_authorized_pty_create(request)
+            .await
+            .map_err(tauri::ipc::InvokeError::from)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_pty_create(
-    state: tauri::State<'_, PtyState>,
+    manager: PtyState,
+    expected_generation: Option<u64>,
     session_id: String,
     command: String,
     cols: u16,
@@ -2634,8 +3285,23 @@ async fn execute_pty_create(
     env: Option<HashMap<String, String>>,
     on_data: tauri::ipc::Channel<String>,
 ) -> Result<pty::PtyCreateResult, String> {
-    let mut manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-    manager.create(session_id, command, cols, rows, cwd, env, on_data)
+    if expected_generation.is_some_and(|expected| expected != manager.generation()) {
+        return Err(stream_lifecycle::PAGE_REPLACED.to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.create_in_generation(
+            expected_generation,
+            session_id,
+            command,
+            cols,
+            rows,
+            cwd,
+            env,
+            on_data,
+        )
+    })
+    .await
+    .map_err(|error| format!("PTY create task failed: {}", error))?
 }
 
 #[tauri::command]
@@ -2644,10 +3310,7 @@ async fn execute_pty_input(
     session_id: String,
     data: String,
 ) -> Result<(), String> {
-    let writer = {
-        let manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-        manager.input_writer(&session_id)?
-    };
+    let writer = state.input_writer(&session_id)?;
     // Backpressure must not hold manager locks or block a Tauri async worker.
     tauri::async_runtime::spawn_blocking(move || pty::PtyManager::write_input(writer, &data))
         .await
@@ -2661,8 +3324,12 @@ async fn execute_pty_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let mut manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-    manager.resize(&session_id, cols, rows)
+    let master = state.master(&session_id)?;
+    // ConPTY ResizePseudoConsole can block on conhost.exe under backpressure;
+    // never hold manager locks or block a Tauri async worker.
+    tauri::async_runtime::spawn_blocking(move || pty::PtyManager::resize_master(master, cols, rows))
+        .await
+        .map_err(|error| format!("PTY resize task failed: {}", error))?
 }
 
 #[tauri::command]
@@ -2670,8 +3337,7 @@ async fn execute_pty_kill(
     state: tauri::State<'_, PtyState>,
     session_id: String,
 ) -> Result<(), String> {
-    let mut manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-    manager.kill(&session_id)
+    state.kill(&session_id)
 }
 
 #[derive(Deserialize)]
@@ -2706,20 +3372,24 @@ struct AuthorizedPtyKill {
     session_id: String,
 }
 
-#[tauri::command]
-async fn execute_authorized_pty_create(
-    state: tauri::State<'_, PtyState>,
-    window: tauri::WebviewWindow,
-    authorization_id: String,
-    message: serde_json::Value,
-    on_data: tauri::ipc::Channel<String>,
+async fn execute_authorized_pty_create<R: tauri::Runtime>(
+    request: AuthorizedPtyCreateRequest<R>,
 ) -> Result<pty::PtyCreateResult, String> {
+    let AuthorizedPtyCreateRequest {
+        state,
+        generation,
+        window,
+        authorization_id,
+        message,
+        on_data,
+    } = request;
     let message = redeem_authorized_message(&authorization_id, message, &window).await?;
     authorized_operation_type(&message, &["pty_create"])?;
     let request: AuthorizedPtyCreate =
         serde_json::from_value(message).map_err(|_| "Invalid authorized PTY".to_string())?;
     execute_pty_create(
         state,
+        Some(generation),
         request.session_id,
         request.command,
         request.cols.unwrap_or(80),
@@ -3131,8 +3801,14 @@ mod tests {
                                 body["includeStreamFenceCancelWaitOwnerPhase"] = value.clone();
                                 body["includeStreamFenceStopRequestSource"] = value.clone();
                                 body["includeStreamFenceDarwinStop"] = value.clone();
+                                body["includeStreamFenceProcessErrorSource"] = value.clone();
+                                body["includeStreamFenceUnprovenLaunch"] = value.clone();
+                                body["includeStreamFenceResumeCount"] = value.clone();
                                 body["includeResponseReadTimingConnector"] = value.clone();
                                 body["includeConnectorTcpProgress"] = value.clone();
+                                body["includeConnectorTcpTiming"] = value.clone();
+                                body["includeConnectorPoolCheckout"] = value.clone();
+                                body["includeConnectorClientRetirement"] = value.clone();
                             }
                         }
                         let response = get_ipc_response(
@@ -3771,9 +4447,9 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         match state
-            .launch(state.admit(), "released", &mut cmd)
+            .launch(state.admit(), "released", cmd)
             .await
             .unwrap()
         {
@@ -3806,9 +4482,9 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         match state
-            .launch(state.admit(), "released", &mut cmd)
+            .launch(state.admit(), "released", cmd)
             .await
             .unwrap()
         {
@@ -3830,8 +4506,8 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
-        match state.launch(state.admit(), "held", &mut cmd).await.unwrap() {
+        let cmd = platform::build_command("exit 0", None, None);
+        match state.launch(state.admit(), "held", cmd).await.unwrap() {
             stream_lifecycle::Launch::Started(mut owned) => {
                 state.time_out_cancel_wait(&owned);
                 let _ = owned.child.wait().await;
@@ -3851,9 +4527,9 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         match state
-            .launch(state.admit(), "timed-out", &mut cmd)
+            .launch(state.admit(), "timed-out", cmd)
             .await
             .unwrap()
         {
@@ -3971,6 +4647,9 @@ mod tests {
                         source,
                         darwin,
                         false,
+                        false,
+                        false,
+                        false,
                     )
                     .0,
                     *expected,
@@ -4000,6 +4679,9 @@ mod tests {
                     true,
                     true,
                     true,
+                    false,
+                    false,
+                    false,
                     false,
                 )
                 .0,
@@ -4101,6 +4783,443 @@ mod tests {
             assert_eq!(response, Err((*expected).clone()), "{label}");
         }
         assert_eq!(approvals.load(Ordering::SeqCst), cases.len());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "a fenced command ran");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    async fn process_error_fenced_stream_state(
+        source: stream_lifecycle::ProcessErrorSource,
+    ) -> StreamCommandState {
+        let gate: &'static update_safety::UpdateGate =
+            Box::leak(Box::new(update_safety::UpdateGate::default()));
+        let state =
+            StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
+        let cmd = platform::build_command("exit 0", None, None);
+        match state
+            .launch(state.admit(), "process-error", cmd)
+            .await
+            .unwrap()
+        {
+            stream_lifecycle::Launch::Started(owned) => owned.release_process_error(source).await,
+            stream_lifecycle::Launch::Canceled => panic!("the owner must launch"),
+        }
+        assert!(gate.install().is_err(), "the fence also blocks updates");
+        state
+    }
+
+    #[cfg(unix)]
+    async fn unproven_launch_fenced_stream_state(
+        may_have_run: bool,
+        cleaned_up: bool,
+        resume_count: Option<stream_lifecycle::UnexpectedResumeCount>,
+    ) -> StreamCommandState {
+        let gate: &'static update_safety::UpdateGate =
+            Box::leak(Box::new(update_safety::UpdateGate::default()));
+        let state =
+            StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
+        let cmd = platform::build_command("exit 0", None, None);
+        match state
+            .launch(state.admit(), "unproven-launch", cmd)
+            .await
+            .unwrap()
+        {
+            stream_lifecycle::Launch::Started(owned) => {
+                owned
+                    .release_unproven_launch(may_have_run, cleaned_up, resume_count)
+                    .await
+            }
+            stream_lifecycle::Launch::Canceled => panic!("the owner must launch"),
+        }
+        assert!(gate.install().is_err(), "the fence also blocks updates");
+        state
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_stream_command_unproven_launch_fence_carries_its_path_only_when_opted_in() {
+        use crate::stream_lifecycle::ProcessErrorSource;
+        use crate::stream_lifecycle::UnexpectedResumeCount::{Multiple, Zero};
+        use serde_json::{json, Value};
+        use std::sync::atomic::Ordering;
+        use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
+
+        let scratch = unique_test_dir("fence-unproven-launch-ipc");
+        fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("runs");
+        let exact = json!(stream_lifecycle::STOP_UNCONFIRMED);
+        let process_error = json!({
+            "message": stream_lifecycle::STOP_UNCONFIRMED,
+            "streamFence": { "version": 1, "origin": "owner_process_error" },
+        });
+        let mut with_source = process_error.clone();
+        with_source["streamFenceProcessErrorSource"] =
+            json!({ "version": 1, "source": "unproven_launch" });
+        let yes = || Some(json!(true));
+        // [shell may have run, its cleanup confirmed, recorded resume count,
+        // wire path, wire resume count when it has a v2 receipt]
+        for (round, (may_have_run, cleaned_up, resume_count, wire, wire_count)) in [
+            // Never provable, whatever its cleanup confirmed. One recorded
+            // without a resume count keeps v1 whatever the opt-ins.
+            (true, true, None, "unexpected_resume", None),
+            (true, false, None, "unexpected_resume", None),
+            (true, true, Some(Zero), "unexpected_resume", Some("zero")),
+            (
+                true,
+                false,
+                Some(Multiple),
+                "unexpected_resume",
+                Some("multiple"),
+            ),
+            // A resume count never joins another path.
+            (false, false, None, "cleanup_unconfirmed", None),
+            (false, false, Some(Multiple), "cleanup_unconfirmed", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut with_path = with_source.clone();
+            with_path["streamFenceUnprovenLaunch"] = json!({ "version": 1, "path": wire });
+            let with_count = match wire_count {
+                Some(count) => {
+                    let mut with_count = with_source.clone();
+                    with_count["streamFenceUnprovenLaunch"] =
+                        json!({ "version": 2, "path": wire, "resumeCount": count });
+                    with_count
+                }
+                None => with_path.clone(),
+            };
+            // [origin, source, path opt-in, resume count opt-in, every other
+            // fence opt-in, expected]
+            type Case<'a> = (
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                &'a Value,
+            );
+            let cases: Vec<Case> = vec![
+                (yes(), yes(), yes(), None, None, &with_path),
+                // Independent of every other fence opt-in.
+                (yes(), yes(), yes(), None, yes(), &with_path),
+                // Only literal `true` beside all three upgrades to v2.
+                (yes(), yes(), yes(), yes(), None, &with_count),
+                (yes(), yes(), yes(), yes(), yes(), &with_count),
+                (yes(), yes(), yes(), Some(json!(false)), yes(), &with_path),
+                (yes(), yes(), yes(), Some(json!("true")), None, &with_path),
+                (yes(), yes(), yes(), Some(json!(1)), None, &with_path),
+                (yes(), yes(), yes(), Some(Value::Null), None, &with_path),
+                // An older frontend keeps exactly the source receipt.
+                (yes(), yes(), None, None, None, &with_source),
+                (yes(), yes(), None, None, yes(), &with_source),
+                (yes(), yes(), Some(json!(false)), None, yes(), &with_source),
+                (yes(), yes(), Some(json!("true")), None, None, &with_source),
+                (yes(), yes(), Some(json!(1)), None, None, &with_source),
+                (
+                    yes(),
+                    yes(),
+                    Some(json!({ "value": true })),
+                    None,
+                    None,
+                    &with_source,
+                ),
+                (yes(), yes(), Some(Value::Null), None, None, &with_source),
+                // The resume count opt-in alone never adds a path.
+                (yes(), yes(), None, yes(), yes(), &with_source),
+                (yes(), yes(), Some(json!(false)), yes(), None, &with_source),
+                // Only beside the source it explains.
+                (yes(), None, yes(), None, yes(), &process_error),
+                (yes(), None, yes(), yes(), yes(), &process_error),
+                (
+                    yes(),
+                    Some(json!("true")),
+                    yes(),
+                    None,
+                    None,
+                    &process_error,
+                ),
+                // Without the origin opt-in, the exact string.
+                (None, yes(), yes(), None, yes(), &exact),
+                (None, yes(), yes(), yes(), yes(), &exact),
+                (Some(json!(false)), yes(), yes(), None, None, &exact),
+            ];
+            let state = tauri::async_runtime::block_on(unproven_launch_fenced_stream_state(
+                may_have_run,
+                cleaned_up,
+                resume_count,
+            ));
+            let (port, approvals) = approve_authorizations(cases.len());
+            let app = mock_builder()
+                .manage(state)
+                .invoke_handler(with_authorized_stream_dispatch(|_| false))
+                .build(app_context())
+                .unwrap();
+            let page =
+                tauri::WebviewUrl::External(format!("http://localhost:{port}/").parse().unwrap());
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", page)
+                .build()
+                .unwrap();
+            let command = format!("printf 'ran\\n' >> '{}'", marker.display());
+            for (
+                index,
+                (origin_opt_in, source_opt_in, path_opt_in, count_opt_in, others, expected),
+            ) in cases.iter().enumerate()
+            {
+                let authorization = format!("{:064x}", 0xe1_0000 + 0x100 * round + index);
+                let label = format!(
+                    "{wire} {may_have_run} {cleaned_up} {resume_count:?} {origin_opt_in:?} \
+                     {source_opt_in:?} {path_opt_in:?} {count_opt_in:?} {others:?}"
+                );
+                let mut body = json!({
+                    "authorizationId": authorization,
+                    "message": { "type": "command", "commandId": authorization, "command": command },
+                    "onEvent": "__CHANNEL__:1",
+                });
+                if let Some(value) = origin_opt_in {
+                    body["includeStreamFenceOrigin"] = value.clone();
+                }
+                if let Some(value) = source_opt_in {
+                    body["includeStreamFenceProcessErrorSource"] = value.clone();
+                }
+                if let Some(value) = path_opt_in {
+                    body["includeStreamFenceUnprovenLaunch"] = value.clone();
+                }
+                if let Some(value) = count_opt_in {
+                    body["includeStreamFenceResumeCount"] = value.clone();
+                }
+                if let Some(value) = others {
+                    for key in [
+                        "includeStreamFenceCleanup",
+                        "includeStreamFenceWindowsTaskkill",
+                        "includeStreamFenceWindowsTaskkillRootReport",
+                        "includeStreamFenceCancelWaitOwnerPhase",
+                        "includeStreamFenceStopRequestSource",
+                        "includeStreamFenceDarwinStop",
+                        "includeStreamFenceWindowsLeaderWait",
+                    ] {
+                        body[key] = value.clone();
+                    }
+                }
+                let response = get_ipc_response(
+                    &window,
+                    tauri::webview::InvokeRequest {
+                        cmd: AUTHORIZED_STREAM_COMMAND.into(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: "https://hackerai.co/".parse().unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(body),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                )
+                .map(|_| ());
+                // Redeemed once, then fenced with the exact original message;
+                // only a literal `true` beside the source opt-in adds the path.
+                assert_eq!(response, Err((*expected).clone()), "{label}");
+            }
+            assert_eq!(approvals.load(Ordering::SeqCst), cases.len());
+            // Every other rejection stays an exact string, even with every
+            // opt-in.
+            let state = tauri::async_runtime::block_on(unproven_launch_fenced_stream_state(
+                may_have_run,
+                cleaned_up,
+                resume_count,
+            ));
+            assert_eq!(
+                authorized_stream_rejection(
+                    &state,
+                    stream_lifecycle::PRIOR_CLEANUP_UNRESOLVED.into(),
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                )
+                .0,
+                json!(stream_lifecycle::PRIOR_CLEANUP_UNRESOLVED),
+                "{wire}"
+            );
+        }
+        // Another process error source, or one recorded without a path as
+        // before, never carries one, even with every opt-in.
+        for (source, wire) in [
+            (
+                ProcessErrorSource::ProcessErrorCleanup,
+                "process_error_cleanup",
+            ),
+            (ProcessErrorSource::UnprovenLaunch, "unproven_launch"),
+        ] {
+            let state = tauri::async_runtime::block_on(process_error_fenced_stream_state(source));
+            let mut expected = process_error.clone();
+            expected["streamFenceProcessErrorSource"] = json!({ "version": 1, "source": wire });
+            assert_eq!(
+                authorized_stream_rejection(
+                    &state,
+                    stream_lifecycle::STOP_UNCONFIRMED.into(),
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                )
+                .0,
+                expected,
+                "{wire}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "a fenced command ran");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_stream_command_process_error_fence_carries_its_source_only_when_opted_in() {
+        use crate::stream_lifecycle::ProcessErrorSource;
+        use serde_json::{json, Value};
+        use std::sync::atomic::Ordering;
+        use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
+
+        let scratch = unique_test_dir("fence-process-error-ipc");
+        fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("runs");
+        let exact = json!(stream_lifecycle::STOP_UNCONFIRMED);
+        let process_error = json!({
+            "message": stream_lifecycle::STOP_UNCONFIRMED,
+            "streamFence": { "version": 1, "origin": "owner_process_error" },
+        });
+        let yes = || Some(json!(true));
+        for (round, (source, wire)) in [
+            (ProcessErrorSource::UnprovenLaunch, "unproven_launch"),
+            (
+                ProcessErrorSource::ProcessErrorCleanup,
+                "process_error_cleanup",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut with_source = process_error.clone();
+            with_source["streamFenceProcessErrorSource"] = json!({ "version": 1, "source": wire });
+            // [origin opt-in, source opt-in, every other fence opt-in, expected]
+            let cases: Vec<(Option<Value>, Option<Value>, Option<Value>, &Value)> = vec![
+                (yes(), yes(), None, &with_source),
+                // Independent of every other fence opt-in, none of which adds
+                // anything beside this origin.
+                (yes(), yes(), yes(), &with_source),
+                // An older frontend keeps exactly the origin receipt.
+                (yes(), None, None, &process_error),
+                (yes(), None, yes(), &process_error),
+                (yes(), Some(json!(false)), yes(), &process_error),
+                (yes(), Some(json!("true")), None, &process_error),
+                (yes(), Some(json!(1)), None, &process_error),
+                (yes(), Some(json!({ "value": true })), None, &process_error),
+                (yes(), Some(Value::Null), None, &process_error),
+                // Without the origin opt-in, the exact string.
+                (None, yes(), yes(), &exact),
+                (Some(json!("true")), yes(), None, &exact),
+            ];
+            let state = tauri::async_runtime::block_on(process_error_fenced_stream_state(source));
+            let (port, approvals) = approve_authorizations(cases.len());
+            let app = mock_builder()
+                .manage(state)
+                .invoke_handler(with_authorized_stream_dispatch(|_| false))
+                .build(app_context())
+                .unwrap();
+            let page =
+                tauri::WebviewUrl::External(format!("http://localhost:{port}/").parse().unwrap());
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", page)
+                .build()
+                .unwrap();
+            let command = format!("printf 'ran\\n' >> '{}'", marker.display());
+            for (index, (origin_opt_in, source_opt_in, others, expected)) in
+                cases.iter().enumerate()
+            {
+                let authorization = format!("{:064x}", 0xfe00 + 0x100 * round + index);
+                let label = format!("{wire} {origin_opt_in:?} {source_opt_in:?} {others:?}");
+                let mut body = json!({
+                    "authorizationId": authorization,
+                    "message": { "type": "command", "commandId": authorization, "command": command },
+                    "onEvent": "__CHANNEL__:1",
+                });
+                if let Some(value) = origin_opt_in {
+                    body["includeStreamFenceOrigin"] = value.clone();
+                }
+                if let Some(value) = source_opt_in {
+                    body["includeStreamFenceProcessErrorSource"] = value.clone();
+                }
+                if let Some(value) = others {
+                    for key in [
+                        "includeStreamFenceCleanup",
+                        "includeStreamFenceWindowsTaskkill",
+                        "includeStreamFenceWindowsTaskkillRootReport",
+                        "includeStreamFenceCancelWaitOwnerPhase",
+                        "includeStreamFenceStopRequestSource",
+                        "includeStreamFenceDarwinStop",
+                        "includeStreamFenceWindowsLeaderWait",
+                        "includeStreamFenceUnprovenLaunch",
+                        "includeStreamFenceResumeCount",
+                    ] {
+                        body[key] = value.clone();
+                    }
+                }
+                let response = get_ipc_response(
+                    &window,
+                    tauri::webview::InvokeRequest {
+                        cmd: AUTHORIZED_STREAM_COMMAND.into(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: "https://hackerai.co/".parse().unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(body),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                )
+                .map(|_| ());
+                // Redeemed once, then fenced with the exact original message;
+                // only a literal `true` beside the origin opt-in adds the source.
+                assert_eq!(response, Err((*expected).clone()), "{label}");
+            }
+            assert_eq!(approvals.load(Ordering::SeqCst), cases.len());
+        }
+        // Another origin never carries one, even with every opt-in.
+        let state = tauri::async_runtime::block_on(cancel_wait_fenced_stream_state());
+        assert_eq!(
+            authorized_stream_rejection(
+                &state,
+                stream_lifecycle::STOP_UNCONFIRMED.into(),
+                true,
+                true,
+                true,
+                true,
+                false,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .0,
+            json!({
+                "message": stream_lifecycle::STOP_UNCONFIRMED,
+                "streamFence": { "version": 1, "origin": "cancel_wait_timeout" },
+            })
+        );
         std::thread::sleep(Duration::from_millis(200));
         assert!(!marker.exists(), "a fenced command ran");
         let _ = fs::remove_dir_all(&scratch);
@@ -4494,6 +5613,9 @@ mod tests {
                             opted_in,
                             opted_in,
                             false,
+                            false,
+                            false,
+                            false,
                         )
                         .0
                     })
@@ -4525,6 +5647,9 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
+                false,
+                false,
                 false,
             )
             .0,
@@ -4794,6 +5919,179 @@ mod tests {
         );
     }
 
+    /// The authorized command's rejection as the page receives it.
+    fn file_stat_rejection_value(
+        error: ObservedFileError,
+        opt_in: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        authorized_file_rejection(error, &opt_in).0
+    }
+
+    #[tokio::test]
+    async fn file_stat_metadata_error_kind_rides_only_an_opted_in_rejection() {
+        let root = unique_test_dir("stat-error-kind");
+        fs::create_dir_all(&root).expect("create root");
+        let stat = |path: String| {
+            dispatch_desktop_file_request_observed(
+                serde_json::json!({ "type": "file_stat", "path": path }),
+            )
+        };
+
+        // A path the OS rejects outright, on every platform.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut cases = vec![(
+            format!("{}\0nul", root.to_string_lossy()),
+            FileStatErrorKind::Other,
+            "other",
+        )];
+        #[cfg(unix)]
+        let locked = root.join("locked");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A file used as a directory; Windows reports this as not found.
+            let regular = root.join("regular.txt");
+            fs::write(&regular, "x").expect("write file");
+            cases.push((
+                regular.join("child").to_string_lossy().to_string(),
+                FileStatErrorKind::NotADirectory,
+                "not_a_directory",
+            ));
+            fs::create_dir_all(&locked).expect("create locked");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+            // Root bypasses directory permissions; that host cannot measure it.
+            if fs::metadata(locked.join("inner")).err().map(|e| e.kind())
+                == Some(std::io::ErrorKind::PermissionDenied)
+            {
+                cases.push((
+                    locked.join("inner").to_string_lossy().to_string(),
+                    FileStatErrorKind::PermissionDenied,
+                    "permission_denied",
+                ));
+            }
+        }
+
+        for (path, kind, label) in cases {
+            let observed = stat(path.clone()).await.expect_err("metadata error");
+            assert_eq!(observed.1, Some(kind), "{label}");
+            assert!(observed.0.starts_with("Metadata error: "), "{label}");
+            // The plain dispatch keeps the exact same string.
+            let plain = dispatch_desktop_file_request(
+                serde_json::json!({ "type": "file_stat", "path": path }),
+            )
+            .await
+            .expect_err("metadata error");
+            assert_eq!(plain, observed.0, "{label}");
+            assert_eq!(
+                file_stat_rejection_value(observed.clone(), Some(serde_json::json!(true))),
+                serde_json::json!({
+                    "message": plain,
+                    "fileStatError": { "version": 1, "kind": label },
+                }),
+            );
+            // Only literal `true`; anything else keeps the exact string.
+            for opt_in in [
+                None,
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!(false)),
+                Some(serde_json::json!("true")),
+                Some(serde_json::json!(1)),
+                Some(serde_json::json!({ "value": true })),
+            ] {
+                assert_eq!(
+                    file_stat_rejection_value(observed.clone(), opt_in),
+                    serde_json::json!(plain),
+                    "{label}"
+                );
+            }
+        }
+
+        // NotFound stays the existing successful missing response.
+        let missing = root.join("missing").to_string_lossy().to_string();
+        assert_eq!(
+            stat(missing.clone()).await.expect("missing is a response"),
+            serde_json::json!({ "kind": "missing", "path": missing }),
+        );
+        // Request parse and other operations' errors are never classified.
+        let invalid = dispatch_desktop_file_request_observed(
+            serde_json::json!({ "type": "file_stat", "path": 7 }),
+        )
+        .await
+        .expect_err("invalid request");
+        assert!(invalid.0.starts_with("Invalid JSON: "));
+        assert_eq!(invalid.1, None);
+        assert_eq!(
+            file_stat_rejection_value(invalid.clone(), Some(serde_json::json!(true))),
+            serde_json::json!(invalid.0),
+        );
+        let list = dispatch_desktop_file_request_observed(serde_json::json!({
+            "type": "file_list",
+            "path": root.join("missing").to_string_lossy().to_string(),
+        }))
+        .await
+        .expect_err("list error");
+        assert!(list.0.starts_with("ReadDir error: "));
+        assert_eq!(list.1, None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorized_file_request_opt_in_keeps_authorization_errors_as_strings() {
+        use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![authorized_desktop_file_request])
+            .build(app_context())
+            .unwrap();
+        let untrusted_page =
+            tauri::WebviewUrl::External("https://untrusted.invalid/".parse().unwrap());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", untrusted_page)
+            .build()
+            .unwrap();
+        for (id, expected) in [
+            (
+                "invalid".to_string(),
+                "Invalid Desktop operation authorization",
+            ),
+            (
+                "a".repeat(64),
+                "Desktop origin is not allowed for native authorization",
+            ),
+        ] {
+            for opt_in in [None, Some(serde_json::json!(true))] {
+                let mut body = serde_json::json!({
+                    "authorizationId": id,
+                    "message": { "type": "file_stat", "path": "." },
+                });
+                if let Some(value) = opt_in.clone() {
+                    body["includeFileStatErrorKind"] = value;
+                }
+                let response = get_ipc_response(
+                    &window,
+                    tauri::webview::InvokeRequest {
+                        cmd: "authorized_desktop_file_request".into(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: "https://hackerai.co/".parse().unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(body),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                );
+                assert_eq!(
+                    response.expect_err("authorization rejects first"),
+                    serde_json::json!(expected),
+                    "{opt_in:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn file_write_preserves_unscoped_desktop_compatibility() {
         let root = unique_test_dir("unscoped");
@@ -4918,6 +6216,317 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&external);
     }
+
+    #[tokio::test]
+    async fn file_read_bounds_large_single_line_and_skips_long_prefix_lines() {
+        let dir = unique_test_dir("bounded-read");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("minified.txt");
+        // 4 MiB line 1 (no newlines) followed by line 2.
+        let mut payload = vec![b'a'; 4 * 1024 * 1024];
+        payload.extend_from_slice(b"\nsecond-line\n");
+        fs::write(&file, &payload).unwrap();
+
+        // Reading line 1 with a tiny result cap must stay bounded and mark truncated.
+        let req1 = serde_json::json!({
+            "path": file,
+            "range_start": 1,
+            "max_result_bytes": 64,
+        })
+        .to_string();
+        let resp1: serde_json::Value =
+            serde_json::from_str(&handle_file_read(&req1).await.unwrap()).unwrap();
+        assert_eq!(resp1["content"], "a".repeat(64));
+        assert_eq!(resp1["truncated"], true);
+        assert_eq!(resp1["startLine"], 1);
+
+        // Skipping the 4 MiB line 1 in fixed chunks must land cleanly on line 2.
+        let req2 = serde_json::json!({
+            "path": file,
+            "range_start": 2,
+            "range_end": 2,
+            "max_result_bytes": 64,
+        })
+        .to_string();
+        let resp2: serde_json::Value =
+            serde_json::from_str(&handle_file_read(&req2).await.unwrap()).unwrap();
+        assert_eq!(resp2["content"], "second-line\n");
+        assert_eq!(resp2["truncated"], false);
+        assert_eq!(resp2["startLine"], 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_generated_text_attachment_cleans_empty_parent_dir_only() {
+        let dir = unique_test_dir("attachment-cleanup");
+        let attachment_dir = dir.join("att-1");
+        fs::create_dir_all(&attachment_dir).unwrap();
+        let first = attachment_dir.join("first.txt");
+        let second = attachment_dir.join("second.txt");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+
+        // Removing one file while a sibling remains keeps the parent directory.
+        remove_generated_text_attachment_at(&first).unwrap();
+        assert!(!first.exists());
+        assert!(attachment_dir.exists());
+
+        // Removing the final file removes the now-empty `<attachment_id>` directory.
+        remove_generated_text_attachment_at(&second).unwrap();
+        assert!(!second.exists());
+        assert!(!attachment_dir.exists());
+
+        // Removing an already-missing file stays idempotent.
+        remove_generated_text_attachment_at(&second).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_process_crash_breaker_stops_reload_loops_and_recovers_after_window() {
+        let mut breaker = WebProcessCrashBreaker::new(
+            MAX_WEB_PROCESS_RELOADS_IN_WINDOW,
+            WEB_PROCESS_CRASH_WINDOW,
+        );
+        let t0 = std::time::Instant::now();
+        assert!(breaker.allow_reload(t0));
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(5)));
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(10)));
+        // 4th termination within 30s trips the breaker.
+        assert!(!breaker.allow_reload(t0 + Duration::from_secs(15)));
+        assert!(!breaker.allow_reload(t0 + Duration::from_secs(29)));
+        // Once the oldest crash ages out of the 30s window, reloads resume.
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(30)));
+        assert!(!breaker.allow_reload(t0 + Duration::from_secs(31)));
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(35)));
+    }
+
+    #[test]
+    fn linux_web_process_reload_skips_api_termination_and_reloads_crashes() {
+        assert!(!should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Api
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Crashed
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::MemoryLimit
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Unknown
+        ));
+    }
+
+    #[test]
+    fn blank_web_process_reload_falls_back_to_last_trusted_or_default_url() {
+        let trusted = url::Url::parse("https://hackerai.co/c/task-123").unwrap();
+        let blank = url::Url::parse("about:blank").unwrap();
+
+        // Normal committed page uses standard reload (no fallback override).
+        assert_eq!(
+            fallback_url_for_blank_reload(Some(&trusted), Some(&trusted)),
+            None
+        );
+        // Empty or about:blank prefers last committed trusted URL.
+        assert_eq!(
+            fallback_url_for_blank_reload(Some(&blank), Some(&trusted)),
+            Some(trusted.clone())
+        );
+        assert_eq!(
+            fallback_url_for_blank_reload(None, Some(&trusted)),
+            Some(trusted)
+        );
+        // Without a prior trusted URL, falls back to the default app entry URL.
+        let default_fallback = fallback_url_for_blank_reload(Some(&blank), None)
+            .expect("expected default fallback URL");
+        assert!(
+            default_fallback.as_str().starts_with("http://localhost:3000")
+                || default_fallback.as_str().starts_with("https://hackerai.co")
+        );
+    }
+
+    #[test]
+    fn recoverable_trusted_main_url_excludes_transient_auth_and_untrusted_urls() {
+        assert!(is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/").unwrap()
+        ));
+        assert!(is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/c/task-123").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse(
+                "https://hackerai.co/desktop-callback?token=secret&desktop_state=abc"
+            )
+            .unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/desktop-login").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/callback?code=123").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/logout").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/api/auth/callback").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://evil.example/c/task-123").unwrap()
+        ));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn handle_file_remove_unlinks_dir_symlink_without_deleting_target() {
+        let dir = unique_test_dir("remove-symlink");
+        let target_dir = dir.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target_file = target_dir.join("keep.txt");
+        fs::write(&target_file, b"important").unwrap();
+        let link = dir.join("link-to-dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_dir(&target_dir, &link) {
+            // Unprivileged Windows hosts without Developer Mode lack
+            // SeCreateSymbolicLinkPrivilege (ERROR_PRIVILEGE_NOT_HELD = 1314).
+            if err.raw_os_error() == Some(1314)
+                || err.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("failed to create Windows directory symlink: {err}");
+        }
+
+        let body = serde_json::json!({ "path": link }).to_string();
+        handle_file_remove(&body).await.unwrap();
+
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(target_file.exists());
+        assert_eq!(fs::read(&target_file).unwrap(), b"important");
+
+        // Dangling directory symlinks must also unlink cleanly on both Unix and Windows.
+        let missing_target = dir.join("missing-target");
+        let dangling_link = dir.join("dangling-dir-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&missing_target, &dangling_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&missing_target, &dangling_link).unwrap();
+
+        let dangling_body = serde_json::json!({ "path": dangling_link }).to_string();
+        handle_file_remove(&dangling_body).await.unwrap();
+        assert!(fs::symlink_metadata(&dangling_link).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_pty_create_keeps_dispatching_page_when_first_poll_follows_replacement() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
+
+        type Held = Option<(
+            tauri::ipc::InvokeResolver<MockRuntime>,
+            AuthorizedPtyCreateRequest<MockRuntime>,
+        )>;
+        let scratch = unique_test_dir("pty-dispatch-race");
+        fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("runs");
+        let (port, approvals) = approve_authorizations(2);
+        let hold_next = Arc::new(AtomicBool::new(true));
+        let held: Arc<Mutex<Held>> = Arc::default();
+        let pty_manager: PtyState = Arc::new(pty::PtyManager::new());
+        let app = mock_builder()
+            .manage(pty_manager.clone())
+            .manage(StreamCommandState::default())
+            .invoke_handler({
+                let (hold_next, held) = (hold_next.clone(), held.clone());
+                move |invoke: tauri::ipc::Invoke<MockRuntime>| {
+                    if !hold_next.swap(false, Ordering::SeqCst) {
+                        return dispatch_authorized_pty_create(invoke);
+                    }
+                    let tauri::ipc::Invoke {
+                        message,
+                        resolver,
+                        acl,
+                    } = invoke;
+                    let request = AuthorizedPtyCreateRequest::from_invoke(&message, &acl).unwrap();
+                    *held.lock().unwrap() = Some((resolver, request));
+                    true
+                }
+            })
+            .build(app_context())
+            .unwrap();
+        let page =
+            tauri::WebviewUrl::External(format!("http://localhost:{port}/").parse().unwrap());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", page)
+            .build()
+            .unwrap();
+        let command = format!("printf 'ran\\n' >> '{}'", marker.display());
+        let request = |authorization: &str, session_id: &str| tauri::webview::InvokeRequest {
+            cmd: AUTHORIZED_PTY_CREATE_COMMAND.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "https://hackerai.co/".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                "authorizationId": authorization.repeat(64),
+                "message": {
+                    "type": "pty_create",
+                    "sessionId": session_id,
+                    "command": command,
+                },
+                "onData": "__CHANNEL__:1",
+            })),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+
+        let old_generation = pty_manager.generation();
+        let (responded, response) = std::sync::mpsc::channel();
+        window.clone().on_message(
+            request("a", "from-replaced-page"),
+            Box::new(move |_, _, result, _, _| {
+                let _ = responded.send(result);
+            }),
+        );
+        let (resolver, held_request) = held.lock().unwrap().take().expect("dispatched");
+        assert_eq!(held_request.generation, old_generation);
+
+        invalidate_page_generation(app.handle(), "test replacement");
+        respond_authorized_pty_create(resolver, held_request);
+        match response.recv_timeout(Duration::from_secs(30)).unwrap() {
+            tauri::ipc::InvokeResponse::Err(tauri::ipc::InvokeError(error)) => {
+                assert_eq!(error, serde_json::json!(stream_lifecycle::PAGE_REPLACED));
+            }
+            other => panic!("the replaced page's PTY create was not fenced: {other:?}"),
+        }
+        assert_eq!(approvals.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists(), "the replaced page's PTY shell ran");
+
+        let current_response = get_ipc_response(&window, request("b", "from-current-page"))
+            .expect("current page PTY create must succeed");
+        let parsed: serde_json::Value = current_response.deserialize().unwrap();
+        assert_eq!(parsed["session_id"], "from-current-page");
+        assert_eq!(approvals.load(Ordering::SeqCst), 2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if fs::read_to_string(&marker).ok().as_deref() == Some("ran\n") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "current-page PTY shell did not write marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pty_manager.stop_all();
+        let _ = fs::remove_dir_all(&scratch);
+    }
 }
 
 fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
@@ -4926,57 +6535,9 @@ fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .menu(|app| {
-            let menu = tauri::menu::Menu::default(app)?;
-            if let Some(tauri::menu::MenuItemKind::Submenu(help)) = menu.get(tauri::menu::HELP_SUBMENU_ID) {
-                help.append(&tauri::menu::MenuItem::with_id(app, "check-for-updates", "Check for Updates…", true, None::<&str>)?)?;
-            }
-            Ok(menu)
-        })
-        .on_menu_event(|app, event| {
-            if event.id().as_ref() == "check-for-updates" {
-                tauri::async_runtime::spawn(check_for_updates(app.clone(), false));
-            }
-        })
-        // `execute_authorized_stream_command` is dispatched synchronously by
-        // `with_authorized_stream_dispatch`, not generated.
-        .invoke_handler(with_authorized_stream_dispatch(tauri::generate_handler![
-            environment_identity::get_environment_id,
-            get_dev_auth_port,
-            prepare_desktop_auth_state,
-            pick_local_files,
-            save_file_with_dialog,
-            save_binary_file_with_dialog,
-            open_downloads_folder,
-            authorized_desktop_file_request,
-            probe_desktop_file_bridge,
-            get_local_file_metadata,
-            write_generated_text_attachment,
-            read_generated_text_attachment,
-            remove_generated_text_attachment,
-            read_local_file,
-            read_local_preview_file,
-            get_desktop_os_info,
-            get_command_stdin_support,
-            cancel_stream_command,
-            execute_authorized_pty_create,
-            execute_authorized_pty_input,
-            execute_authorized_pty_resize,
-            execute_authorized_pty_kill,
-            execute_pty_kill,
-            notifications::agent_notification_permission,
-            notifications::show_agent_input_notification,
-            keep_awake::get_keep_awake_enabled,
-            keep_awake::set_keep_awake_enabled
-        ]))
-        .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default()
+        // Register single-instance first so secondary launches exit immediately
+        // before initializing other plugins or heavy runtime state.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // Handle deep links passed as CLI args (Linux/Windows)
             log::info!(
@@ -4994,26 +6555,139 @@ pub fn run() {
                     }
                 }
             }
-            // Focus the main window
+            // Restore and focus the main window
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
                 let _ = window.set_focus();
             }
         }))
-        .manage(std::sync::Arc::new(std::sync::Mutex::new(pty::PtyManager::new())) as PtyState)
+        .menu(|app| {
+            let menu = tauri::menu::Menu::default(app)?;
+            if let Some(tauri::menu::MenuItemKind::Submenu(help)) = menu.get(tauri::menu::HELP_SUBMENU_ID) {
+                help.append(&tauri::menu::MenuItem::with_id(app, "check-for-updates", "Check for Updates…", true, None::<&str>)?)?;
+            }
+            Ok(menu)
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "check-for-updates" {
+                tauri::async_runtime::spawn(check_for_updates(app.clone(), false));
+            }
+        })
+        // `execute_authorized_stream_command` and `execute_authorized_pty_create`
+        // are dispatched synchronously by `with_authorized_stream_dispatch`, not generated.
+        .invoke_handler(with_authorized_stream_dispatch(tauri::generate_handler![
+            environment_identity::get_environment_id,
+            get_dev_auth_port,
+            prepare_desktop_auth_state,
+            pick_local_files,
+            save_file_with_dialog,
+            save_binary_file_with_dialog,
+            open_downloads_folder,
+            authorized_desktop_file_request,
+            probe_desktop_file_bridge,
+            get_local_file_metadata,
+            write_generated_text_attachment,
+            read_generated_text_attachment,
+            remove_generated_text_attachment,
+            read_local_file,
+            read_local_preview_file,
+            get_desktop_os_info,
+            get_desktop_window_visible,
+            get_command_stdin_support,
+            cancel_stream_command,
+            execute_authorized_pty_input,
+            execute_authorized_pty_resize,
+            execute_authorized_pty_kill,
+            execute_pty_kill,
+            notifications::agent_notification_permission,
+            notifications::show_agent_input_notification,
+            keep_awake::get_keep_awake_enabled,
+            keep_awake::set_keep_awake_enabled
+        ]))
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(std::sync::Arc::new(pty::PtyManager::new()) as PtyState)
         .manage(StreamCommandState::default())
         // Started is emitted when a main-frame document commits, not for
         // same-document route changes, so client navigation keeps its commands.
         .on_page_load(|webview, payload| {
-            if webview.label() == "main"
-                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-            {
-                invalidate_page_generation(webview.app_handle(), "main page load");
+            if webview.label() == "main" {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if is_recoverable_trusted_main_url(payload.url()) {
+                    if let Some(last_url) = webview.app_handle().try_state::<LastTrustedMainUrl>() {
+                        *last_url.0.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(payload.url().clone());
+                    }
+                }
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    invalidate_page_generation(webview.app_handle(), "main page load");
+                }
             }
         })
         .manage(PendingDesktopAuthStates(std::sync::Mutex::new(
             HashMap::new(),
         )))
-        .manage(SelectedLocalFiles(std::sync::Mutex::new(HashSet::new())))
+        .manage(SelectedLocalFiles(std::sync::Mutex::new(HashSet::new())));
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.manage(LastTrustedMainUrl(std::sync::Mutex::new(None)));
+
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let crash_breaker = std::sync::Mutex::new(WebProcessCrashBreaker::new(
+            MAX_WEB_PROCESS_RELOADS_IN_WINDOW,
+            WEB_PROCESS_CRASH_WINDOW,
+        ));
+        builder.on_web_content_process_terminate(move |webview| {
+            if webview.label() != "main" {
+                return;
+            }
+            log::warn!("Desktop macOS web content process terminated");
+            if let Some(diagnostics) = webview
+                .app_handle()
+                .try_state::<lifecycle_diagnostics::LifecycleDiagnostics>()
+            {
+                diagnostics.record_web_process_termination(
+                    lifecycle_diagnostics::WebProcessTermination::Unknown,
+                );
+            }
+            invalidate_page_generation(webview.app_handle(), "web content process termination");
+            let allow_reload = crash_breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow_reload(std::time::Instant::now());
+            if allow_reload {
+                let current_url = webview.url().ok();
+                let last_trusted = webview
+                    .app_handle()
+                    .try_state::<LastTrustedMainUrl>()
+                    .and_then(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                let recovery_result = if let Some(fallback) =
+                    fallback_url_for_blank_reload(current_url.as_ref(), last_trusted.as_ref())
+                {
+                    webview.navigate(fallback)
+                } else {
+                    webview.reload()
+                };
+                if let Err(error) = recovery_result {
+                    log::error!(
+                        "Failed to recover webview after web content process termination: {error}"
+                    );
+                }
+            } else {
+                log::error!(
+                    "Web content process terminated repeatedly (>{MAX_WEB_PROCESS_RELOADS_IN_WINDOW} times within {}s); skipping automatic reload",
+                    WEB_PROCESS_CRASH_WINDOW.as_secs()
+                );
+            }
+        })
+    };
+
+    builder
         .setup(|app| {
             // Never fails: unavailable app data degrades evidence to `unknown`.
             app.manage(lifecycle_diagnostics::LifecycleDiagnostics::start(
@@ -5024,20 +6698,25 @@ pub fn run() {
             ));
             #[cfg(target_os = "linux")]
             watch_linux_web_process(app);
+            #[cfg(target_os = "macos")]
+            macos_lifecycle::install(app);
             notifications::init(app.handle());
             #[cfg(desktop)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
 
-                // Register deep links at runtime for Linux/Windows
-                // This is required for AppImage and non-installed Windows builds
+                // Register deep links at runtime for Linux/Windows off the UI thread.
+                // This is required for AppImage and non-installed Windows builds.
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 {
-                    if let Err(e) = app.deep_link().register_all() {
-                        log::warn!("Failed to register deep links: {}", e);
-                    } else {
-                        log::info!("Deep links registered successfully");
-                    }
+                    let deep_link_handle = app.handle().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(e) = deep_link_handle.deep_link().register_all() {
+                            log::warn!("Failed to register deep links: {}", e);
+                        } else {
+                            log::info!("Deep links registered successfully");
+                        }
+                    });
                 }
 
                 let handle = app.handle().clone();
@@ -5070,28 +6749,41 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 use tauri_plugin_dialog::MessageDialogKind;
                 if let Ok(directory) = handle.path().app_data_dir() {
-                    match update_safety::Receipt::take(&directory, &handle.package_info().version.to_string()) {
-                        Ok(Some((receipt, update_safety::RestartResult::Applied))) => {
+                    let version = handle.package_info().version.to_string();
+                    let receipt_result = tokio::task::spawn_blocking(move || {
+                        update_safety::Receipt::take(&directory, &version)
+                    })
+                    .await;
+                    match receipt_result {
+                        Ok(Ok(Some((receipt, update_safety::RestartResult::Applied)))) => {
                             log::info!("Desktop update verified after restart: {}", receipt.target);
                         }
-                        Ok(Some((receipt, update_safety::RestartResult::NotApplied))) => {
-                            update_dialog(&handle, format!("The update to {} did not finish. This app is still version {}. You can try the update again.", receipt.target, receipt.from))
-                                .title("Update needs another attempt").kind(MessageDialogKind::Warning).blocking_show();
+                        Ok(Ok(Some((receipt, update_safety::RestartResult::NotApplied)))) => {
+                            let _ = show_message_dialog(
+                                update_dialog(
+                                    &handle,
+                                    format!(
+                                        "The update to {} did not finish. This app is still version {}. You can try the update again.",
+                                        receipt.target, receipt.from
+                                    ),
+                                )
+                                .title("Update needs another attempt")
+                                .kind(MessageDialogKind::Warning),
+                            )
+                            .await;
                         }
-                        Ok(_) => {},
-                        Err(_) => log::warn!("Desktop update verification unavailable; continuing startup"),
+                        Ok(Ok(_)) => {}
+                        _ => log::warn!("Desktop update verification unavailable; continuing startup"),
                     }
                 }
                 log::info!("Running update check on launch");
-                save_update_check_timestamp(&handle);
                 check_for_updates(handle.clone(), true).await;
 
                 // Then check every hour if 24h has passed (for long-running sessions)
                 loop {
                     tokio::time::sleep(Duration::from_secs(60 * 60)).await;
-                    if should_check_for_updates(&handle) {
+                    if should_check_for_updates(&handle).await {
                         log::info!("Running scheduled update check (24h interval)");
-                        save_update_check_timestamp(&handle);
                         check_for_updates(handle.clone(), true).await;
                     }
                 }

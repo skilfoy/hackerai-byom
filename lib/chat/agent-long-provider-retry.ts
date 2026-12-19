@@ -1,10 +1,15 @@
+import { isValidTokenCount } from "@/lib/token-usage";
 import { hasMeaningfulToolInput } from "@/lib/chat/tool-abort-utils";
 import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
-import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
+import {
+  getAgentContextBudget,
+  type AgentContextPolicy,
+} from "@/lib/ai/agent-context-budget";
+import { getNextPaidDeepSeekRecoveryModel } from "@/lib/chat/paid-deepseek-recovery";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import type { ToolResultCycle } from "@/lib/chat/tool-loop-observer";
@@ -138,13 +143,37 @@ const hasDurableAssistantPart = (parts: unknown[]): boolean =>
     return isCompletedToolPart(part);
   });
 
-export const getProviderOutputDiagnostics = (parts: unknown[]) => ({
-  part_count: parts.length,
-  completed_tool_count: parts.filter(isCompletedToolPart).length,
-  has_durable_output: hasDurableAssistantPart(parts),
-  has_step_boundary: parts.some((part) => getPartType(part) === "step-start"),
-  uncertain_tool_outcome: hasUncertainProviderToolOutcome(parts),
-});
+// Describe only the first blocker in message order. A missing result does
+// not establish whether the tool ran.
+const firstUncertainToolState = (parts: unknown[]) => {
+  for (const part of parts) {
+    const reason = uncertainToolReason(part);
+    if (!reason) continue;
+    if (reason === "execution_unknown") return reason;
+    switch (getPartState(part)) {
+      case "input-available":
+        return "input_available";
+      case "input-streaming":
+        return "input_streaming";
+      case "approval-requested":
+        return "approval_requested";
+      default:
+        return "other_incomplete";
+    }
+  }
+};
+
+export const getProviderOutputDiagnostics = (parts: unknown[]) => {
+  const first = firstUncertainToolState(parts);
+  return {
+    part_count: parts.length,
+    completed_tool_count: parts.filter(isCompletedToolPart).length,
+    has_durable_output: hasDurableAssistantPart(parts),
+    has_step_boundary: parts.some((part) => getPartType(part) === "step-start"),
+    uncertain_tool_outcome: first !== undefined,
+    ...(first && { first_uncertain_tool_state_v1: first }),
+  };
+};
 
 /** Shared eligibility and skip reason so telemetry cannot drift from behavior. */
 export function decideProviderRecovery(options: {
@@ -183,9 +212,6 @@ export type ProviderDisconnectContinuation = {
 export type ProviderDisconnectContinuationRejection =
   "missing_assistant" | "missing_step_boundary";
 
-const DEEPSEEK_PRO_MODEL = "model-deepseek-v4-pro-0813";
-const DEEPSEEK_PRO_RECOVERY_CHAIN = ["model-glm-5.3", "model-kimi-k3"] as const;
-
 /**
  * First recovery for a durable Max Agent run: Grok 4.6 on Amazon Bedrock
  * before DeepSeek 1017. It serves legacy xAI-direct Grok runs, since Bedrock
@@ -207,17 +233,22 @@ export const getMaxAgentFirstRecoveryModel = ({
     : undefined;
 
 /**
- * Admit a DeepSeek 1017 recovery input only within the compaction threshold
- * its own Agent budget would enforce. An unknown size cannot be admitted.
+ * Admit a recovery input only within the compaction threshold the recovery
+ * model's own Agent budget would enforce, including its transparent
+ * fallbacks. An unknown size cannot be admitted.
  */
-export const fitsDeepSeek1017RecoveryContext = ({
+export const fitsAgentRecoveryContext = ({
   requiredContextTokens,
-  agentModelContextEnabled,
+  policy,
   subscription,
+  modelId,
+  fallbackModelIds,
 }: {
   requiredContextTokens?: number;
-  agentModelContextEnabled?: boolean;
+  policy: AgentContextPolicy;
   subscription?: SubscriptionTier;
+  modelId: string;
+  fallbackModelIds?: readonly string[];
 }): boolean => {
   if (
     requiredContextTokens === undefined ||
@@ -226,46 +257,70 @@ export const fitsDeepSeek1017RecoveryContext = ({
   )
     return false;
   const budget = getAgentContextBudget({
-    enabled: agentModelContextEnabled,
+    policy,
     mode: "agent",
     subscription,
-    modelId: DEEPSEEK_1017_SLUG,
+    modelId,
+    fallbackModelIds,
   });
   return requiredContextTokens <= getSummarizationThresholdTokens(budget);
 };
 
+/** {@link fitsAgentRecoveryContext} for a Max DeepSeek 1017 recovery. */
+export const fitsDeepSeek1017RecoveryContext = ({
+  requiredContextTokens,
+  agentModelContextEnabled,
+  subscription,
+}: {
+  requiredContextTokens?: number;
+  agentModelContextEnabled?: boolean;
+  subscription?: SubscriptionTier;
+}): boolean =>
+  fitsAgentRecoveryContext({
+    requiredContextTokens,
+    policy: agentModelContextEnabled ? "expanded" : "baseline",
+    subscription,
+    modelId: DEEPSEEK_1017_SLUG,
+  });
+
 /**
- * Return the next bounded app-side recovery after a failed recovery attempt.
- * A Max Bedrock recovery can continue on DeepSeek when its context fits.
- * Existing Pro recovery remains DeepSeek Pro -> GLM -> Kimi.
+ * Return the next bounded app-side recovery after a failed recovery leg.
+ * A Max Bedrock recovery can continue on DeepSeek when its context fits, and
+ * only after the first recovery leg. A paid DeepSeek route follows the paid
+ * chain in lib/chat/paid-deepseek-recovery.ts; other routes stop.
  */
 export const getNextProviderDisconnectRetryModel = ({
-  originalModel,
   failedModel,
   completedRetryCount,
+  recoveryLeg,
   selectedModelOverride,
   agentModelContextEnabled,
   subscription,
   requiredContextTokens,
   afterPromptContextRecovery = false,
+  paidDeepSeekRecovery,
 }: {
-  originalModel: string;
   failedModel: string;
   completedRetryCount: number;
+  /** 1 for the first recovery leg after the primary stream. */
+  recoveryLeg: number;
   selectedModelOverride?: string;
   agentModelContextEnabled?: boolean;
   subscription?: SubscriptionTier;
   requiredContextTokens?: number;
   /** The failed attempt was the single Grok prompt-context recovery. */
   afterPromptContextRecovery?: boolean;
-}):
-  | (typeof DEEPSEEK_PRO_RECOVERY_CHAIN)[number]
-  | typeof DEEPSEEK_1017_MODEL_KEY
-  | undefined => {
+  /** Present only for a paid, non-Max DeepSeek route. */
+  paidDeepSeekRecovery?: Omit<
+    Parameters<typeof getNextPaidDeepSeekRecoveryModel>[0],
+    "failedModel"
+  >;
+}): string | undefined => {
   // That recovery already used the run's one DeepSeek attempt; a failure
   // there is terminal rather than the first of a disconnect chain.
   if (afterPromptContextRecovery) return undefined;
   if (selectedModelOverride === "hackerai-max") {
+    if (recoveryLeg !== 1) return undefined;
     // Only the first Bedrock or DeepSeek recovery may be followed by one more
     // attempt. Bedrock is never a later attempt, so its failure needs no count
     // (a content-filter retry records no disconnect attempt).
@@ -281,20 +336,9 @@ export const getNextProviderDisconnectRetryModel = ({
       ? DEEPSEEK_1017_MODEL_KEY
       : undefined;
   }
-  if (originalModel !== DEEPSEEK_PRO_MODEL) return undefined;
-
-  if (completedRetryCount === 0 && failedModel === DEEPSEEK_PRO_MODEL) {
-    return DEEPSEEK_PRO_RECOVERY_CHAIN[0];
-  }
-
-  if (
-    completedRetryCount === 1 &&
-    failedModel === DEEPSEEK_PRO_RECOVERY_CHAIN[0]
-  ) {
-    return DEEPSEEK_PRO_RECOVERY_CHAIN[1];
-  }
-
-  return undefined;
+  return paidDeepSeekRecovery
+    ? getNextPaidDeepSeekRecoveryModel({ failedModel, ...paidDeepSeekRecovery })
+    : undefined;
 };
 
 /**
@@ -438,8 +482,8 @@ export const prepareProviderPromptRejectionContinuation = (
 };
 
 /**
- * Ergo has its own limited Bedrock capacity. A rate limit on an Ergo step is
- * not a reason to stop the run, because its Grok fallback has separate capacity.
+ * A rate limit on an Ergo step is not a reason to stop the run, because its
+ * Grok fallback on Bedrock has separate capacity.
  */
 const isMaxErgoCapacityError = (failedModel: string, error: unknown) =>
   failedModel === MAX_ERGO_MODEL_KEY &&
@@ -743,17 +787,93 @@ export const prepareAgentFinishContinuation = (
   return { reason: "announced_next_action", messages };
 };
 
+// SDK usage on the finishing step, including hidden output. Fixed ranges
+// describe volume only, not the active provider limit or remaining budget.
+export function emptyRetryOutputBucket(
+  usage: Record<string, unknown> | undefined,
+) {
+  const tokens =
+    usage == null
+      ? undefined
+      : Object.getOwnPropertyDescriptor(usage, "outputTokens")?.value;
+  if (!isValidTokenCount(tokens)) return "unknown";
+  if (tokens === 0) return "zero";
+  if (tokens < 1_000) return "lt_1k";
+  if (tokens < 8_000) return "lt_8k";
+  if (tokens < 32_000) return "lt_32k";
+  return "gte_32k";
+}
+
+// Compare the SDK's final-step counters only. Some adapters default missing
+// reasoning to zero, so "none" means none attributed by the SDK.
+export function emptyRetryReasoningShare(
+  usage: Record<string, unknown> | undefined,
+) {
+  if (!usage) return "unknown";
+  const output = Object.getOwnPropertyDescriptor(usage, "outputTokens")?.value;
+  const details = Object.getOwnPropertyDescriptor(
+    usage,
+    "outputTokenDetails",
+  )?.value;
+  if (
+    !isValidTokenCount(output) ||
+    !output ||
+    !details ||
+    typeof details !== "object"
+  )
+    return "unknown";
+  const reasoning = Object.getOwnPropertyDescriptor(
+    details,
+    "reasoningTokens",
+  )?.value;
+  if (!isValidTokenCount(reasoning) || reasoning > output) return "unknown";
+  if (reasoning === 0) return "none";
+  return reasoning === output ? "all" : "some";
+}
+
+// A stop classified as empty can still contain tool work or hidden output.
+// Describe only the final assistant, before a synthetic error is appended.
+function emptyRetryShape(assistant: UIMessage | undefined) {
+  if (!assistant) return "no_assistant";
+  if (!assistant.parts?.length) return "no_parts";
+  let shape: "reasoning" | "blank_text" | "metadata_only" = "metadata_only";
+  for (const part of assistant.parts) {
+    const type = getPartType(part);
+    if (type?.startsWith("tool-")) return "tool";
+    if (type === "reasoning") shape = "reasoning";
+    if (type === "text" && shape === "metadata_only") shape = "blank_text";
+  }
+  return shape;
+}
+
+// Use the same uncertainty rules as the initial provider decision. Completed
+// includes tool errors and does not imply that an operation succeeded.
+function emptyRetryToolState(parts: unknown[]) {
+  return (
+    firstUncertainToolState(parts) ??
+    (parts.some(isRestartableInterruptedToolInput)
+      ? "restartable_input"
+      : "completed_only")
+  );
+}
+
 /** Prefer the bounded finish message over generic provider-empty handling. */
 export const classifyAgentRetryFinalization = ({
   messages,
   finishReason,
   finishContinuationAttempted,
   aborted,
+  onTerminalEmpty,
 }: {
   messages: UIMessage[];
   finishReason?: string;
   finishContinuationAttempted: boolean;
   aborted: boolean;
+  onTerminalEmpty?: (
+    shape: ReturnType<typeof emptyRetryShape>,
+    toolState?: ReturnType<typeof emptyRetryToolState>,
+    finalStepHasTool?: boolean,
+  ) => void;
 }): "finish_continuation_limit" | "terminal_empty" | undefined => {
   if (aborted) return undefined;
   if (
@@ -764,9 +884,33 @@ export const classifyAgentRetryFinalization = ({
   const assistant = messages.findLast(
     (message) => message.role === "assistant",
   );
-  return isTerminalEmptyAssistantResponse(assistant?.parts ?? [], finishReason)
-    ? "terminal_empty"
-    : undefined;
+  if (!isTerminalEmptyAssistantResponse(assistant?.parts ?? [], finishReason))
+    return undefined;
+  try {
+    if (onTerminalEmpty) {
+      const shape = emptyRetryShape(assistant);
+      if (shape === "tool" && assistant) {
+        const { parts } = assistant;
+        const toolState = emptyRetryToolState(parts);
+        const lastStep = parts.findLastIndex(
+          (part) => getPartType(part) === "step-start",
+        );
+        // Without a boundary we only know about the assistant as a whole.
+        if (lastStep < 0) onTerminalEmpty(shape, toolState);
+        else
+          onTerminalEmpty(
+            shape,
+            toolState,
+            parts.findLastIndex(isToolPart) > lastStep,
+          );
+      } else {
+        onTerminalEmpty(shape);
+      }
+    }
+  } catch {
+    // Observation must not change the terminal error or permit another retry.
+  }
+  return "terminal_empty";
 };
 
 /** Make the bounded second stop honest in both the live stream and saved chat. */
@@ -797,15 +941,16 @@ export const appendAgentFinishContinuationLimit = (
   writer.write({ type: "text-end", id: textId });
 };
 
+const uncertainToolReason = (part: unknown) => {
+  if (!isToolPart(part)) return;
+  if (hasUnknownExecutionOutcome(part)) return "execution_unknown";
+  if (!isCompletedToolPart(part) && !isRestartableInterruptedToolInput(part))
+    return "incomplete";
+};
+
 /** Unknown tool outcomes require review before automatic provider recovery. */
 export const hasUncertainProviderToolOutcome = (parts: unknown[]): boolean =>
-  parts.some(
-    (part) =>
-      isToolPart(part) &&
-      (hasUnknownExecutionOutcome(part) ||
-        (!isCompletedToolPart(part) &&
-          !isRestartableInterruptedToolInput(part))),
-  );
+  parts.some(uncertainToolReason);
 
 export const PROVIDER_EMPTY_RESPONSE_MESSAGE =
   "The model finished without a usable answer. Any completed tool results remain in this chat, but I could not safely finish the response. Continue this chat to review the work before repeating any action.";
@@ -818,12 +963,26 @@ export const appendProviderEmptyResponseFailure = (
   messageId: string,
   writer: UIMessageStreamWriter,
 ): void => {
+  appendAgentInterruption(messages, messageId, writer, {
+    text: PROVIDER_EMPTY_RESPONSE_MESSAGE,
+    kind: "provider-empty",
+  });
+};
+
+export const appendAgentInterruption = (
+  messages: UIMessage[],
+  messageId: string,
+  writer: UIMessageStreamWriter,
+  { text, kind }: { text: string; kind: "provider-empty" | "budget" },
+): void => {
   const assistant = messages.findLast(
-    (message) => message.role === "assistant",
+    (message) =>
+      message.role === "assistant" &&
+      (kind === "provider-empty" || message.id === messageId),
   );
   const failurePart = {
     type: "text" as const,
-    text: PROVIDER_EMPTY_RESPONSE_MESSAGE,
+    text,
     state: "done" as const,
   };
   if (assistant) {
@@ -848,7 +1007,7 @@ export const appendProviderEmptyResponseFailure = (
   } else {
     messages.push({ id: messageId, role: "assistant", parts: [failurePart] });
   }
-  const textId = `provider-empty-${messageId}`;
+  const textId = `${kind}-${messageId}`;
   writer.write({ type: "text-start", id: textId });
   writer.write({ type: "text-delta", id: textId, delta: failurePart.text });
   writer.write({ type: "text-end", id: textId });

@@ -15,6 +15,7 @@ import {
 import {
   CloudAcquisitionBudgetExhaustedError,
   CloudAcquisitionTimeoutError,
+  classifyPermanentCloudFailure,
   isCloudAcquisitionBudgetSpent,
   parseCloudAcquisitionStage,
   type CloudAcquisitionStage,
@@ -49,13 +50,21 @@ import {
 import {
   hasUnknownExecutionOutcome,
   isDesktopStopUnconfirmed,
+  isWindowsPathConversionError,
+  isWindowsProjectFolderError,
   markDesktopStopUnconfirmed,
+  markWindowsPathConversionError,
+  markWindowsProjectFolderError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
 
 import { createHash, randomUUID } from "node:crypto";
 import { UIMessage } from "ai";
 import type { SandboxPreference, SandboxReadinessFailureReason } from "@/types";
 import { validateDownloadUrl } from "@/lib/ai/tools/utils/path-validation";
+import {
+  classifyE2BTimeoutOwnMessage,
+  type E2BTimeoutOrigin,
+} from "@/lib/ai/tools/utils/e2b-timeout-message";
 import { classifySandboxReadinessFailureSignal } from "@/lib/ai/tools/utils/sandbox-readiness-failure";
 import {
   getSandboxLogFields,
@@ -63,6 +72,7 @@ import {
 } from "@/lib/ai/tools/utils/sandbox-types";
 import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert";
 import { phLogger } from "@/lib/posthog/server";
+import type { LocalDesktopAttachmentTag } from "./local-desktop-attachment-overlay";
 
 export type SandboxFile = {
   localPath: string;
@@ -181,6 +191,13 @@ type SandboxUploadFailureDetail = {
   sandboxProvider?: "e2b";
   errorName?: string;
   acquisitionStage?: CloudAcquisitionStage;
+  /** Retrying cannot connect this workspace; it needs the recovery flow. */
+  workspaceRecoveryRequired?: true;
+  windowsProjectFolderHint?: true;
+  windowsPathConversionHint?: true;
+  /** User guidance only: E2B could not open the null device to start the
+   * readiness probe, so retrying the same workspace does not help. */
+  readinessStartNullDeviceMissing?: true;
   errorCode?: string;
   errorHttpStatus?: number;
   errorRequestId?: string;
@@ -328,20 +345,94 @@ const classifySandboxUploadReadinessFailure = (
 ): SandboxReadinessFailureReason =>
   classifySandboxReadinessFailureSignal(error) ?? "unknown";
 
+const PROCESS_START_OPEN_SEPARATOR = ": open ";
+const PROCESS_START_MISSING_SUFFIX = ": no such file or directory";
+
+const isProcessStartMissingPathMessage = (message: string): boolean =>
+  message.startsWith("[invalid_argument] error starting process ") &&
+  message.includes(PROCESS_START_OPEN_SEPARATOR) &&
+  message.endsWith(PROCESS_START_MISSING_SUFFIX) &&
+  !/[\r\n]/.test(message);
+
 // Diagnostic only: acquisition/retry policy keeps the shared classification.
 const classifySandboxUploadReadinessProbeFailure = (
   error: unknown,
 ): SandboxUploadReadinessProbeReason => {
   const reason = classifySandboxUploadReadinessFailure(error);
   if (reason !== "unknown") return reason;
-  const message = errorMessage(error);
-  return message.startsWith("[invalid_argument] error starting process ") &&
-    message.includes(": open ") &&
-    message.endsWith(": no such file or directory") &&
-    !/[\r\n]/.test(message)
+  return isProcessStartMissingPathMessage(errorMessage(error))
     ? "process_start_missing_path"
     : "unknown";
 };
+
+/** Which operand the E2B start rejection could not open. Callers pass only
+ * the object the adapter recorded as the SDK's `start` rejection; like
+ * classifyE2BReadinessStartError, identity is the SDK's own name, since loading
+ * the SDK here is not needed. Only the error's own one-line message is read;
+ * the path and message never leave this function, and anything ambiguous,
+ * wrapped or foreign is omitted rather than guessed. */
+function classifyE2BReadinessMissingPath(
+  error: unknown,
+): "dev_null" | "other_path" | undefined {
+  try {
+    if (
+      !(error instanceof Error) ||
+      Object.getOwnPropertyDescriptor(error, "name")?.value !==
+        "InvalidArgumentError"
+    )
+      return;
+    const message = Object.getOwnPropertyDescriptor(error, "message")?.value;
+    if (
+      typeof message !== "string" ||
+      !isProcessStartMissingPathMessage(message) ||
+      /[\u0000-\u001f\u007f]/.test(message)
+    )
+      return;
+
+    const openSeparatorAt = message.indexOf(PROCESS_START_OPEN_SEPARATOR);
+    const operandStart = openSeparatorAt + PROCESS_START_OPEN_SEPARATOR.length;
+    // Another separator or suffix can come from the embedded command text.
+    if (
+      message.indexOf(PROCESS_START_OPEN_SEPARATOR, operandStart) !== -1 ||
+      message.indexOf(PROCESS_START_MISSING_SUFFIX) !==
+        message.lastIndexOf(PROCESS_START_MISSING_SUFFIX)
+    )
+      return;
+
+    const operand = message.slice(
+      operandStart,
+      -PROCESS_START_MISSING_SUFFIX.length,
+    );
+    if (!operand || operand.trim() !== operand) return;
+    return operand === "/dev/null" ? "dev_null" : "other_path";
+  } catch {
+    return;
+  }
+}
+
+/** Which pinned-SDK TimeoutError text ends the E2B start rejection. Callers
+ * pass only the object the adapter recorded as the SDK's `start` timeout. The
+ * SDK is not loaded here, so identity is the shape its TimeoutError
+ * constructor gives: an Error with its own `name` and base-class `statusCode`
+ * fields and no `cause`. Wrappers and foreign errors are omitted; unsupported
+ * text is unclassified. No getter is called and no text is returned. */
+function classifyE2BReadinessStartTimeoutOrigin(
+  error: unknown,
+): E2BTimeoutOrigin | undefined {
+  try {
+    if (
+      !(error instanceof Error) ||
+      Object.getOwnPropertyDescriptor(error, "name")?.value !==
+        "TimeoutError" ||
+      !Object.prototype.hasOwnProperty.call(error, "statusCode") ||
+      Object.prototype.hasOwnProperty.call(error, "cause")
+    )
+      return;
+  } catch {
+    return;
+  }
+  return classifyE2BTimeoutOwnMessage(error);
+}
 
 /** E2B maps envd RPC errors to these own names before rejecting the command. */
 function classifyE2BReadinessStartError(error: unknown) {
@@ -799,6 +890,11 @@ const replaceAllPathOccurrences = (
     value,
   );
 
+export const rewriteSandboxFilePathsInText = (
+  text: string,
+  rewrites: SandboxFilePathRewrite[],
+): string => replaceAllPathOccurrences(text, rewrites);
+
 export const rewriteSandboxFilePathsInMessages = <T extends { parts?: any[] }>(
   messages: T[],
   rewrites: SandboxFilePathRewrite[],
@@ -918,7 +1014,12 @@ export const recoverProviderVisibleImagesAfterSandboxUploadFailure = (
 export const prepareLocalDesktopAttachmentsForTrigger = (
   messages: UIMessage[],
   uploadBasePath: string = getUploadBasePath("desktop"),
-): { messages: UIMessage[]; sandboxFiles: SandboxFile[] } => {
+): {
+  messages: UIMessage[];
+  sandboxFiles: SandboxFile[];
+  /** The tag text appended to each user message, for a compact transfer. */
+  attachmentTags: LocalDesktopAttachmentTag[];
+} => {
   const clonedMessages =
     typeof structuredClone === "function"
       ? structuredClone(messages)
@@ -927,6 +1028,7 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     clonedMessages,
   ) as UIMessage[];
   const sandboxFiles: SandboxFile[] = [];
+  const attachmentTags: LocalDesktopAttachmentTag[] = [];
   const lastUserIdx = getLastUserMessageIndex(messages);
   const queuedPaths = new Set<string>();
 
@@ -934,14 +1036,13 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     if (message.role !== "user" || !message.parts) return;
 
     const tags: string[] = [];
+    const fileIndexes: number[] = [];
+    let desktopFileIndex = 0;
     (message.parts as any[]).forEach((part) => {
-      if (
-        part?.type !== "file" ||
-        part.storage !== "local-desktop" ||
-        !part.localPath
-      ) {
-        return;
-      }
+      if (part?.type !== "file" || part.storage !== "local-desktop") return;
+      const fileIndex = desktopFileIndex++;
+      if (!part.localPath) return;
+      fileIndexes.push(fileIndex);
       const sanitizedName = sanitizeFilenameForTerminal(
         part.name || part.filename || "file",
       );
@@ -976,9 +1077,16 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     });
 
     if (tags.length > 0) {
+      const text = tags.join("\n");
       (preparedMessages[messageIndex].parts as any[]).push({
         type: "text",
-        text: tags.join("\n"),
+        text,
+      });
+      attachmentTags.push({
+        messageId: message.id,
+        text,
+        fileIndexes,
+        requestedThisRun: messageIndex === lastUserIdx,
       });
     }
   });
@@ -989,7 +1097,7 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
       JSON.stringify(preparedMessages).includes("localPath"),
   });
 
-  return { messages: preparedMessages, sandboxFiles };
+  return { messages: preparedMessages, sandboxFiles, attachmentTags };
 };
 
 type ObservedCurlFailure = Parameters<
@@ -1313,6 +1421,110 @@ const resolveWritableUploadFallbackPath = async (
   return fallbackPath ? fallbackPath : null;
 };
 
+type FallbackWriteProbeResult =
+  | "writable"
+  | "permission_denied"
+  | "disk_full"
+  | "quota_exceeded"
+  | "read_only"
+  | "other_error";
+// Closed values only; never the probe's errno, ids, modes or sizes.
+const FALLBACK_WRITE_PROBE_RESULTS: ReadonlySet<unknown> = new Set([
+  "writable",
+  "permission_denied",
+  "disk_full",
+  "quota_exceeded",
+  "read_only",
+  "other_error",
+] satisfies FallbackWriteProbeResult[]);
+type FallbackWriteProbeFields = {
+  fallback_write_probe_version: 1;
+  fallback_write_probe_state:
+    "returned" | "parent_unconfirmed" | "unavailable" | "budget_exhausted";
+  fallback_write_probe_result?: FallbackWriteProbeResult;
+};
+const FALLBACK_WRITE_PROBE_WAIT_MS = 5_000;
+
+/**
+ * On the generic E2B route, downloadFileToSandbox records a result context only
+ * for its own observed curl exit, so this proves curl reported its local write
+ * failure and exited rather than relying on message text.
+ */
+const isObservedCloudCurlWriteFailure = (error: unknown): boolean => {
+  try {
+    const context = getAttachmentDownloadFailureContext(error);
+    return (
+      context?.attachment_download_route === "generic_command" &&
+      context.attachment_download_diagnostic_version === 1 &&
+      context.attachment_download_platform === "unknown" &&
+      context.attachment_download_shell === "bash" &&
+      context.attachment_download_http_client === "curl" &&
+      context.attachment_download_exit_code === 23 &&
+      !hasUnknownExecutionOutcome(error)
+    );
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Probe the exact reserved fallback path once, as the transfer's own user,
+ * from the shared per-attempt cap. Stop and the deadline also signal the
+ * adapter to clean up an owned probe, including when its PID arrives late.
+ */
+const probeCloudFallbackWrite = async (
+  sandbox: any,
+  fallbackPath: string,
+  signal: AbortSignal | undefined,
+  probeBudget: { remaining: number },
+): Promise<FallbackWriteProbeFields> => {
+  const state = (
+    fallback_write_probe_state: FallbackWriteProbeFields["fallback_write_probe_state"],
+  ): FallbackWriteProbeFields => ({
+    fallback_write_probe_version: 1,
+    fallback_write_probe_state,
+  });
+  if (probeBudget.remaining <= 0) return state("budget_exhausted");
+  probeBudget.remaining--;
+  const deadline = new AbortController();
+  const probeSignal = signal
+    ? AbortSignal.any([signal, deadline.signal])
+    : deadline.signal;
+  const stopped = Promise.withResolvers<undefined>();
+  const onAbort = () => stopped.resolve(undefined);
+  const timer = setTimeout(
+    () => deadline.abort(),
+    FALLBACK_WRITE_PROBE_WAIT_MS,
+  );
+  probeSignal.addEventListener("abort", onAbort, { once: true });
+  try {
+    probeSignal.throwIfAborted();
+    // The attachment can settle while the adapter waits for a late process
+    // receipt or cleanup. An expired measurement cannot emit a late result.
+    const diagnostics = await Promise.race([
+      probeSandboxUploadWrite(sandbox, fallbackPath, probeSignal),
+      stopped.promise,
+    ]);
+    if (probeSignal.aborted || diagnostics?.probe_status !== "ok")
+      return state("unavailable");
+    const result = diagnostics.write_probe_result;
+    if (!FALLBACK_WRITE_PROBE_RESULTS.has(result)) return state("unavailable");
+    // A missing reserved directory makes the probe write in an ancestor.
+    if (diagnostics.probe_directory_is_parent !== true)
+      return state("parent_unconfirmed");
+    return {
+      ...state("returned"),
+      fallback_write_probe_result: result as FallbackWriteProbeResult,
+    };
+  } catch {
+    // A diagnostic rejection cannot replace the transfer failure.
+    return state("unavailable");
+  } finally {
+    clearTimeout(timer);
+    probeSignal.removeEventListener("abort", onAbort);
+  }
+};
+
 const stageSandboxFile = async (
   sandbox: any,
   file: SandboxFile,
@@ -1359,6 +1571,7 @@ const stageSandboxFile = async (
     const recordOutcome = (
       outcome: "retrying" | "recovered" | "failed" | "unavailable",
       finalError?: unknown,
+      fallbackWriteProbe?: FallbackWriteProbeFields,
     ) => {
       const fields = {
         ...sandboxFields,
@@ -1381,6 +1594,7 @@ const stageSandboxFile = async (
             value,
           ]),
         ),
+        ...fallbackWriteProbe,
       };
       logSandboxUploadEvent(
         "sandbox_attachment_staging_fallback",
@@ -1468,7 +1682,18 @@ const stageSandboxFile = async (
       }
     } catch (fallbackError) {
       throwIfAttachmentAborted(signal, fallbackError);
-      recordOutcome("failed", fallbackError);
+      const fallbackWriteProbe =
+        reserveFallbackPath === reserveCloudUploadFallbackPath &&
+        isObservedCloudCurlWriteFailure(fallbackError) &&
+        !hasUnknownExecutionOutcome(transferError)
+          ? await probeCloudFallbackWrite(
+              sandbox,
+              fallbackPath,
+              signal,
+              probeBudget,
+            )
+          : undefined;
+      recordOutcome("failed", fallbackError, fallbackWriteProbe);
       const originalMessage =
         transferError instanceof Error
           ? transferError.message
@@ -1494,6 +1719,10 @@ const stageSandboxFile = async (
       // Final attempt only: the first transfer's cause never carries over.
       if (isDesktopStopUnconfirmed(fallbackError))
         markDesktopStopUnconfirmed(combinedError);
+      if (isWindowsPathConversionError(fallbackError))
+        markWindowsPathConversionError(combinedError);
+      if (isWindowsProjectFolderError(fallbackError))
+        markWindowsProjectFolderError(combinedError);
       if (file.kind === "localPath") {
         // Final attempt only: a thrown retry has no returned-copy context.
         copyLocalCopyFailureContext(fallbackError, combinedError);
@@ -1630,9 +1859,19 @@ const summarizeSandboxUploadFailure = (
       errorName,
     }),
     ...(acquisitionStage && { acquisitionStage }),
+    // A blocked later acquisition carries the original failure as its cause.
+    ...(phase === "acquisition" &&
+      classifyPermanentCloudFailure(acquisitionError) ===
+        "workspace_recovery_required" && {
+        workspaceRecoveryRequired: true as const,
+      }),
   };
 
+  if (phase === "transfer" && isWindowsPathConversionError(error))
+    summary.windowsPathConversionHint = true;
   if (file.kind === "url") {
+    if (phase === "transfer" && isWindowsProjectFolderError(error))
+      summary.windowsProjectFolderHint = true;
     summary.urlLength = file.url.length;
     summary.protocol = file.url.split("://")[0];
   }
@@ -1709,6 +1948,31 @@ const uploadSandboxFilesOnce = async (
   options?: UploadSandboxFilesOptions,
   stagingAttempt: "initial" | "reconnect_retry" = "initial",
 ): Promise<SandboxUploadResult> => {
+  // Unconfirmed cleanup must escape before normal staging diagnostics or
+  // retries. Only the Cloud adapter records a cancellation receipt. For a
+  // concurrent batch report the one error we propagate, once.
+  const reportCleanup = (error: unknown, phase: "readiness" | "transfer") => {
+    const receipt = getAttachmentCommandFailureContext(error);
+    const outcome = receipt?.attachment_command_cleanup_outcome;
+    if (
+      receipt?.attachment_command_stage !== "cancel" ||
+      (outcome !== "failed" && outcome !== "invalid_receipt")
+    )
+      return;
+    logSandboxUploadEvent(
+      "sandbox_attachment_cleanup_unconfirmed",
+      sandbox,
+      options,
+      {
+        staging_attempt: stagingAttempt,
+        cleanup_phase: phase,
+        attachment_command_cleanup_outcome: outcome,
+        cancellation_requested: options?.signal?.aborted === true,
+      },
+      "warn",
+    );
+  };
+
   // Concurrent attachments share a cap; diagnostics must not amplify a failure.
   const probeBudget = { remaining: 3 };
   let readinessFailure: unknown;
@@ -1716,6 +1980,8 @@ const uploadSandboxFilesOnce = async (
   try {
     await checkAttachmentReadiness(sandbox, options?.signal);
   } catch (error) {
+    if (error instanceof AttachmentCommandCleanupError)
+      reportCleanup(error, "readiness");
     throwIfAttachmentAborted(options?.signal, error);
     readinessFailure = error;
     readinessFailed = true;
@@ -1743,7 +2009,10 @@ const uploadSandboxFilesOnce = async (
       result.status === "rejected" &&
       result.reason instanceof AttachmentCommandCleanupError,
   );
-  if (cleanupFailure?.status === "rejected") throw cleanupFailure.reason;
+  if (cleanupFailure?.status === "rejected") {
+    reportCleanup(cleanupFailure.reason, "transfer");
+    throw cleanupFailure.reason;
+  }
   options?.signal?.throwIfAborted();
   // The caller's budget ends this admission; it is not a per-file failure to
   // report, fall back from or retry after reconnecting.
@@ -1799,6 +2068,30 @@ const uploadSandboxFilesOnce = async (
               classifyE2BReadinessStartError(readinessFailure),
           }
         : {};
+    const readinessMissingPath =
+      readinessFailed &&
+      primaryFailure.readinessProbeReason === "process_start_missing_path" &&
+      primaryFailure.sandboxProvider === "e2b" &&
+      commandFailure?.attachment_command_stage === "start" &&
+      commandFailure.attachment_command_error_kind === "other"
+        ? classifyE2BReadinessMissingPath(readinessFailure)
+        : undefined;
+    if (
+      readinessMissingPath === "dev_null" &&
+      commandFailure?.attachment_command_handle_acquired === false
+    )
+      primaryFailure.readinessStartNullDeviceMissing = true;
+    // Only the readiness probe's own SDK start timeout: no PID, so no exit.
+    const readinessStartTimeoutOrigin =
+      readinessFailed &&
+      primaryFailure.readinessProbeReason === "operation_timeout" &&
+      primaryFailure.sandboxProvider === "e2b" &&
+      commandFailure?.attachment_command_stage === "start" &&
+      commandFailure.attachment_command_handle_acquired === false &&
+      commandFailure.attachment_command_error_kind === "timeout" &&
+      commandFailure.attachment_command_exit_observed === undefined
+        ? classifyE2BReadinessStartTimeoutOrigin(readinessFailure)
+        : undefined;
     logSandboxUploadEvent(
       "sandbox_attachment_failure_diagnostics",
       sandbox,
@@ -1813,6 +2106,12 @@ const uploadSandboxFilesOnce = async (
           primaryFailure.localCopyFailureReason ?? null,
         readiness_probe_reason: primaryFailure.readinessProbeReason ?? null,
         ...readinessStartDiagnostics,
+        ...(readinessMissingPath && {
+          e2b_readiness_missing_path_v1: readinessMissingPath,
+        }),
+        ...(readinessStartTimeoutOrigin && {
+          e2b_readiness_start_timeout_origin_v1: readinessStartTimeoutOrigin,
+        }),
         ...primaryFailure.commandFailureContext,
         ...primaryFailure.downloadFailureContext,
         ...primaryFailure.localCopyFailureContext,
@@ -2030,6 +2329,12 @@ export const getSandboxUploadUserMessage = (
   }
 
   const primaryFailure = result.failureDetails?.[0];
+  if (primaryFailure?.windowsProjectFolderHint) {
+    return "Windows could not start the attachment command. In HackerAI Desktop, check that the linked project folder is available on this computer, then try again.";
+  }
+  if (primaryFailure?.windowsPathConversionHint) {
+    return "HackerAI Desktop could not convert the Windows attachment path. Check that Git Bash can run /usr/bin/cygpath, then try again.";
+  }
   const downloadFailure = primaryFailure?.downloadFailureContext;
   if (
     primaryFailure?.kind === "url" &&
@@ -2040,6 +2345,9 @@ export const getSandboxUploadUserMessage = (
   ) {
     return "The local connector could not start the attachment command. Check that its shell is installed, restart the connector from an existing folder, and try the attachment again.";
   }
+  // No file claim here: the same state covers a pinned workspace that is gone.
+  if (primaryFailure?.workspaceRecoveryRequired)
+    return "Your cloud workspace needs recovery before attachments can be prepared, and trying again will not help. Use the workspace recovery prompt if one is shown, or contact HackerAI support.";
   // Only a few E2B URL failures can probe disk space. Another file in the
   // same batch can confirm disk exhaustion even when the first write could not.
   const reason =
@@ -2096,6 +2404,8 @@ export const getSandboxUploadUserMessage = (
     case "attachment_write_failed":
       return "The computer could not save the attachment. Check available disk space and filesystem permissions, then try again.";
     default: {
+      if (primaryFailure?.readinessStartNullDeviceMissing)
+        return "Your Cloud workspace couldn’t start the attachment check. Contact HackerAI support and include the chat link.";
       if (
         result.failureDetails?.[0]?.phase === "acquisition" &&
         result.failureDetails[0].sandboxReadinessReason === "connection_error"

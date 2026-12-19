@@ -1,6 +1,14 @@
-import { getLocalFileRequestFailure } from "./local-sandbox-errors";
+import { parseDesktopFileFailure } from "@/lib/centrifugo/desktop-file-errors";
+import { IncompleteFileWriteError } from "./incomplete-file-write";
 import {
+  getLocalFileRequestFailure,
+  LocalFileRequestError,
+} from "./local-sandbox-errors";
+import {
+  checkpointCloudErrorContext,
+  checkpointFailureOrigin,
   classifyPersistenceFailure as classifyTerminalOutputPersistenceFailure,
+  isDesktopTerminalWriteBlocked,
   persistenceCommandError,
   PersistenceError,
   type PersistenceFailureCategory as TerminalOutputPersistenceFailureCategory,
@@ -21,6 +29,7 @@ import {
   usesOwnerOnlyPosixFileTransport,
   writeOwnerOnlyPosixFile,
 } from "./owner-only-posix-file";
+import { writeE2BTextFile } from "./e2b-file-transfer";
 
 export const MAX_SAVED_TERMINAL_OUTPUT_FILES = 10;
 const PERSISTENCE_RETRY_DELAY_MS = 250;
@@ -99,6 +108,71 @@ const getClientFields = (sandbox: AnySandbox) => {
 type TimeoutVerification =
   "matched_size" | "size_mismatch" | "probe_failed" | "unavailable";
 
+// E2B rejects on nonzero exit. Resolved failures already have a
+// PersistenceError with an exit code. Keep both paths' retry decisions intact.
+function directoryFailureContext(error: unknown) {
+  if (error instanceof PersistenceError) return;
+  try {
+    if (error && typeof error === "object") {
+      const name = Object.getOwnPropertyDescriptor(error, "name")?.value;
+      if (name === "CommandExitError") {
+        // The SDK exposes stderr via a getter over its own result object.
+        const result = Object.getOwnPropertyDescriptor(error, "result")?.value;
+        const stderr =
+          result && typeof result === "object"
+            ? Object.getOwnPropertyDescriptor(result, "stderr")?.value
+            : undefined;
+        return {
+          directory_error_kind_v1: "command_exit",
+          ...(typeof stderr === "string" && {
+            directory_exit_category_v1:
+              classifyTerminalOutputPersistenceFailure(stderr),
+          }),
+        };
+      }
+      if (name === "SandboxNotRunningError")
+        return { directory_error_kind_v1: "sandbox_not_running" };
+      if (name === "SandboxUnreachableError")
+        return { directory_error_kind_v1: "sandbox_unreachable" };
+    }
+    const context = checkpointCloudErrorContext(error);
+    return {
+      directory_error_kind_v1:
+        context.cloud_type_error_signal ?? context.cloud_error_kind,
+    };
+  } catch {
+    return { directory_error_kind_v1: "unreadable_error" };
+  }
+}
+
+// A chunked write wraps the relay error once. Its cause can explain the
+// failure, but cannot tell us how much of the file reached disk.
+function desktopWriteFailureContext(error: unknown) {
+  try {
+    const chunked = error instanceof IncompleteFileWriteError;
+    let source = error;
+    if (chunked) {
+      const cause = Object.getOwnPropertyDescriptor(error, "cause");
+      if (!cause || !("value" in cause)) return;
+      source = cause.value;
+    }
+    const fileFailure =
+      source instanceof LocalFileRequestError &&
+      source.failure === "native_error"
+        ? parseDesktopFileFailure(source.fileFailure)
+        : undefined;
+    return {
+      desktop_output_chunked_v1: chunked,
+      desktop_output_write_origin_v1: checkpointFailureOrigin(source),
+      ...(fileFailure && { desktop_output_file_failure_v1: fileFailure }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+type CloudSaveFailure = "directory_permission" | "no_space";
+
 const emitPersistenceFailure = (args: {
   sandbox: AnySandbox;
   error?: unknown;
@@ -112,7 +186,14 @@ const emitPersistenceFailure = (args: {
     "retried" | "verified_after_timeout" | "skipped_timeout" | "not_retryable";
   telemetry?: TerminalOutputPersistenceTelemetry;
   failureStage?: "ensure_directory" | "write_output";
-}): void => {
+  desktopStopUnconfirmed?: true;
+}): CloudSaveFailure | undefined => {
+  const cloudContext =
+    args.provider === "e2b" &&
+    args.failureStage === "write_output" &&
+    args.failureCategory === "unknown"
+      ? checkpointCloudErrorContext(args.error)
+      : undefined;
   const fields = {
     ...getPersistenceSandboxFields(args.provider),
     ...getClientFields(args.sandbox),
@@ -128,9 +209,26 @@ const emitPersistenceFailure = (args: {
     provider: args.provider,
     attempt_count: args.attemptCount,
     result: args.result,
-    failure_category: args.failureCategory,
+    // The SDK can signal a full disk without ENOSPC in the message. Refine
+    // reporting only, keeping the original SDK fields and retry decision.
+    failure_category:
+      cloudContext?.cloud_error_kind === "no_space"
+        ? "no_space"
+        : args.failureCategory,
     failure_stage: args.failureStage,
+    ...cloudContext,
+    ...(args.provider === "desktop" &&
+      args.result === "failed" &&
+      args.retryDecision === "retried" &&
+      args.failureStage === "write_output" &&
+      args.failureCategory === "unknown" &&
+      desktopWriteFailureContext(args.error)),
+    ...(args.provider === "e2b" &&
+      args.failureStage === "ensure_directory" &&
+      args.failureCategory === "unknown" &&
+      directoryFailureContext(args.error)),
     retry_decision: args.retryDecision,
+    ...(args.desktopStopUnconfirmed && { desktop_stop_unconfirmed: true }),
     service: args.telemetry?.service ?? "unknown",
     environment: args.telemetry?.environment ?? "unknown",
     request_id: args.telemetry?.requestId ?? null,
@@ -154,6 +252,16 @@ const emitPersistenceFailure = (args: {
     ...(args.telemetry?.userId && { userId: args.telemetry.userId }),
     ...fields,
   });
+
+  // Only return the closed distinctions we can explain without exposing stderr.
+  if (args.provider !== "e2b" || args.result !== "failed") return;
+  if (
+    args.failureStage === "write_output" &&
+    fields.failure_category === "no_space"
+  )
+    return "no_space";
+  if (fields.directory_exit_category_v1 === "permission")
+    return "directory_permission";
 };
 
 /** Builds a stable, non-identifying output directory for one chat scope. */
@@ -212,6 +320,16 @@ export async function saveFullOutputToFile(
   scopeId?: string,
   telemetry?: TerminalOutputPersistenceTelemetry,
 ): Promise<string | null> {
+  return (await persistFullOutput(sandbox, fullOutput, scopeId, telemetry))
+    .path;
+}
+
+async function persistFullOutput(
+  sandbox: AnySandbox,
+  fullOutput: string,
+  scopeId?: string,
+  telemetry?: TerminalOutputPersistenceTelemetry,
+): Promise<{ path: string | null; failure?: CloudSaveFailure }> {
   const provider = getPersistenceProvider(sandbox);
   const now = new Date();
   const timestamp = now
@@ -244,7 +362,7 @@ export async function saveFullOutputToFile(
           );
       }
       failureStage = "write_output";
-      await sandbox.files.write(filePath, fullOutput);
+      await writeE2BTextFile(sandbox, filePath, fullOutput);
     }
 
     try {
@@ -284,7 +402,7 @@ export async function saveFullOutputToFile(
       request_id: telemetry?.requestId ?? null,
       trigger_run_id: telemetry?.triggerRunId ?? null,
     });
-    return savedPath;
+    return { path: savedPath };
   } catch (firstError) {
     const firstStage = failureStage;
     const firstCategory = classifyTerminalOutputPersistenceFailure(firstError);
@@ -312,7 +430,7 @@ export async function saveFullOutputToFile(
               failureStage: firstStage,
               telemetry,
             });
-            return filePath;
+            return { path: filePath };
           }
         } catch (error) {
           timeoutVerification = "probe_failed";
@@ -332,11 +450,18 @@ export async function saveFullOutputToFile(
           failureStage: firstStage,
           telemetry,
         });
-        return null;
+        return { path: null };
       }
     }
-    if (!canRetryPersistenceFailure(provider, firstCategory)) {
-      emitPersistenceFailure({
+    // The native process blocks further streamed commands after this receipt.
+    // Retrying the same save would repeat the blocked setup command.
+    const stopUnconfirmed =
+      provider === "desktop" && isDesktopTerminalWriteBlocked(firstError);
+    if (
+      stopUnconfirmed ||
+      !canRetryPersistenceFailure(provider, firstCategory)
+    ) {
+      const failure = emitPersistenceFailure({
         sandbox,
         error: firstError,
         timeoutVerification:
@@ -351,8 +476,9 @@ export async function saveFullOutputToFile(
           firstCategory === "timeout" ? "skipped_timeout" : "not_retryable",
         telemetry,
         failureStage: firstStage,
+        ...(stopUnconfirmed && { desktopStopUnconfirmed: true }),
       });
-      return null;
+      return { path: null, failure };
     }
 
     await new Promise((resolve) =>
@@ -372,7 +498,7 @@ export async function saveFullOutputToFile(
         telemetry,
         failureStage: firstStage,
       });
-      return savedPath;
+      return { path: savedPath };
     } catch (retryError) {
       emitPersistenceFailure({
         sandbox,
@@ -385,10 +511,17 @@ export async function saveFullOutputToFile(
         telemetry,
         failureStage,
       });
-      return null;
+      return { path: null };
     }
   }
 }
+
+const CLOUD_SAVE_GUIDANCE: Record<CloudSaveFailure, string> = {
+  directory_permission:
+    "\n[Cloud workspace permissions blocked creation of the output folder. Tell the user. Do not change permissions or ownership to work around this.]",
+  no_space:
+    "\n[The Cloud workspace is out of storage space. Tell the user before attempting more writes. Do not delete files without their permission.]",
+};
 
 /**
  * If the terminal handler's output was truncated, saves the full output to a file
@@ -413,7 +546,7 @@ export async function saveTruncatedOutput(opts: {
   }
 
   const fullOutput = handler.getFullOutput();
-  const savedPath = await saveFullOutputToFile(
+  const { path: savedPath, failure } = await persistFullOutput(
     sandbox,
     fullOutput,
     scopeId,
@@ -432,7 +565,9 @@ export async function saveTruncatedOutput(opts: {
           ? "\n[Desktop file access is unavailable. Ask the user to restart or update the Desktop app and reconnect this computer. Do not work around the private-storage guard.]"
           : "\n[The local client has not enabled private artifact storage. Ask the user to reconnect an up-to-date local client; if it persists, check the local client's private-storage startup error. Do not bypass the ownership checks.]"
       : "";
-    const message = FULL_OUTPUT_SAVE_FAILED_MESSAGE + recovery;
+    const message =
+      FULL_OUTPUT_SAVE_FAILED_MESSAGE +
+      (failure ? CLOUD_SAVE_GUIDANCE[failure] : recovery);
     await terminalWriter(message);
     return message;
   }

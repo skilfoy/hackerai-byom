@@ -18,8 +18,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
+use tauri::Manager;
 
 /// How long the lock outlives the last Agent activity. Long enough to span a
 /// model turn between commands, short enough to release soon after a run.
@@ -236,6 +237,9 @@ pub(crate) struct KeepAwake {
     messages: mpsc::Sender<Message>,
     enabled: AtomicBool,
     preference_dir: Option<PathBuf>,
+    /// Serializes disk persistence with in-memory apply so concurrent async
+    /// toggles cannot write in one order and apply in the opposite order.
+    preference_lock: Mutex<()>,
 }
 
 /// Agent activity in progress; ending it starts the idle grace.
@@ -275,6 +279,7 @@ impl KeepAwake {
             messages,
             enabled: AtomicBool::new(true),
             preference_dir: None,
+            preference_lock: Mutex::new(()),
         }
     }
 
@@ -301,6 +306,10 @@ impl KeepAwake {
     /// Saves this device's choice, then applies it. An unsaved choice is not
     /// applied, so the setting never shows a value the next launch would lose.
     pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), &'static str> {
+        let _guard = self
+            .preference_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let directory = self.preference_dir.as_deref().ok_or("unavailable")?;
         write_preference(directory, enabled)?;
         self.apply(enabled);
@@ -380,23 +389,28 @@ pub(crate) fn get_keep_awake_enabled<R: tauri::Runtime>(
 
 /// Returns the value now in effect.
 #[tauri::command]
-pub(crate) fn set_keep_awake_enabled<R: tauri::Runtime>(
+pub(crate) async fn set_keep_awake_enabled<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     webview: tauri::Webview<R>,
-    keep_awake: tauri::State<'_, KeepAwake>,
     enabled: bool,
 ) -> Result<bool, String> {
     if !crate::notifications::is_trusted_webview(&webview) {
         return Err(UNAVAILABLE.into());
     }
-    keep_awake.set_enabled(enabled).map_err(|class| {
-        log::warn!("Desktop keep-awake setting not saved ({class})");
-        "Could not save this setting. Try again.".to_string()
-    })?;
-    log::info!(
-        "Desktop keep-awake turned {}",
-        if enabled { "on" } else { "off" }
-    );
-    Ok(keep_awake.enabled())
+    tauri::async_runtime::spawn_blocking(move || {
+        let keep_awake = app.state::<KeepAwake>();
+        keep_awake.set_enabled(enabled).map_err(|class| {
+            log::warn!("Desktop keep-awake setting not saved ({class})");
+            "Could not save this setting. Try again.".to_string()
+        })?;
+        log::info!(
+            "Desktop keep-awake turned {}",
+            if enabled { "on" } else { "off" }
+        );
+        Ok(keep_awake.enabled())
+    })
+    .await
+    .map_err(|_| "Could not save this setting. Try again.".to_string())?
 }
 
 #[cfg(target_os = "macos")]
@@ -481,6 +495,12 @@ mod platform {
             }
         }
     }
+
+    impl Drop for AssertionLock {
+        fn drop(&mut self) {
+            super::SleepLock::release(self);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -495,10 +515,10 @@ mod platform {
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
 
-    pub(super) struct ExecutionStateLock;
+    pub(super) struct ExecutionStateLock(bool);
 
     pub(super) fn lock() -> ExecutionStateLock {
-        ExecutionStateLock
+        ExecutionStateLock(false)
     }
 
     impl super::SleepLock for ExecutionStateLock {
@@ -507,12 +527,22 @@ mod platform {
             if unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } == 0 {
                 return Err("execution_state_rejected");
             }
+            self.0 = true;
             Ok(())
         }
 
         fn release(&mut self) {
-            // SAFETY: as above; clears this thread's requirement.
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            if self.0 {
+                self.0 = false;
+                // SAFETY: as above; clears this thread's requirement.
+                unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            }
+        }
+    }
+
+    impl Drop for ExecutionStateLock {
+        fn drop(&mut self) {
+            super::SleepLock::release(self);
         }
     }
 }
@@ -532,12 +562,44 @@ mod platform {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// `systemd-inhibit` runs its command only after logind grants the
     /// inhibitor, so the command's first line confirms the lock is active.
     const READY_TIMEOUT: Duration = Duration::from_secs(5);
     const HEALTH_CHECK: Duration = Duration::from_secs(30);
+
+    // uutils tail can wake on every write to /dev/null. Poll the app PID
+    // instead, and stop if sleep fails so the helper cannot spin.
+    const WAIT_FOR_APP: &str =
+        "echo ready; while kill -0 \"$1\" 2>/dev/null; do sleep 5 || exit 1; done";
+
+    #[test]
+    fn idle_helper_waits_for_the_app_without_a_file_watcher() {
+        // Expose only shell builtins and a stand-in for the first sleep.
+        // A dead app must skip the wait entirely.
+        let run = |pid: u32| {
+            let output = Command::new("/bin/sh")
+                .env("PATH", "")
+                .args([
+                    "-c",
+                    &format!("sleep() {{ echo waiting; exit 0; }}; {WAIT_FOR_APP}"),
+                    "hackerai-keep-awake",
+                    &pid.to_string(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run(std::process::id()), "ready\nwaiting\n");
+        // Larger than Linux's maximum PID, still a positive signed integer.
+        assert_eq!(run(i32::MAX as u32), "ready\n");
+    }
 
     pub(super) struct InhibitorLock(Option<Child>);
 
@@ -555,14 +617,14 @@ mod platform {
                     "--why=HackerAI Agent is running commands on this computer",
                     "sh",
                     "-c",
-                    "echo ready; exec tail --pid=\"$1\" -f /dev/null",
+                    WAIT_FOR_APP,
                     "hackerai-keep-awake",
                     &std::process::id().to_string(),
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                // Its own group, so release stops the inhibitor and `tail`.
+                // Its own group, so release stops the inhibitor and its children.
                 .process_group(0)
                 .spawn()
                 .map_err(|_| "inhibitor_spawn_failed")?;
@@ -619,14 +681,45 @@ mod platform {
         }
     }
 
+    impl Drop for InhibitorLock {
+        fn drop(&mut self) {
+            super::SleepLock::release(self);
+        }
+    }
+
+    fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
     fn stop(child: &mut Child) {
-        if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        let group = libc::pid_t::try_from(child.id()).ok();
+        if let Some(group) = group {
             // SAFETY: the group this lock created. Its leader is never reaped
             // before this point (`still_held` probes with WNOWAIT), so the
             // group ID cannot have been reused until the wait below.
             unsafe { libc::killpg(group, libc::SIGTERM) };
         }
-        let _ = child.wait();
+        if wait_for_exit(child, Duration::from_millis(400)) {
+            return;
+        }
+        if let Some(group) = group {
+            // SAFETY: leader has not been reaped yet; group ID cannot be reused.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        } else {
+            let _ = child.kill();
+        }
+        let _ = wait_for_exit(child, Duration::from_millis(500));
     }
 }
 
@@ -920,5 +1013,41 @@ mod tests {
         assert!(!fake.held(), "shutdown returned before releasing");
         drop(running);
         assert_eq!(fake.counts(), (2, 2));
+    }
+
+    #[test]
+    fn concurrent_toggles_keep_persisted_and_applied_state_consistent() {
+        let directory =
+            std::env::temp_dir().join(format!("keep-awake-race-{}", uuid::Uuid::new_v4()));
+        let keep_awake = Arc::new(KeepAwake::start_for_test(directory.clone()));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|idx| {
+                let keep_awake = keep_awake.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for step in 0..20 {
+                        let target = (idx + step) % 2 == 0;
+                        keep_awake.set_enabled(target).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(keep_awake.enabled(), read_preference(&directory));
+        keep_awake.shutdown();
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn platform_lock_drop_is_safe_with_or_without_acquire() {
+        let mut lock = platform::lock();
+        let _ = lock.acquire();
+        drop(lock);
+        // Dropping an unacquired lock must also be a clean no-op.
+        drop(platform::lock());
     }
 }

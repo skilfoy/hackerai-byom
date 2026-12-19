@@ -11,6 +11,9 @@ import {
 export const DESKTOP_UPDATE_URL =
   "https://github.com/hackerai-tech/hackerai/releases/latest";
 
+export const DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT =
+  "hackerai:desktop-subscription-checkout-opened";
+
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
@@ -45,6 +48,55 @@ export async function openInBrowser(url: string): Promise<boolean> {
     console.error("[Tauri] Failed to open URL in browser:", url, err);
     return false;
   }
+}
+
+async function openExternalCheckout(
+  url: string,
+  nextStep: string,
+): Promise<boolean> {
+  if (await openInBrowser(url)) {
+    toast.success("Checkout opened in your browser", {
+      description: nextStep,
+    });
+    return true;
+  }
+  window.location.href = url;
+  return false;
+}
+
+/**
+ * Opens a credit checkout without replacing the Desktop app's page: unloading
+ * it ends every local run on this computer. Desktop uses the system browser;
+ * the balance updates in the app once payment completes. The web app, or a
+ * Desktop whose browser won't open, navigates as before. Returns true when the
+ * checkout opened in the system browser.
+ */
+export async function openCreditCheckout(
+  url: string,
+  {
+    nextStep = "Finish paying there. Your balance updates here automatically.",
+  }: { nextStep?: string } = {},
+): Promise<boolean> {
+  return openExternalCheckout(url, nextStep);
+}
+
+/**
+ * Opens a subscription or hosted-invoice checkout in the system browser on
+ * Desktop so Apple Pay, Google Pay, saved cards, and password managers work
+ * without unloading the app window or interrupting local runs. Falls back to
+ * in-window navigation on the web or if the system browser fails to open.
+ */
+export async function openSubscriptionCheckout(
+  url: string,
+  {
+    nextStep = "Finish paying there. Return here and your plan will update automatically.",
+  }: { nextStep?: string } = {},
+): Promise<boolean> {
+  const openedInBrowser = await openExternalCheckout(url, nextStep);
+  if (openedInBrowser) {
+    window.dispatchEvent(new Event(DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT));
+  }
+  return openedInBrowser;
 }
 
 async function promptDesktopUpdate(): Promise<void> {
@@ -145,33 +197,6 @@ export async function navigateToAuth(
     }
   }
   window.location.href = resolvedPath;
-}
-
-/**
- * Get the local command execution server info (port + auth token).
- * Returns null if not in Tauri or server not started.
- */
-export async function getCmdServerInfo(): Promise<{
-  port: number;
-  token: string;
-} | null> {
-  if (!detectTauri()) {
-    return null;
-  }
-
-  try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    const info = await invoke<{
-      port: number;
-      token: string;
-    }>("get_cmd_server_info");
-    if (info.port > 0 && info.token) {
-      return info;
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 export type LocalFileMetadata = {

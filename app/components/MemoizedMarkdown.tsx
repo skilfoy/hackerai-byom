@@ -3,6 +3,7 @@ import {
   Streamdown,
   defaultRehypePlugins,
   defaultRemarkPlugins,
+  parseMarkdownIntoBlocks,
   type Components,
   type StreamdownProps,
 } from "streamdown";
@@ -148,6 +149,27 @@ const MARKDOWN_REMEND: NonNullable<StreamdownProps["remend"]> = {
   handlers: [...bareUrlRepairHandlers],
 };
 
+// Streamdown renders each block separately and keeps a document whole only
+// for footnote labels made of ASCII word characters or `-`. GFM labels may be
+// any non-space text (`[^é]`, `[^注]`, `[^note.1]`); split, the citation stays
+// literal and its definition disappears. Matching definition lines, not every
+// `[^...]`, keeps code with regex classes like `[^"]*` split incrementally.
+const FOOTNOTE_DEFINITION = /^ {0,3}\[\^(?:[^ \t\n\r\\[\]]|\\[^\r\n])+\]:/m;
+
+// Streamdown's splitter can miss an inline `<details>` opening tag (e.g. after
+// a multiline code span) and render the disclosure body as a separate block,
+// so raw HTML parsing never pairs it with `</details>`. Match only the opening
+// tag name followed by HTML whitespace or `>`, so `<detailsfoo>` and ordinary
+// text keep the incremental splitter.
+const DETAILS_OPENING_TAG = /<details[\t\n\f\r >]/i;
+
+const parseMarkdownBlocks: NonNullable<
+  StreamdownProps["parseMarkdownIntoBlocksFn"]
+> = (markdown) =>
+  FOOTNOTE_DEFINITION.test(markdown) || DETAILS_OPENING_TAG.test(markdown)
+    ? [markdown]
+    : parseMarkdownIntoBlocks(markdown);
+
 // Streamdown styles quotes and nested lists with physical left-side classes.
 // Mirror them only for right-to-left content so LTR keeps its classes as-is.
 // Table headers use `start`, which is `left` in LTR and still yields to a
@@ -164,6 +186,7 @@ export const MemoizedMarkdown = memo(
         remarkPlugins={MARKDOWN_REMARK_PLUGINS}
         rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
         remend={MARKDOWN_REMEND}
+        parseMarkdownIntoBlocksFn={parseMarkdownBlocks}
         isAnimating={isAnimating}
       >
         {content}

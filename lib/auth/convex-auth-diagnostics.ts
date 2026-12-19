@@ -126,10 +126,14 @@ type TokenDecisionAttempt = {
 export type ConvexAuthTokenDecisionOwner = {
   latest: TokenDecisionAttempt | null;
   context: object;
+  // The auth context in which an actual AuthKit token call was rejected as
+  // a Server Action this document's build no longer has. Not diagnostics:
+  // the explicit Desktop Reconnect reads it to decide on one reload.
+  staleServerActionContext: object | null;
 };
 
 export function createConvexAuthTokenDecisionOwner(): ConvexAuthTokenDecisionOwner {
-  return { latest: null, context: {} };
+  return { latest: null, context: {}, staleServerActionContext: null };
 }
 
 /** Call when the provider commits a new auth context. */
@@ -137,9 +141,29 @@ export function advanceConvexAuthTokenDecisionContext(
   owner: ConvexAuthTokenDecisionOwner,
 ): void {
   owner.context = {};
+  owner.staleServerActionContext = null;
+}
+
+/**
+ * Record or clear stale Server Action evidence for the auth context a token
+ * call began in. A completion for a context the owner has since left is
+ * ignored, so it can neither mark nor clear the current context.
+ */
+export function setConvexAuthStaleServerAction(
+  owner: ConvexAuthTokenDecisionOwner,
+  context: object,
+  stale: boolean,
+): void {
+  if (owner.context !== context) return;
+  owner.staleServerActionContext = stale ? context : null;
 }
 
 const NOOP_SETTLE = () => {};
+
+type SettleTokenDecision = (
+  outcome: Exclude<ConvexAuthTokenDecisionOutcome, "pending">,
+  returnedToken?: boolean,
+) => void;
 
 /**
  * Record the start of one token attempt as this owner's latest, and return
@@ -155,12 +179,78 @@ export function beginConvexAuthTokenDecision(
   owner: ConvexAuthTokenDecisionOwner,
   mode: ConvexAuthTokenDecisionMode,
   currentContext: boolean,
-): (
-  outcome: Exclude<ConvexAuthTokenDecisionOutcome, "pending">,
-  returnedToken?: boolean,
-) => void {
+): SettleTokenDecision {
+  return beginTokenDecisionAttempt(owner, mode, currentContext).settle;
+}
+
+/**
+ * The AuthKit await a pending recovery attempt is in. Telemetry context only:
+ * it names the awaited call, not why that call has not settled.
+ */
+type ConvexAuthRecoveryStep =
+  "get_access_token" | "refresh" | "reconcile_session";
+
+const RECOVERY_STEPS: readonly ConvexAuthRecoveryStep[] = [
+  "get_access_token",
+  "refresh",
+  "reconcile_session",
+];
+
+// Keyed by opaque attempt identity, so every other token-decision read keeps
+// its existing shape.
+const recoverySteps = new WeakMap<
+  TokenDecisionAttempt,
+  ConvexAuthRecoveryStep
+>();
+
+/**
+ * `beginConvexAuthTokenDecision` for the recovery effect, plus `enterStep`,
+ * called just before each await. A step is recorded only while this attempt
+ * is still the owner's latest, pending and in its starting auth context.
+ */
+export function beginConvexAuthRecoveryDecision(
+  owner: ConvexAuthTokenDecisionOwner,
+  currentContext: boolean,
+): {
+  settle: SettleTokenDecision;
+  enterStep: (step: ConvexAuthRecoveryStep) => void;
+  clearStep: () => void;
+} {
+  const { settle, attempt } = beginTokenDecisionAttempt(
+    owner,
+    "recovery",
+    currentContext,
+  );
+  return {
+    settle,
+    clearStep: () => {
+      if (attempt) recoverySteps.delete(attempt);
+    },
+    enterStep: (step) => {
+      try {
+        if (
+          attempt &&
+          owner.latest === attempt &&
+          attempt.outcome === "pending" &&
+          attempt.context === owner.context
+        ) {
+          recoverySteps.set(attempt, step);
+        }
+      } catch {
+        // Diagnostics must not change token handling.
+      }
+    },
+  };
+}
+
+function beginTokenDecisionAttempt(
+  owner: ConvexAuthTokenDecisionOwner,
+  mode: ConvexAuthTokenDecisionMode,
+  currentContext: boolean,
+): { settle: SettleTokenDecision; attempt: TokenDecisionAttempt | null } {
+  const unobserved = { settle: NOOP_SETTLE, attempt: null };
   try {
-    if (!currentContext) return NOOP_SETTLE;
+    if (!currentContext) return unobserved;
     const attempt: TokenDecisionAttempt = {
       mode,
       outcome: "pending",
@@ -169,7 +259,7 @@ export function beginConvexAuthTokenDecision(
       context: owner.context,
     };
     owner.latest = attempt;
-    return (outcome, returnedToken) => {
+    const settle: SettleTokenDecision = (outcome, returnedToken) => {
       try {
         if (owner.latest !== attempt || attempt.outcome !== "pending") return;
         attempt.outcome = outcome;
@@ -184,8 +274,9 @@ export function beginConvexAuthTokenDecision(
         // Diagnostics must not change token handling.
       }
     };
+    return { settle, attempt };
   } catch {
-    return NOOP_SETTLE;
+    return unobserved;
   }
 }
 
@@ -251,6 +342,47 @@ export function readConvexAuthTokenDecision():
     context: attempt.context === owner.context ? "same" : "superseded",
     attempt,
   };
+}
+
+/**
+ * The await of `attempt` (an identity from `readConvexAuthTokenDecision`) only
+ * while it is still the committed provider's latest pending recovery attempt
+ * in the current auth context. Any other value is compared by identity alone
+ * and reads nothing.
+ */
+export function readConvexAuthRecoveryStep(
+  attempt: object | null,
+): ConvexAuthRecoveryStep | undefined {
+  try {
+    const owner = committedSnapshot?.tokenDecisions;
+    const latest = owner?.latest;
+    if (
+      !owner ||
+      !latest ||
+      latest !== attempt ||
+      latest.mode !== "recovery" ||
+      latest.outcome !== "pending" ||
+      latest.context !== owner.context
+    ) {
+      return undefined;
+    }
+    return closedValue(RECOVERY_STEPS, recoverySteps.get(latest));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the committed provider's current auth context has seen an AuthKit
+ * token call rejected as an unrecognized Server Action of this document.
+ */
+export function readConvexAuthStaleServerAction(): boolean {
+  const owner = committedSnapshot?.tokenDecisions;
+  return (
+    !!owner &&
+    owner.staleServerActionContext !== null &&
+    owner.staleServerActionContext === owner.context
+  );
 }
 
 export type ClosedConvexAuthTokenDecision = {

@@ -1,9 +1,12 @@
-import { logger, schemaTask } from "@trigger.dev/sdk";
+import { idempotencyKeys, logger, schemaTask, tasks } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
-import { phLogger } from "@/lib/posthog/server";
+import {
+  getPostHogBooleanFlagDecisionForUser,
+  phLogger,
+} from "@/lib/posthog/server";
 import {
   NEW_PAYER_RISK_VERSION,
   NEW_PAYER_REVIEW_THRESHOLD,
@@ -17,14 +20,39 @@ import {
 import {
   classifyNewPayerConfirmation,
   classifyNewPayerReview,
+  createNewPayerShadowReviewClassifier,
 } from "@/lib/abuse/new-payer-model";
-import { NEW_PAYER_ENFORCEMENT_TARGETS } from "@/lib/abuse/new-payer-enforcement-policy";
+import {
+  NEW_PAYER_AUTOMATIC_POLICY,
+  NEW_PAYER_ENFORCEMENT_TARGETS,
+} from "@/lib/abuse/new-payer-enforcement-policy";
 import {
   confirmNewPayerFlag,
   newPayerEnforcementContext,
   runNewPayerEnforcement,
 } from "@/lib/abuse/new-payer-confirmation";
-import { recordNewPayerReviewReceipt } from "@/lib/abuse/new-payer-review-receipt";
+import {
+  newPayerReviewWriteSkip,
+  recordNewPayerReviewReceipt,
+} from "@/lib/abuse/new-payer-review-receipt";
+import {
+  compareNewPayerShadowReview,
+  observeNewPayerReviewClassifier,
+  runNewPayerShadowComparison,
+} from "@/lib/abuse/new-payer-shadow-comparison";
+import {
+  NEW_PAYER_SHADOW_COMPARISON_FLAG,
+  type NewPayerShadowComparisonDisposition,
+} from "@/lib/abuse/new-payer-shadow-comparison-labels";
+import { NEW_PAYER_EXPLAIN_VERSION } from "@/lib/abuse/new-payer-explain";
+import {
+  NEW_PAYER_EXPLAIN_PUBLIC_KEY_ENV,
+  wantsNewPayerAutoExplanation,
+  type NewPayerAutoExplainPayload,
+} from "@/lib/abuse/new-payer-auto-explain";
+import type { newPayerReviewAutoExplainTask } from "./new-payer-review-auto-explain";
+
+const MAX_DURATION_SECONDS = 5 * 60;
 
 export const newPayerRiskPayloadSchema = z.object({
   convexUrl: z.string().min(1),
@@ -62,13 +90,20 @@ export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
  * `lib/abuse/new-payer-confirmation.ts`; every other run acts on nothing.
  * After any enforcement, every reviewed account also gets one private
  * report receipt; its outcome never changes, retries or repeats anything.
+ * Only once this run records that receipt, a flagged paired shadow
+ * comparison may add one candidate review of the same prompt to it; see
+ * `lib/abuse/new-payer-shadow-comparison.ts`. A recorded review where either
+ * model names a shadow category, a grounded scope concern is present,
+ * or no model answered, also queues one sealed explanation for the operator. See
+ * `trigger/new-payer-review-auto-explain.ts`.
  */
 export const newPayerRiskScoreTask = schemaTask({
   id: "new-payer-risk-score",
   schema: newPayerRiskPayloadSchema,
-  maxDuration: 5 * 60,
+  maxDuration: MAX_DURATION_SECONDS,
   retry: { maxAttempts: 3 },
   run: async (payload, { ctx }) => {
+    const startedAt = Date.now();
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
     if (!serviceKey) throw new Error("CONVEX_SERVICE_ROLE_KEY is not set");
     setConvexUrl(payload.convexUrl);
@@ -114,18 +149,32 @@ export const newPayerRiskScoreTask = schemaTask({
     if (!score.wouldReview)
       return { version: NEW_PAYER_RISK_VERSION, ...score };
 
+    const reviewIdentity = {
+      payloadConvexUrl: payload.convexUrl,
+      workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
+      run: ctx.run,
+      environmentType: ctx.environment.type,
+      userId: payload.userId,
+      stripeInvoiceId: payload.stripeInvoiceId,
+    };
     const excerpt = await getConvexClient().query(
       api.newPayerRisk.reviewMessages,
       {
         serviceKey,
         userId: payload.userId,
         paidAt: payload.payment.paidAt,
+        ...(usage.supportsEvidence && !newPayerReviewWriteSkip(reviewIdentity)
+          ? { scheduledRunId: ctx.run.id }
+          : {}),
       },
+    );
+    const incumbent = observeNewPayerReviewClassifier((prompt) =>
+      classifyNewPayerReview(prompt),
     );
     const review = await reviewNewPayer({
       messages: excerpt.messages,
       readLimitReached: excerpt.truncated,
-      classify: classifyNewPayerReview,
+      classify: incumbent.classify,
     });
     const { result, messagesIncluded, flaggedCategories } = review;
 
@@ -141,14 +190,22 @@ export const newPayerRiskScoreTask = schemaTask({
       risk_points: score.points,
       stripe_invoice_id: payload.stripeInvoiceId,
       ...newPayerReviewEventLabels(result),
+      ...incumbent.failureLabels(),
       messages_available: excerpt.messages.length,
       messages_reviewed: messagesIncluded,
       messages_truncated:
-        excerpt.truncated || messagesIncluded < excerpt.messages.length,
+        excerpt.truncated ||
+        review.promptBudgetReached ||
+        messagesIncluded < excerpt.messages.length,
     });
     await phLogger.flush();
 
-    logger.info("New payer reviewed", { status: result.status });
+    logger.info("New payer reviewed", {
+      status: result.status,
+      ...(excerpt.recoveredCount
+        ? { recoveredMessages: excerpt.recoveredCount }
+        : {}),
+    });
 
     let enforcement: string | undefined;
     if (
@@ -181,18 +238,20 @@ export const newPayerRiskScoreTask = schemaTask({
                   serviceKey,
                   ...identity,
                   categories,
+                  policy: NEW_PAYER_AUTOMATIC_POLICY,
                 }),
               confirm: () =>
                 confirmNewPayerFlag({
                   messages: excerpt.messages,
                   readLimitReached: excerpt.truncated,
                   flaggedCategories,
-                  classify: classifyNewPayerConfirmation,
+                  classify: (prompt) => classifyNewPayerConfirmation(prompt),
                 }),
               decide: ({ outcome, modelCost, requestDetails }) =>
                 convex.mutation(api.newPayerEnforcement.recordDecision, {
                   serviceKey,
                   ...identity,
+                  policy: NEW_PAYER_AUTOMATIC_POLICY,
                   outcome,
                   modelCost,
                   ...(requestDetails ? { requestDetails } : {}),
@@ -210,12 +269,7 @@ export const newPayerRiskScoreTask = schemaTask({
     }
 
     const receipt = await recordNewPayerReviewReceipt({
-      payloadConvexUrl: payload.convexUrl,
-      workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
-      run: ctx.run,
-      environmentType: ctx.environment.type,
-      userId: payload.userId,
-      stripeInvoiceId: payload.stripeInvoiceId,
+      ...reviewIdentity,
       paidAt: payload.payment.paidAt,
       version: NEW_PAYER_REVIEW_VERSION,
       review,
@@ -227,12 +281,93 @@ export const newPayerRiskScoreTask = schemaTask({
         }),
     });
     logger.info("New payer review receipt", { status: receipt });
+
+    let pairedCandidate: NewPayerShadowComparisonDisposition | undefined;
+    const shadowComparison = await runNewPayerShadowComparison({
+      receipt,
+      isEnabled: () =>
+        getPostHogBooleanFlagDecisionForUser(
+          NEW_PAYER_SHADOW_COMPARISON_FLAG,
+          payload.userId,
+          undefined,
+          { sendFeatureFlagEvents: false },
+        ),
+      deadlineAt: startedAt + MAX_DURATION_SECONDS * 1000,
+      compare: (remainingMs) =>
+        compareNewPayerShadowReview({
+          messages: excerpt.messages,
+          readLimitReached: excerpt.truncated,
+          incumbent: { result, observed: incumbent.observed() },
+          remainingMs,
+          createClassifier: createNewPayerShadowReviewClassifier,
+        }),
+      record: async (comparison) => {
+        const recorded = await getConvexClient().mutation(
+          api.newPayerReviews.recordShadowComparison,
+          {
+            serviceKey,
+            userId: payload.userId,
+            stripeInvoiceId: payload.stripeInvoiceId,
+            paidAt: payload.payment.paidAt,
+            runId: ctx.run.id,
+            comparison,
+          },
+        );
+        // Only a stored pair can earn the explanation Convex then accepts.
+        if (recorded.status === "recorded")
+          pairedCandidate = comparison.candidateDisposition;
+        return recorded;
+      },
+    });
+    // Closed status only; never labels, prompts or model text.
+    logger.info("New payer shadow comparison", { status: shadowComparison });
+
+    let explanation: "queued" | "not_configured" | "unavailable" | undefined;
+    if (
+      wantsNewPayerAutoExplanation(
+        receipt,
+        result,
+        pairedCandidate,
+        review.facts?.requests,
+      )
+    ) {
+      const explainPayload: NewPayerAutoExplainPayload = {
+        convexUrl: payload.convexUrl,
+        userId: payload.userId,
+        stripeInvoiceId: payload.stripeInvoiceId,
+        paidAt: payload.payment.paidAt,
+        reviewRunId: ctx.run.id,
+      };
+      if (!process.env[NEW_PAYER_EXPLAIN_PUBLIC_KEY_ENV]?.trim())
+        explanation = "not_configured";
+      else
+        try {
+          await tasks.trigger<typeof newPayerReviewAutoExplainTask>(
+            "new-payer-review-auto-explain",
+            explainPayload,
+            {
+              // Global: at most one explanation per invoice and version.
+              idempotencyKey: await idempotencyKeys.create(
+                `new-payer-explain:${payload.stripeInvoiceId}:${NEW_PAYER_EXPLAIN_VERSION}`,
+                { scope: "global" },
+              ),
+            },
+          );
+          explanation = "queued";
+        } catch {
+          // The receipt stands without an explanation; never retry the run.
+          explanation = "unavailable";
+        }
+      logger.info("New payer explanation", { status: explanation });
+    }
     return {
       version: NEW_PAYER_RISK_VERSION,
       ...score,
       reviewStatus: result.status,
       ...(enforcement ? { enforcement } : {}),
       reviewReceipt: receipt,
+      shadowComparison,
+      ...(explanation ? { explanation } : {}),
     };
   },
 });

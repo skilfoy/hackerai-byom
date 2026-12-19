@@ -18,6 +18,7 @@
 // `run-terminal-cmd.ts` to be importable.
 jest.mock("@e2b/code-interpreter", () => {
   class MockE2BError extends Error {}
+  class MockTimeoutError extends MockE2BError {}
   return {
     AuthenticationError: class AuthenticationError extends MockE2BError {},
     InvalidArgumentError: class InvalidArgumentError extends MockE2BError {},
@@ -25,8 +26,10 @@ jest.mock("@e2b/code-interpreter", () => {
     NotFoundError: class NotFoundError extends MockE2BError {},
     RateLimitError: class RateLimitError extends MockE2BError {},
     SandboxError: class SandboxError extends MockE2BError {},
+    SandboxNotRunningError: class SandboxNotRunningError extends MockTimeoutError {},
+    SandboxUnreachableError: class SandboxUnreachableError extends MockTimeoutError {},
     TemplateError: class TemplateError extends MockE2BError {},
-    TimeoutError: class TimeoutError extends MockE2BError {},
+    TimeoutError: MockTimeoutError,
     CommandExitError: class CommandExitError extends MockE2BError {
       exitCode: number;
       constructor(msg = "exit", exitCode = 1) {
@@ -37,6 +40,15 @@ jest.mock("@e2b/code-interpreter", () => {
     Sandbox: class {},
   };
 });
+
+const mockRegisterBrowser = jest.fn();
+jest.mock("@/lib/db/convex-client", () => ({
+  ...jest.requireActual("@/lib/db/convex-client"),
+  getConvexClient: () => ({
+    mutation: mockRegisterBrowser,
+    query: async () => ({ runActive: true, state: "agent" }),
+  }),
+}));
 
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
@@ -55,6 +67,7 @@ jest.mock("../utils/sandbox-file-uploader", () => ({
 import { phLogger } from "@/lib/posthog/server";
 import { CommandExitError, InvalidArgumentError } from "@e2b/code-interpreter";
 import { convertToModelMessages, type UIMessage } from "ai";
+import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "../utils/agent-browser-runtime";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { getAgentApprovalSandboxIdentity } from "../utils/sandbox-fallback";
 import { MAX_COMMAND_EXECUTION_TIME } from "../utils/sandbox-command-options";
@@ -67,6 +80,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers";
 import { detectAgentBrowserUsage } from "../utils/agent-browser-usage";
+import {
+  BROWSER_SESSION_MAX_LIFETIME_MS,
+  BrowserSessions,
+} from "../utils/browser-sessions";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
 import {
   PtySessionManager,
@@ -306,9 +323,12 @@ describe("run_terminal_cmd — PTY action dispatch", () => {
         is_background: false,
         interactive: false,
       });
+      // A direct foreground command carries the internal caller marker.
       expect(run).toHaveBeenCalledWith(
         expect.stringContaining(command),
         expect.anything(),
+        undefined,
+        "terminal_tool",
       );
       expect(result).toMatchObject({
         result: { exitCode, output: expect.stringContaining(stdout) },
@@ -715,6 +735,7 @@ exit 7
         pid: 4321,
         output: "server starting\n",
         rawSnapshot: "raw terminal bytes",
+        sessionSnapshot: "full xterm screen replay",
         callTiming: {
           startedAt: "fixture-start",
           finishedAt: "fixture-end",
@@ -1341,7 +1362,7 @@ exit 7
     });
   });
 
-  test("injects browser settings and preserves ordinary commands after optional gate failure", async () => {
+  test("leaves ordinary commands alone only outside handoff scope", async () => {
     const e2b = {
       jupyterUrl: "http://fake",
       sandboxId: "sandbox-browser-env",
@@ -1368,11 +1389,13 @@ exit 7
       },
     };
     const { context } = makeContext({ sandbox: e2b });
-    const prepareBrowser = jest.fn(async () => ({
-      AGENT_BROWSER_SOCKET_DIR: "/dev/shm/test-browser/sockets",
-      HACKERAI_BROWSER_STATE_DIR: "/dev/shm/test-browser/state",
-      PATH: "/tmp/hackerai-browser-000000000000000000000000/bin:/usr/bin",
-    }));
+    const prepareBrowser = jest.fn(async () => {
+      return {
+        AGENT_BROWSER_SOCKET_DIR: "/dev/shm/test-browser/sockets",
+        HACKERAI_BROWSER_STATE_DIR: "/dev/shm/test-browser/state",
+        PATH: "/tmp/hackerai-browser-000000000000000000000000/bin:/usr/bin",
+      };
+    });
     context.browserSessions = {
       prepare: prepareBrowser,
       hasHandoffScope: jest.fn(() => false),
@@ -1425,7 +1448,7 @@ exit 7
 
     expect(browserCall?.[1]).toMatchObject({
       envs: {
-        AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000",
+        AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
         AGENT_BROWSER_SOCKET_DIR: "/dev/shm/test-browser/sockets",
         HACKERAI_BROWSER_STATE_DIR: "/dev/shm/test-browser/state",
         PATH: "/tmp/hackerai-browser-000000000000000000000000/bin:/usr/bin",
@@ -1453,28 +1476,502 @@ exit 7
       'source /tmp/hackerai-browser-000000000000000000000000/bin/../guard.sh || exit 75; export BASH_ENV=/tmp/hackerai-browser-000000000000000000000000/bin/../guard.sh PATH=/tmp/hackerai-browser-000000000000000000000000/bin:"$PATH";',
     );
     prepareBrowser.mockRejectedValueOnce(new Error("gate unavailable"));
-    const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const fallback = await runTool(tool, {
-        command: "echo gate",
-        brief: "check ordinary command",
-        is_background: false,
-        timeout: 5,
-        interactive: false,
-      });
-      expect(fallback).toMatchObject({ result: { exitCode: 0 } });
-      expect(warning).toHaveBeenCalledWith(
-        "[run-terminal-cmd] browser gate unavailable",
-      );
-      expect(
-        e2b.commands.run.mock.calls.find(
-          ([command]) => command === "echo gate",
-        )?.[1],
-      ).not.toHaveProperty("envs");
-    } finally {
-      warning.mockRestore();
-    }
+    const failed = await runTool(tool, {
+      command: "echo blocked",
+      brief: "check ordinary command",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(failed).toMatchObject({ result: { exitCode: 1 } });
+    expect(
+      e2b.commands.run.mock.calls.some(([cmd]) => cmd.includes("echo blocked")),
+    ).toBe(false);
   });
+
+  test.each([
+    { registration: "none", dispatch: true },
+    { registration: "declined", dispatch: true },
+    { registration: "accepted", dispatch: false },
+  ])(
+    "rechecks browser expiry after command approval (registration=$registration)",
+    async ({ registration, dispatch }) => {
+      const e2b = { ...makeFakeE2BSandbox(), sandboxId: "sandbox-1" };
+      e2b.commands.run.mockImplementation(
+        async (command: string, opts?: { background?: boolean }) =>
+          opts?.background
+            ? {
+                pid: 904,
+                wait: async () => ({ stdout: "ok", stderr: "", exitCode: 0 }),
+                kill: async () => true,
+              }
+            : {
+                exitCode: 0,
+                stdout: command === "echo ready" ? "ready\n" : "/usr/bin",
+                stderr: "",
+              },
+      );
+      const start = Date.now();
+      const clock = jest.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        const sessions = new BrowserSessions({
+          userId: "user-1",
+          chatId: "chat-1",
+          runId: "run-1",
+          agentId: "agent-1",
+          serviceKey: "service-key",
+        });
+        if (registration !== "none") {
+          mockRegisterBrowser.mockResolvedValueOnce(
+            registration === "accepted",
+          );
+          await sessions.prepare(
+            e2b as unknown as import("@/types").AnySandbox,
+            "gate_only",
+          );
+        }
+        const expiresAt = start + BROWSER_SESSION_MAX_LIFETIME_MS;
+        clock.mockReturnValue(expiresAt - 1000);
+        const requestToolApproval = jest.fn(async () => {
+          clock.mockReturnValue(expiresAt);
+          return {
+            approved: true as const,
+            approvalId: "approval-1",
+            sandboxIdentity: "e2b" as const,
+          };
+        });
+        const { context } = makeContext({ sandbox: e2b, requestToolApproval });
+        context.browserSessions = sessions;
+        const tool = createRunTerminalCmd(context);
+        const terminal = sessions.guardTools({ terminal: tool })
+          .terminal as typeof tool;
+        const command = "echo after-approval";
+        const result = await runTool(terminal, {
+          command,
+          brief: "print a status",
+          is_background: false,
+          timeout: 5,
+          interactive: false,
+        });
+        expect(requestToolApproval).toHaveBeenCalledTimes(1);
+        expect(
+          e2b.commands.run.mock.calls.some(([cmd]) => cmd.includes(command)),
+        ).toBe(dispatch);
+        expect(result).toMatchObject({
+          result: { exitCode: dispatch ? 0 : 1 },
+        });
+        if (!dispatch) {
+          expect(JSON.stringify(result)).toContain("ownership has ended");
+          return;
+        }
+        expect(e2b.commands.run.mock.calls.map(([cmd]) => cmd)).toContain(
+          command,
+        );
+        const browser = await runTool(terminal, {
+          command: "agent-browser open https://example.com",
+          brief: "open a browser page",
+          is_background: false,
+          timeout: 5,
+          interactive: false,
+        });
+        expect(browser).toMatchObject({ result: { exitCode: 1 } });
+        expect(JSON.stringify(browser)).toContain("ownership has ended");
+        expect(
+          e2b.commands.run.mock.calls.some(([cmd]) =>
+            cmd.includes("agent-browser open"),
+          ),
+        ).toBe(false);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  test("gates ordinary Cloud commands before and after browser use in handoff scope", async () => {
+    const e2b = makeFakeE2BSandbox();
+    e2b.commands.run = jest.fn(async (command: string, opts?: any) => {
+      if (command === "echo ready") {
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      }
+      if (opts?.background) {
+        return {
+          pid: 902,
+          wait: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+    const { context } = makeContext({ sandbox: e2b });
+    const prepareBrowser = jest.fn(async () => {
+      return {
+        AGENT_BROWSER_SOCKET_DIR: "/dev/shm/lazy-browser/sockets",
+        HACKERAI_BROWSER_STATE_DIR: "/dev/shm/lazy-browser/state",
+        PATH: "/tmp/hackerai-browser-222222222222222222222222/bin:/usr/bin",
+      };
+    });
+    context.browserSessions = {
+      prepare: prepareBrowser,
+      hasHandoffScope: () => true,
+    } as unknown as NonNullable<ToolContext["browserSessions"]>;
+    const tool = createRunTerminalCmd(context);
+
+    await runTool(tool, {
+      command: "echo hello",
+      brief: "run plain command",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(prepareBrowser).toHaveBeenCalledTimes(1);
+    expect(prepareBrowser).toHaveBeenCalledWith(e2b, "gate_only");
+    const plainCall = e2b.commands.run.mock.calls.find(([command]) =>
+      command.includes("echo hello"),
+    );
+    expect(plainCall?.[0]).toContain("guard.sh || exit 75; export BASH_ENV=");
+    expect(plainCall?.[1]).toHaveProperty(
+      "envs.PATH",
+      "/tmp/hackerai-browser-222222222222222222222222/bin:/usr/bin",
+    );
+
+    // Indirect / absolute-path reference still triggers gate_only + guard.sh.
+    await runTool(tool, {
+      command: "/usr/local/bin/agent-browser open https://example.com",
+      brief: "indirect browser path",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(prepareBrowser).toHaveBeenCalledTimes(2);
+    expect(prepareBrowser).toHaveBeenLastCalledWith(e2b, "gate_only");
+    const indirectCall = e2b.commands.run.mock.calls.find(([command]) =>
+      command.includes("/usr/local/bin/agent-browser open https://example.com"),
+    );
+    expect(indirectCall?.[0]).toContain(
+      "source /tmp/hackerai-browser-222222222222222222222222/bin/../guard.sh || exit 75;",
+    );
+
+    // Once prepared, subsequent ordinary commands stay gated.
+    await runTool(tool, {
+      command: "echo after-browser",
+      brief: "subsequent command after browser prepared",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(prepareBrowser).toHaveBeenCalledTimes(3);
+    expect(prepareBrowser).toHaveBeenLastCalledWith(e2b, "gate_only");
+    const afterCall = e2b.commands.run.mock.calls.find(([command]) =>
+      command.includes("echo after-browser"),
+    );
+    expect(afterCall?.[0]).toContain("guard.sh");
+  });
+
+  async function checkCachedSandboxRecovery(failure: "command" | "gate") {
+    const firstSandbox = makeFakeE2BSandbox();
+    firstSandbox.sandboxId = "sandbox-cached-1";
+    let failFirstSandbox = false;
+    firstSandbox.commands.run = jest.fn(async (command: string, opts?: any) => {
+      if (command === "echo ready") {
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      }
+      if (failFirstSandbox) {
+        const err = new Error("Sandbox is probably not running anymore");
+        err.name = "NotFoundError";
+        throw err;
+      }
+      if (opts?.background) {
+        return {
+          pid: 1001,
+          wait: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const secondSandbox = makeFakeE2BSandbox();
+    secondSandbox.sandboxId = "sandbox-cached-2";
+    secondSandbox.commands.run = jest.fn(
+      async (command: string, opts?: any) => {
+        if (command === "echo ready") {
+          return { stdout: "ready\n", stderr: "", exitCode: 0 };
+        }
+        if (opts?.background) {
+          return {
+            pid: 1002,
+            wait: async () => ({
+              stdout: "recovered\n",
+              stderr: "",
+              exitCode: 0,
+            }),
+            kill: async () => true,
+          };
+        }
+        return { stdout: "recovered\n", stderr: "", exitCode: 0 };
+      },
+    );
+
+    let activeSandbox: any = firstSandbox;
+    const { context, sandboxManager } = makeContext({
+      sandbox: firstSandbox,
+    });
+    sandboxManager.getSandbox = jest.fn(async () => ({
+      sandbox: activeSandbox,
+    }));
+    sandboxManager.resetSandbox = jest.fn(async () => {
+      activeSandbox = secondSandbox;
+    });
+    if (failure === "gate") {
+      context.browserSessions = {
+        hasHandoffScope: () => true,
+        prepare: async (target: unknown) => {
+          if (target === firstSandbox && failFirstSandbox)
+            throw new Error("Sandbox not found");
+          const id = target === firstSandbox ? "1" : "2";
+          return {
+            PATH: "/tmp/hackerai-browser-" + id.repeat(24) + "/bin:/usr/bin",
+          };
+        },
+      } as unknown as NonNullable<ToolContext["browserSessions"]>;
+    }
+    const tool = createRunTerminalCmd(context);
+
+    // First command probes readiness once.
+    const first = await runTool(tool, {
+      command: "echo one",
+      brief: "first command",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(first).toMatchObject({ result: { exitCode: 0 } });
+
+    // Second command within TTL skips echo ready.
+    const second = await runTool(tool, {
+      command: "echo two",
+      brief: "second command",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(second).toMatchObject({ result: { exitCode: 0 } });
+    expect(
+      firstSandbox.commands.run.mock.calls.filter(
+        ([command]) => command === "echo ready",
+      ),
+    ).toHaveLength(1);
+
+    // Sandbox dies before dispatch on third command: resets, reconnects, runs on replacement.
+    failFirstSandbox = true;
+    const third = await runTool(tool, {
+      command: "echo three",
+      brief: "third command after sandbox pause",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
+      "terminal_health_check_failed",
+    );
+    expect(
+      secondSandbox.commands.run.mock.calls.filter(
+        ([command]) => command === "echo ready",
+      ),
+    ).toHaveLength(1);
+    if (failure === "gate") {
+      expect(
+        firstSandbox.commands.run.mock.calls.some(([cmd]) =>
+          cmd.includes("echo three"),
+        ),
+      ).toBe(false);
+      const dispatches = secondSandbox.commands.run.mock.calls.filter(([cmd]) =>
+        cmd.includes("echo three"),
+      );
+      expect(dispatches).toHaveLength(1);
+      expect(dispatches[0][0]).toContain(
+        "source /tmp/hackerai-browser-222222222222222222222222/bin/../guard.sh",
+      );
+    }
+    expect(third).toMatchObject({
+      result: { exitCode: 0, output: expect.stringContaining("recovered") },
+    });
+  }
+
+  test("reuses cached Cloud readiness across consecutive commands and reconnects if the cached sandbox dies before dispatch", () =>
+    checkCachedSandboxRecovery("command"));
+
+  test("fails fast on e2b 2.67 SandboxNotRunningError without burning 6 retries before cached-readiness recovery", async () => {
+    const { SandboxNotRunningError } = jest.requireMock<
+      typeof import("@e2b/code-interpreter")
+    >("@e2b/code-interpreter");
+    let failFirstSandbox = false;
+    const firstSandbox = makeFakeE2BSandbox();
+    firstSandbox.sandboxId = "sandbox-dead-1";
+    firstSandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (failFirstSandbox) {
+        throw new SandboxNotRunningError(
+          "502: The sandbox was killed or reached its timeout",
+        );
+      }
+      if (opts?.background) {
+        return {
+          pid: 1101,
+          wait: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const secondSandbox = makeFakeE2BSandbox();
+    secondSandbox.sandboxId = "sandbox-dead-2";
+    secondSandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (opts?.background) {
+        return {
+          pid: 1102,
+          wait: async () => ({
+            stdout: "recovered-fast\n",
+            stderr: "",
+            exitCode: 0,
+          }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "recovered-fast\n", stderr: "", exitCode: 0 };
+    });
+
+    let activeSandbox: any = firstSandbox;
+    const { context, sandboxManager } = makeContext({ sandbox: firstSandbox });
+    sandboxManager.getSandbox = jest.fn(async () => ({
+      sandbox: activeSandbox,
+    }));
+    sandboxManager.resetSandbox = jest.fn(async () => {
+      activeSandbox = secondSandbox;
+    });
+    const tool = createRunTerminalCmd(context);
+
+    // Warm the cached readiness TTL.
+    await runTool(tool, {
+      command: "echo warm",
+      brief: "warm",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+
+    // Dead sandbox throws SandboxNotRunningError: must fail fast after 1 attempt
+    // (not 7 attempts / 31.5s backoff) and recover on replacement sandbox.
+    failFirstSandbox = true;
+    const startedAt = Date.now();
+    const recovered = await runTool(tool, {
+      command: "echo after-death",
+      brief: "after death",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    const failedAttempts = firstSandbox.commands.run.mock.calls.filter(
+      ([cmd]) => String(cmd).includes("echo after-death"),
+    );
+    expect(failedAttempts).toHaveLength(1);
+    expect(elapsedMs).toBeLessThan(5_000);
+    expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
+      "terminal_health_check_failed",
+    );
+    expect(recovered).toMatchObject({
+      result: {
+        exitCode: 0,
+        output: expect.stringContaining("recovered-fast"),
+      },
+    });
+  });
+
+  test("retries transient e2b 2.67 SandboxUnreachableError without tearing down a running sandbox", async () => {
+    const { SandboxUnreachableError } = jest.requireMock<
+      typeof import("@e2b/code-interpreter")
+    >("@e2b/code-interpreter");
+    const sandbox = makeFakeE2BSandbox();
+    sandbox.sandboxId = "sandbox-transient-blip";
+    let dispatchCount = 0;
+    sandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (cmd.includes("echo transient-ok")) {
+        dispatchCount += 1;
+        if (dispatchCount === 1) {
+          throw new SandboxUnreachableError(
+            "502: The sandbox port is not open",
+          );
+        }
+        if (opts?.background) {
+          return {
+            pid: 2202,
+            wait: async () => ({
+              stdout: "transient-recovered\n",
+              stderr: "",
+              exitCode: 0,
+            }),
+            kill: async () => true,
+          };
+        }
+        return { stdout: "transient-recovered\n", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const { context, sandboxManager } = makeContext({ sandbox });
+    sandboxManager.resetSandbox = jest.fn(async () => {});
+    const tool = createRunTerminalCmd(context);
+
+    const res = await runTool(tool, {
+      command: "echo transient-ok",
+      brief: "transient blip",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+
+    expect(dispatchCount).toBe(2);
+    expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
+    expect(res).toMatchObject({
+      result: {
+        exitCode: 0,
+        output: expect.stringContaining("transient-recovered"),
+      },
+    });
+  });
+
+  test("reinstalls the guard on the replacement sandbox when gate preparation loses a cached sandbox", () =>
+    checkCachedSandboxRecovery("gate"));
+
+  test.each(["rejected", "missing", "invalid"])(
+    "blocks PTY creation when the scoped gate is %s",
+    async (failure) => {
+      const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+      context.browserSessions = {
+        hasHandoffScope: () => true,
+        prepare: async () => {
+          if (failure === "rejected") throw new Error("gate unavailable");
+          return failure === "missing" ? {} : { PATH: "/usr/bin" };
+        },
+      } as unknown as NonNullable<ToolContext["browserSessions"]>;
+      const failed = await runTool(createRunTerminalCmd(context), {
+        command: "echo blocked",
+        is_background: false,
+        interactive: true,
+        timeout: 5,
+      });
+      expect(failed).toMatchObject({ result: { exitCode: 1 } });
+      expect(mockCreateE2BPtyHandle).not.toHaveBeenCalled();
+    },
+  );
 
   test("injects the idle timeout into cloud interactive browser shells", async () => {
     const fakeHandle = makeFakeHandle();
@@ -1495,7 +1992,9 @@ exit 7
     expect(mockCreateE2BPtyHandle).toHaveBeenCalledWith(
       e2b,
       expect.objectContaining({
-        envs: { AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000" },
+        envs: {
+          AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
+        },
       }),
     );
     expect(mockPhEvent).toHaveBeenCalledWith(
@@ -1543,6 +2042,8 @@ exit 7
     expect(sandbox.commands.run).toHaveBeenCalledWith(
       expect.stringContaining("agent-browser open https://example.com"),
       expect.anything(),
+      undefined,
+      "terminal_tool",
     );
     for (const [, options] of sandbox.commands.run.mock.calls)
       expect(options).not.toHaveProperty("envVars");
@@ -1560,6 +2061,7 @@ exit 7
     }));
     context.browserSessions = {
       prepare: prepareBrowser,
+      hasHandoffScope: () => true,
     } as unknown as NonNullable<ToolContext["browserSessions"]>;
 
     setTimeout(() => fakeHandle.resolveExit(0), 10);
@@ -1576,7 +2078,7 @@ exit 7
       e2b,
       expect.objectContaining({
         envs: {
-          AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000",
+          AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
           AGENT_BROWSER_SOCKET_DIR: "/dev/shm/owned-browser/sockets",
           AGENT_BROWSER_CONFIG: "/dev/shm/owned-browser/config.json",
           PATH: "/tmp/hackerai-browser-111111111111111111111111/bin:/usr/bin",
@@ -2179,7 +2681,7 @@ exit 7
         if (calledCommand.startsWith("mkdir -p")) {
           return { stdout: "", stderr: "", exitCode: 0 };
         }
-        if (calledCommand === "ps -p 4321") {
+        if (calledCommand.startsWith("ps -p 4321")) {
           return { stdout: "", stderr: "", exitCode: 1 };
         }
         expect(opts?.background).toBe(true);
@@ -2288,6 +2790,15 @@ exit 7
       };
     };
 
+    // A direct background command carries the same internal caller marker,
+    // never as an option the host receives.
+    expect(nonE2B.commands.run).toHaveBeenCalledTimes(1);
+    const [[command, options, ...internal]] = nonE2B.commands.run.mock.calls;
+    expect(command).toContain("sleep 30");
+    expect(options).toMatchObject({ background: true });
+    expect(options).not.toHaveProperty("retainOutput");
+    expect(JSON.stringify(options)).not.toContain("terminal_tool");
+    expect(internal).toEqual([undefined, "terminal_tool"]);
     expect(result.result.pid).toBe(1689);
     expect(result.result.session).toBeUndefined();
     expect(result.result.resumable).toBe(false);
@@ -2334,6 +2845,64 @@ exit 7
       sandbox.commands.run.mock.calls.filter(([command]) =>
         command.includes("setsid nohup"),
       );
+
+    test("installs the handoff guard inside the first detached script before a browser session exists", async () => {
+      const sandbox = makeCloudSandbox(
+        "HACKERAI_BG started 778 1700000000000\n",
+      );
+      const { context } = makeContext({ sandbox });
+      const bin = "/tmp/hackerai-browser-333333333333333333333333/bin";
+      const guard = bin + "/../guard.sh";
+      const prepare = jest.fn(async () => ({ PATH: bin + ":/usr/bin" }));
+      context.browserSessions = {
+        prepare,
+        hasHandoffScope: () => true,
+      } as unknown as NonNullable<ToolContext["browserSessions"]>;
+
+      const started = await runTool(createRunTerminalCmd(context), {
+        command: "bash build.sh",
+        is_background: true,
+        interactive: false,
+      });
+      expect(started).toMatchObject({ result: { status: "running" } });
+      expect(prepare).toHaveBeenCalledWith(sandbox, "gate_only");
+      const launches = launcherCalls(sandbox);
+      expect(launches).toHaveLength(1);
+      const [[launcher, options]] = launches;
+      expect(options).toHaveProperty("envs.PATH", bin + ":/usr/bin");
+      expect(launcher).toContain(
+        `'source ${guard} || exit 75; export BASH_ENV=${guard} PATH=${bin}:"$PATH"; bash build.sh' > "$d/$id.sh"`,
+      );
+    });
+
+    test.each(["rejected", "missing", "invalid"])(
+      "does not launch a detached command when the scoped gate is %s",
+      async (failure) => {
+        const sandbox = makeCloudSandbox(
+          "HACKERAI_BG started 778 1700000000000\n",
+        );
+        const { context } = makeContext({ sandbox });
+        context.browserSessions = {
+          hasHandoffScope: () => true,
+          prepare: async () => {
+            if (failure === "rejected") throw new Error("gate unavailable");
+            return failure === "missing" ? {} : { PATH: "/usr/bin" };
+          },
+        } as unknown as NonNullable<ToolContext["browserSessions"]>;
+        const failed = await runTool(createRunTerminalCmd(context), {
+          command: "bash build.sh",
+          is_background: true,
+          interactive: false,
+        });
+        expect(failed).toMatchObject({ result: { exitCode: 1 } });
+        expect(launcherCalls(sandbox)).toHaveLength(0);
+        expect(
+          sandbox.commands.run.mock.calls.some(([cmd]) =>
+            cmd.includes("build.sh"),
+          ),
+        ).toBe(false);
+      },
+    );
 
     test("keeps execution provenance and the handle when the started notice cannot stream", async () => {
       const sandbox = makeCloudSandbox(
@@ -2384,6 +2953,7 @@ exit 7
       // The launcher returns once the detached process records its PID; the
       // service itself is not an E2B command and has no deadline.
       expect(launcherOptions?.background).toBeUndefined();
+      expect(launcherOptions).not.toHaveProperty("retainOutput");
       expect(launcherOptions?.timeoutMs).toBeLessThanOrEqual(60_000);
       expect(background.result).toMatchObject({
         status: "running",
@@ -3781,5 +4351,159 @@ exit 7
 
     expect(result.result.error).toMatch(/spawn failed/);
     expect(ptySessionManager.list("chat-1")).toEqual([]);
+  });
+});
+
+describe("run_terminal_cmd — E2B foreground output retention", () => {
+  type StartOptions = {
+    background?: boolean;
+    retainOutput?: boolean;
+    onStdout?: (data: string) => void | Promise<void>;
+    onStderr?: (data: string) => void | Promise<void>;
+  };
+  type Chunk = readonly ["stdout" | "stderr", string];
+
+  // Mirrors e2b's CommandHandle: callbacks receive every chunk, while the
+  // handle and its result also accumulate stdout/stderr unless the command
+  // was started with `retainOutput: false`.
+  const makeSdkSandbox = (
+    chunks: readonly Chunk[],
+    exit: { exitCode: number; error?: string } = { exitCode: 0 },
+  ) => {
+    const handles: Array<{ stdout?: string; stderr?: string }> = [];
+    const write = jest.fn(async (_path: string, _data: string) => undefined);
+    const run = jest.fn(async (command: string, opts?: StartOptions) => {
+      if (!opts?.background) {
+        return {
+          stdout: command === "echo ready" ? "ready\n" : "",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      const retained = opts.retainOutput === false ? undefined : "";
+      const handle = {
+        pid: 4321,
+        stdout: retained,
+        stderr: retained,
+        wait: async () => {
+          for (const [stream, data] of chunks) {
+            if (handle[stream] !== undefined) handle[stream] += data;
+            await (stream === "stdout" ? opts.onStdout : opts.onStderr)?.(data);
+          }
+          if (exit.exitCode !== 0) {
+            throw new (
+              CommandExitError as unknown as new (
+                message?: string,
+                exitCode?: number,
+              ) => Error
+            )(exit.error, exit.exitCode);
+          }
+          return { ...exit, stdout: handle.stdout, stderr: handle.stderr };
+        },
+        kill: jest.fn(async () => true),
+      };
+      handles.push(handle);
+      return handle;
+    });
+    const sandbox = {
+      jupyterUrl: "http://fake",
+      sandboxId: "sandbox-retention",
+      setTimeout: jest.fn(async () => undefined),
+      isRunning: jest.fn(async () => true),
+      files: { write, list: jest.fn(async () => []) },
+      commands: { run },
+    };
+    const startOptions = () =>
+      run.mock.calls.find(([, opts]) => opts?.background)?.[1];
+    return { sandbox, handles, write, startOptions };
+  };
+
+  const runForeground = async (sandbox: unknown) => {
+    const { context } = makeContext({ sandbox });
+    return (await runTool(createRunTerminalCmd(context), {
+      command: "scan target",
+      brief: "run scan",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    })) as { result: Record<string, unknown> & { output: string } };
+  };
+
+  test.each<[string, Chunk[], string]>([
+    [
+      "interleaved stdout and stderr",
+      [
+        ["stdout", "alpha\n"],
+        ["stderr", "warn: beta\n"],
+        ["stdout", "gamma\n"],
+      ],
+      "alpha\nwarn: beta\ngamma\n",
+    ],
+    ["whitespace-only output", [["stdout", "  \n"]], "  \n"],
+    ["no output", [], ""],
+  ])(
+    "reports %s from the streamed handler without SDK retention",
+    async (_label, chunks, expected) => {
+      const { sandbox, handles, startOptions } = makeSdkSandbox(chunks);
+
+      const result = await runForeground(sandbox);
+
+      expect(startOptions()).toMatchObject({
+        background: true,
+        retainOutput: false,
+      });
+      expect(handles).toHaveLength(1);
+      expect(handles[0].stdout).toBeUndefined();
+      expect(result.result).toMatchObject({
+        status: "completed",
+        processStarted: true,
+        exitCode: 0,
+        output: expected,
+      });
+      expect(result.result.error).toBeUndefined();
+    },
+  );
+
+  test.each([
+    [2, "exit status 2"],
+    [-1, "process terminated without exit status"],
+  ])(
+    "keeps streamed output and the SDK error for exit %d",
+    async (exitCode, error) => {
+      const { sandbox, handles } = makeSdkSandbox(
+        [
+          ["stdout", "partial\n"],
+          ["stderr", "fatal: boom\n"],
+        ],
+        { exitCode, error },
+      );
+
+      const result = await runForeground(sandbox);
+
+      expect(handles[0].stderr).toBeUndefined();
+      expect(result.result).toMatchObject({
+        status: "failed",
+        processStarted: true,
+        exitCode,
+        output: "partial\nfatal: boom\n",
+        error,
+      });
+    },
+  );
+
+  test("saves truncated output that the SDK did not retain", async () => {
+    const fullOutput = "streamed scan line\n".repeat(30_000);
+    const { sandbox, handles, write } = makeSdkSandbox([
+      ["stdout", fullOutput],
+    ]);
+
+    const result = await runForeground(sandbox);
+
+    expect(handles[0].stdout).toBeUndefined();
+    const saved = write.mock.calls.find(([, data]) => data === fullOutput);
+    expect(saved).toBeDefined();
+    expect(result.result.output).toContain(saved![0]);
+    expect(result.result.output.length).toBeLessThan(fullOutput.length);
+    expect(result.result).toMatchObject({ status: "completed", exitCode: 0 });
   });
 });

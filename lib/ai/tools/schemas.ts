@@ -79,9 +79,9 @@ ${commandCompositionGuidance}
 3. For ANY commands that would require user interaction, ASSUME THE USER IS NOT AVAILABLE TO INTERACT and PASS THE NON-INTERACTIVE FLAGS (e.g. --yes for npx).
 ${pagerGuidance}
 ${longRunningGuidance}
-6. Dont include any newlines in the command.
+6. Keep each command on one line, except a quoted heredoc when a tool reads stdin (such as \`agent-browser eval --stdin\`). Never send a multi-line command to Windows cmd.exe.
 ${largeOutputGuidance}
-8. Install missing tools when needed: Use \`apt install tool\` or \`pip install package\` (no sudo needed in container).
+8. Install missing packages non-interactively when needed: in the Cloud container (running as \`root\` on Kali), use \`apt-get update && apt-get install -y <pkg>\`, or a virtualenv / \`pip3 install --break-system-packages <pkg>\`. On Local/Desktop hosts, respect the host's permissions and user installation rules.
 9. After creating files that the user needs (reports, scan results, generated documents), use the get_terminal_files tool to share them as downloadable attachments.
 10. Choose scope and execution intensity from the user's objective, target behavior, and available resources. Adapt when errors, throttling, or diminishing returns appear. Preserve useful progress and inspect existing sessions, execution records, and artifacts before repeating work. A wait expiring is not a process failure: continue the returned session. Finish when the requested outcome is supported by evidence, and state any remaining uncertainty.
 11. When users make vague requests (e.g., "do recon", "scan this", "check security"), start with fast, lightweight tools and quick scans to provide initial results quickly. Use comprehensive/deep scans only when explicitly requested or after initial findings warrant deeper investigation.
@@ -247,12 +247,6 @@ export const FILE_ACTIONS_WITH_VIEW = [
   "append",
   "edit",
 ] as const;
-export const FILE_ACTIONS_TEXT_ONLY = [
-  "read",
-  "write",
-  "append",
-  "edit",
-] as const;
 export type FileToolAction = (typeof FILE_ACTIONS_WITH_VIEW)[number];
 
 const fileEditSchema = z.object({
@@ -309,9 +303,8 @@ export const createFileToolSchema = ({
     "Text content returned by this tool may prefix each line using the right-aligned, six-character LINE_NUMBER|LINE_CONTENT format. Treat LINE_NUMBER| as metadata, not as part of the file content.",
     "If the range parameter is not specified, the entire file will be read by default.",
     "Oversized files are not loaded in full; read will return file metadata and range guidance instead.",
-    "DO NOT use the range parameter when reading a file for the first time; if the content is too long and gets truncated, the result will include range hints.",
-    "DO NOT read files that were just written, as their content remains in context.",
-    "Choose appropriate file extensions based on file content and syntax, e.g. Markdown syntax MUST use .md extension.",
+    "Omit range when reading a small file in full; pass a specific line range when inspecting a known region of a large file or following truncation range hints.",
+    "Do not reread a file right after a confirmed successful write; its content remains in context. After a failed, partial, or unknown-outcome write, read it to verify.",
   ];
   const instructionsDescription = instructions
     .filter((instruction): instruction is string => Boolean(instruction))
@@ -586,7 +579,6 @@ export const createWebSearchToolSchema = ({
 - MUST use this tool to access up-to-date or external information when needed; DO NOT rely solely on internal knowledge
 - Each search MUST contain exactly 1 to 3 \`queries\` (NEVER more than 3). Queries MUST be variants of the same intent (i.e., query expansions), NOT different goals
 - For non-English queries, MUST include at least one English query as the final variant to expand coverage
-- For complex searches, MUST break down into step-by-step searches instead of using a single complex query
 - Access multiple URLs from search results for comprehensive information or cross-validation
 - CAN use Google dork syntax (site:, filetype:, inurl:, intitle:, etc.) for targeted reconnaissance and pentest enumeration
 - Only use \`time\` parameter when explicitly required by task, otherwise leave time range unrestricted
@@ -1270,7 +1262,9 @@ Use this tool only after all of the following are true:
 - Populate code_locations whenever source code is available, after reading the actual file
 - Verify start_line and end_line instead of guessing; fix_before must be a verbatim copy of exactly that range and fix_after must be the complete replacement
 - Split non-contiguous changes into separate labeled code locations and do not duplicate the same change
-- Pass bare CVE/CWE identifiers only when certain; omit unknown identifiers instead of sending empty strings, and prefer the most specific applicable CWE
+- Pass bare CVE/CWE identifiers (CWE-89, not a name) only when certain; omit unknown identifiers instead of sending empty strings
+- Use the most specific applicable CWE. Never use broad parent CWEs such as CWE-20, CWE-74, CWE-200, CWE-284 or CWE-693; choose a specific child or omit the CWE
+- Common specific CWEs: CWE-79 XSS, CWE-89 SQL injection, CWE-78 OS command injection, CWE-94 code injection, CWE-22 path traversal, CWE-611 XXE, CWE-502 unsafe deserialization, CWE-918 SSRF, CWE-352 CSRF, CWE-601 open redirect, CWE-434 unrestricted file upload, CWE-287 improper authentication, CWE-306 missing authentication for a critical function, CWE-862 missing authorization, CWE-863 incorrect authorization, CWE-639 IDOR (authorization bypass through a user-controlled key), CWE-798 hard-coded credentials, CWE-327 broken or risky cryptography
 - CVSS 3.1 must include all eight base metrics; the server calculates the score and severity
 - Choose Base metrics from the exploitability and impact demonstrated by the evidence and working PoC, not a theoretical worst case
 - Score the privileges the attacker must already have before exploiting this vulnerability; do not treat credentials or access obtained through another vulnerability as free prerequisites
@@ -1346,7 +1340,7 @@ export type UpdateVulnerabilityReportToolInput = z.infer<
 
 export const updateVulnerabilityReportTool = tool({
   description: `Correct an existing confirmed vulnerability report in the current chat without creating a second finding. Read get_report first and supply its updated_at as expected_updated_at. Supply only changed report fields plus a concise reason. The server validates the complete merged report, recalculates CVSS/category, and rejects duplicates and stale writes. Original finding ID, source provenance, creation time, and closure state are preserved.
-Use the same proof, formatting, capture, impact, and CVSS requirements as create_vulnerability_report. Evidence remains literal plain text. Supply the full replacement evidence_refs array when changing captures; [] clears it. The existing sandbox checks new references without booting an environment; unavailable checks preserve the correction with an explicit warning. Optional endpoint/method/CVE/CWE/code locations may be cleared with null. Every corrected report must include confidence, counterevidence, severity-change conditions, and a confidence rationale when confidence is low or medium. Supply missing assessment fields when correcting a legacy report. CVSS changes must include all eight base metrics. If existing prose is malformed, correct its formatting too. If a result is uncertain or reports conflict, read again and reconcile before retrying. Never overwrite another edit blindly. This does not close, reopen, delete, or change the source of a finding.`,
+Use the same proof, formatting, capture, impact, CVE/CWE, and CVSS requirements as create_vulnerability_report; when setting a CWE, use a specific one and never a broad parent such as CWE-20, CWE-74, CWE-200, CWE-284 or CWE-693. Evidence remains literal plain text. Supply the full replacement evidence_refs array when changing captures; [] clears it. The existing sandbox checks new references without booting an environment; unavailable checks preserve the correction with an explicit warning. Optional endpoint/method/CVE/CWE/code locations may be cleared with null. Every corrected report must include confidence, counterevidence, severity-change conditions, and a confidence rationale when confidence is low or medium. Supply missing assessment fields when correcting a legacy report. CVSS changes must include all eight base metrics. If existing prose is malformed, correct its formatting too. If a result is uncertain or reports conflict, read again and reconcile before retrying. Never overwrite another edit blindly. This does not close, reopen, delete, or change the source of a finding.`,
   inputSchema: updateVulnerabilityReportToolInputSchema,
 });
 

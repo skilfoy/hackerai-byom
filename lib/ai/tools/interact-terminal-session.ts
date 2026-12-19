@@ -7,7 +7,10 @@ import {
 } from "./utils/pty-session-manager";
 import {
   cleanPtyForUI,
+  formatPersistedRawSnapshot,
   getSessionSnapshots,
+  MAX_PERSISTED_RAW_SNAPSHOT_BYTES,
+  slicePtyTailBytes,
   type PtyParserLogContext,
 } from "./utils/pty-output-formatter";
 import {
@@ -186,11 +189,14 @@ export const createInteractTerminalSession = (context: ToolContext) => {
       };
 
       const emitPriorContext = (session: PtySession) => {
-        // Send raw snapshot bytes to preserve ANSI colors for xterm.js rendering
-        const prior = ptySessionManager.snapshot(session);
-        if (prior.byteLength > 0) emitTerminal(prior);
-        // Mark snapshot as consumed so subsequent consumeDelta calls don't repeat it
-        ptySessionManager.consumeDelta(session);
+        // Stream only newly arrived unconsumed bytes (capped tail) instead of
+        // replaying the full 256 KiB ring buffer on every send/wait call.
+        const delta = ptySessionManager.consumeDelta(session);
+        if (delta.byteLength > 0) {
+          emitTerminal(
+            slicePtyTailBytes(delta, MAX_PERSISTED_RAW_SNAPSHOT_BYTES),
+          );
+        }
       };
 
       // Reads the (internal) `exitedNaturally` field. The session stays
@@ -254,7 +260,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         sessionIdToCheck: string,
         expected: TerminalReviewState,
       ): boolean => {
-        const current = ptySessionManager.get(chatId, sessionIdToCheck);
+        const current = ptySessionManager.get(ptyScopeId, sessionIdToCheck);
         if (!current || current !== expected.session) return true;
         const currentExit = peekSessionExit(current);
         return (
@@ -561,12 +567,20 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           ptySessionManager,
           session,
           buildPtyParserLogContext(session.sessionId),
+          context.redactSavedLoginText,
         );
+        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         return {
           result: {
-            output: capOutput(stripAnsi(new TextDecoder().decode(delta))),
+            output: capOutput(
+              context.redactSavedLoginText
+                ? context.redactSavedLoginText(decodedDelta)
+                : decodedDelta,
+            ),
             sessionSnapshot: snapshots.cleaned,
-            rawSnapshot: snapshots.raw,
+            ...(snapshots.raw !== undefined
+              ? { rawSnapshot: snapshots.raw }
+              : {}),
             ...(session.bufferTruncated ? { bufferTruncated: true } : {}),
             // The terminal may have ended, or lost its outcome, during the
             // wait; a still-active terminal adds nothing.
@@ -599,12 +613,20 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           ptySessionManager,
           session,
           buildPtyParserLogContext(session.sessionId),
+          context.redactSavedLoginText,
         );
         const exited = alreadyExited ?? (await peekExited(session));
+        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         const out: Record<string, unknown> = {
-          output: capOutput(stripAnsi(new TextDecoder().decode(delta))),
+          output: capOutput(
+            context.redactSavedLoginText
+              ? context.redactSavedLoginText(decodedDelta)
+              : decodedDelta,
+          ),
           sessionSnapshot: snapshots.cleaned,
-          rawSnapshot: snapshots.raw,
+          ...(snapshots.raw !== undefined
+            ? { rawSnapshot: snapshots.raw }
+            : {}),
         };
         if (session.bufferTruncated) out.bufferTruncated = true;
         Object.assign(out, terminalExitFields(exited));
@@ -618,17 +640,27 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         const { session } = lookup;
 
         const snapshot = ptySessionManager.snapshot(session);
-        if (snapshot.byteLength > 0) emitTerminal(snapshot);
-        await drainEmitQueue();
         const rawText = new TextDecoder().decode(snapshot);
+        const redactedRaw = context.redactSavedLoginText
+          ? context.redactSavedLoginText(rawText)
+          : rawText;
+        const strippedRaw = stripAnsi(redactedRaw);
+        const persistedRaw = formatPersistedRawSnapshot(redactedRaw);
         return {
           result: {
-            output: capOutput(stripAnsi(rawText)),
+            output: capOutput(
+              context.redactSavedLoginText
+                ? context.redactSavedLoginText(strippedRaw)
+                : strippedRaw,
+            ),
             sessionSnapshot: await cleanPtyForUI(
               rawText,
               buildPtyParserLogContext(session.sessionId),
+              context.redactSavedLoginText,
             ),
-            rawSnapshot: rawText,
+            ...(persistedRaw !== undefined
+              ? { rawSnapshot: persistedRaw }
+              : {}),
             ...(session.bufferTruncated ? { bufferTruncated: true } : {}),
             ...terminalExitFields(
               (await peekExited(session)) ?? peekSessionExit(session),
@@ -825,6 +857,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
       }
       const {
         rawSnapshot: _rawSnapshot,
+        sessionSnapshot: _sessionSnapshot,
         callTiming: _callTiming,
         ...rest
       } = result as Record<string, unknown>;

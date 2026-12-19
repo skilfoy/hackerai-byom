@@ -16,6 +16,7 @@ import {
 } from "./lib/fileUploadScope";
 import { checkFileUploadRateLimit } from "./fileActions";
 import { validateUploadPolicy } from "../lib/utils/upload-policy";
+import { checksumUploadPrefix } from "../lib/constants/s3";
 import { hasPaidEntitlement } from "../lib/auth/entitlements";
 import { resolveSignedIdentityEntitlements } from "../lib/auth/entitlement-recovery-record";
 
@@ -36,6 +37,8 @@ type FileRecord = {
   size: number;
   auxiliary_vision_description?: string;
   auxiliary_vision_model?: string;
+  image_validated?: boolean;
+  validated_media_type?: string;
 } | null;
 
 const s3StorageRegionValidator = v.union(
@@ -74,6 +77,8 @@ const serviceFileUrlInfoValidator = v.object({
   name: v.string(),
   auxiliaryVisionDescription: v.optional(v.string()),
   auxiliaryVisionModel: v.optional(v.string()),
+  imageValidated: v.optional(v.boolean()),
+  validatedMediaType: v.optional(v.string()),
 });
 
 type ServiceFileUrlInfo = {
@@ -83,6 +88,8 @@ type ServiceFileUrlInfo = {
   name: string;
   auxiliaryVisionDescription?: string;
   auxiliaryVisionModel?: string;
+  imageValidated?: boolean;
+  validatedMediaType?: string;
 };
 
 const MAX_SERVICE_FILE_URL_BATCH_SIZE = 50;
@@ -100,6 +107,7 @@ export const generateS3UploadUrlAction = action({
   args: {
     fileName: v.string(),
     contentType: v.string(),
+    checksumSHA256: v.optional(v.string()),
     size: v.optional(v.number()),
     mode: v.optional(v.union(v.literal("ask"), v.literal("agent"))),
     storageRegion: v.optional(s3StorageRegionValidator),
@@ -126,6 +134,11 @@ export const generateS3UploadUrlAction = action({
     }
 
     assertExpectedUploadScope(identity, args.expectedUploadScope);
+    if (
+      args.checksumSHA256 !== undefined &&
+      !/^[A-Za-z0-9+/]{43}=$/.test(args.checksumSHA256)
+    )
+      throw new Error("Invalid SHA-256 upload checksum");
 
     // Validate inputs
     if (!args.fileName || args.fileName.trim().length === 0) {
@@ -203,20 +216,14 @@ export const generateS3UploadUrlAction = action({
 
     try {
       // Generate presigned upload URL with user-scoped S3 key
-      const { uploadUrl, s3Key, storageLocation } = args.storageRegion
-        ? await generateS3UploadUrl(
-            args.fileName,
-            args.contentType,
-            userId,
-            args.size,
-            args.storageRegion,
-          )
-        : await generateS3UploadUrl(
-            args.fileName,
-            args.contentType,
-            userId,
-            args.size,
-          );
+      const { uploadUrl, s3Key, storageLocation } = await generateS3UploadUrl(
+        args.fileName,
+        args.contentType,
+        userId,
+        args.size,
+        args.storageRegion,
+        args.checksumSHA256,
+      );
 
       await ctx.runMutation(internal.fileStorage.createPendingS3File, {
         s3Key,
@@ -456,6 +463,11 @@ export const getFileUrlInfosByFileIdsAction = action({
             }
 
             if (file.s3_key) {
+              // Older URLs can replace the object while valid. Always
+              // revalidate these downloads, even if a previous turn passed.
+              const bound = file.s3_key.startsWith(
+                checksumUploadPrefix(args.userId),
+              );
               return {
                 url: await generateFileDownloadUrl(file),
                 sizeBytes: file.size,
@@ -463,6 +475,12 @@ export const getFileUrlInfosByFileIdsAction = action({
                 name: file.name,
                 auxiliaryVisionDescription: file.auxiliary_vision_description,
                 auxiliaryVisionModel: file.auxiliary_vision_model,
+                ...(bound && file.image_validated !== undefined
+                  ? { imageValidated: file.image_validated }
+                  : {}),
+                ...(bound && file.validated_media_type !== undefined
+                  ? { validatedMediaType: file.validated_media_type }
+                  : {}),
               };
             }
 

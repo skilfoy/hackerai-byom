@@ -60,13 +60,60 @@ Existing workspaces retain their identity, generation and files. Both `v12`
 and `v13` remain eligible for guarded recovery, and Agent browser guidance
 follows the attached workspace rather than the latest template.
 
+## Temporary storage
+
+The image keeps `/tmp` on the root disk and limits `/dev/shm` to 512 MiB. By
+default systemd backs both with memory, half of RAM each, and that memory
+cannot be reclaimed by killing a process: filling them left the guest agent
+unresponsive and the workspace resumable only by cold reboot. `/tmp` now
+survives a cold reboot and counts against disk space; systemd removes files
+unused for 10 days. A workspace created from an earlier build keeps its
+memory-backed `/tmp`, because a rebuild changes new workspaces only. With the
+`cloud-workspace-temp-storage-guard` flag on, connecting to such a workspace
+shrinks its `/tmp` to 1 GiB and `/dev/shm` to 512 MiB, or to current usage
+plus 128 MiB, without removing files. It also prepares the workspace so the
+next cold reboot keeps `/tmp` on disk. A full mount then reports "No space
+left on device" instead of freezing the workspace.
+
+The guard runs at most once a minute per workspace across servers, claimed in
+Redis (`cloud_workspace_temp_storage_guard:v1:<sandboxId>`). Once both mounts
+are bounded or on disk it checks that workspace again after 24 hours; a
+failure, or a mount it could not inspect or shrink, is retried after a minute.
+Without Redis the guard does not run. Each run logs one outcome: `applied`,
+`protected`, `incomplete`, `unrecognized` or `failed`.
+
+## Workspace size
+
+Builds are resizable: a workspace starts at 4 vCPU and 4096 MiB and can run at
+up to 8 vCPU and 8192 MiB (`CLOUD_WORKSPACE_TEMPLATE_RESOURCES`). E2B applies a
+size only when it creates or resumes a workspace. CPU can go up or down; memory
+only grows. A workspace created from an earlier, fixed-size build keeps its size
+for life, and E2B refuses a new size with HTTP 400 before resuming anything.
+
+With the `cloud-workspace-resizing` flag on, a paid user can choose Standard
+(4 vCPU, 4 GB) or Performance (4 vCPU, 8 GB) in Settings → Agents. A paused
+workspace resumes at the chosen size, and a new one is created at it. An
+out-of-memory kill is recorded for diagnostics. Increasing memory requires
+selecting Performance. Sandbox time is charged for what runs, capped at the
+chosen size because E2B retains memory after a downgrade. A refused size is
+remembered per workspace in Redis
+(`cloud_workspace_size:v1:<sandboxId>`) and not requested again. PostHog
+events: `cloud_workspace_resized`, `cloud_workspace_resize_refused` and
+`cloud_workspace_memory_observed` (peak memory after a kill, and daily for
+workspaces larger than Standard).
+
+Resizing requires resizable templates to be enabled for the E2B team, whose
+limit is 8 vCPU and 8 GiB per sandbox. Rebuild and promote each template before turning the
+flag on; until then every workspace is fixed-size and the flag has no effect
+beyond the refusals.
+
 ## Upgrading envd and existing workspaces
 
 E2B provisions the guest agent, envd, during a template rebuild. The installed
 SDK recommends rebuilding to obtain the latest sandbox agent; it does not expose
 an envd version option on `Template.build`. Keep the provider-managed agent out
 of the Dockerfile. All builds here use whole-build `skipCache: true` with the
-existing 4 vCPU / 4096 MiB allocation. A rebuild is the upgrade mechanism, but
+resizable allocation described under [Workspace size](#workspace-size). A rebuild is the upgrade mechanism, but
 does not prove which agent the hosted regional service supplied. Record and
 verify its actual version before accepting the build. Do not infer an automatic
 update minimum from the SDK package version or the application's `sandboxVersion`.

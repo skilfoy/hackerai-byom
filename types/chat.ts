@@ -36,7 +36,7 @@ export function coerceAgentPermissionMode(value: unknown): AgentPermissionMode {
 
 export type SelectedModel =
   | "auto"
-  | "hackerai-standard"
+  | "hackerai-fast"
   | "hackerai-pro"
   | "hackerai-max"
   | ByomSelectedModel;
@@ -60,7 +60,7 @@ export const isByomSelectedModel = (
 
 export const SELECTABLE_MODELS: readonly SelectedModel[] = [
   "auto",
-  "hackerai-standard",
+  "hackerai-fast",
   "hackerai-pro",
   "hackerai-max",
   ...BYOM_SELECTED_MODELS,
@@ -70,8 +70,9 @@ export const SELECTABLE_MODELS: readonly SelectedModel[] = [
  * Map of legacy ids to the current `SelectedModel` union. Covers two prior
  * shapes:
  *   1. Underlying-model ids from before the HackerAI tier rebrand.
- *   2. `hackerai-lite` from the short-lived first naming of the entry tier
- *      (renamed to `hackerai-standard` because Lite mis-described the entry tier).
+ *   2. Earlier names of the entry tier: `hackerai-lite`, then
+ *      `hackerai-standard` (high reasoning). The entry tier is now
+ *      `hackerai-fast`, the same model at low reasoning.
  * Used by `coerceSelectedModel` to migrate values on read.
  */
 export const LEGACY_MODEL_ID_MAP: Record<string, SelectedModel> = {
@@ -79,15 +80,18 @@ export const LEGACY_MODEL_ID_MAP: Record<string, SelectedModel> = {
   // resolves to HackerAI Pro's current provider route.
   "sonnet-4.6": "hackerai-pro",
   "opus-4.6": "hackerai-max",
-  "gemini-3-flash": "hackerai-standard",
-  "kimi-k2.6": "hackerai-standard",
+  "gemini-3-flash": "hackerai-fast",
+  "kimi-k2.6": "hackerai-fast",
   // Grok was removed from the picker before the tier rebrand. These variants
   // were entry-level alternatives to the auto router,
-  // so map them to Standard rather than dropping the user's preference.
-  "grok-4.1": "hackerai-standard",
-  "grok-4.3": "hackerai-standard",
-  "grok-4.5": "hackerai-standard",
-  "hackerai-lite": "hackerai-standard",
+  // so map them to the entry tier rather than dropping the user's preference.
+  "grok-4.1": "hackerai-fast",
+  "grok-4.3": "hackerai-fast",
+  "grok-4.5": "hackerai-fast",
+  "hackerai-lite": "hackerai-fast",
+  // Stored selections, queued messages, goals and in-flight runs created
+  // before the rename keep working on the entry tier.
+  "hackerai-standard": "hackerai-fast",
 };
 
 /**
@@ -194,11 +198,15 @@ type MaxModelEntitlementOptions = {
   extraUsageConfig?: ExtraUsageAvailability | null;
 };
 
+/** Pro+ and Ultra use their included allowance for Max before Extra Usage. */
+const hasIncludedMax = (subscription: SubscriptionTier): boolean =>
+  subscription === "ultra" || subscription === "pro-plus";
+
 export function canUseMaxModel(
   subscription: SubscriptionTier,
   options: MaxModelEntitlementOptions = {},
 ): boolean {
-  if (subscription === "ultra") return true;
+  if (hasIncludedMax(subscription)) return true;
   if (subscription === "free") return false;
   return (
     options.extraUsageAvailable ?? canUseExtraUsage(options.extraUsageConfig)
@@ -213,7 +221,7 @@ export function withExtraUsageBillingForModel(
   if (
     !extraUsageConfig ||
     model !== "hackerai-max" ||
-    subscription === "ultra"
+    hasIncludedMax(subscription)
   ) {
     return extraUsageConfig;
   }
@@ -610,6 +618,9 @@ export type MessageMetadata = {
   generationStartedAt?: number;
   generationTimeMs?: number;
   recoverySourceMessageId?: string;
+  /** SDK-generated message IDs can differ from the run that wrote them. */
+  triggerRunId?: string;
+  localContinuationRunId?: string;
   /** Saved after an explicit Stop ended this turn; never inferred locally. */
   userStopped?: boolean;
 };
@@ -620,6 +631,22 @@ export type ChatMessage = UIMessage<MessageMetadata> & {
   sourceMessageId?: string;
 };
 
+/** Portion of an included deduction still held in its latest allowance cycle. */
+export type IncludedUsageDebit = {
+  cycleId: string;
+  remainingPoints: number;
+};
+
+/** Unrefunded points held against an applied wallet debit. */
+export type ExtraUsageDebit = {
+  operationId: string;
+  remainingPoints: number;
+};
+
+export type ExtraUsageRefundAllocation = ExtraUsageDebit & {
+  amountPoints: number;
+};
+
 export type RateLimitInfo = {
   remaining: number;
   resetTime: Date;
@@ -628,8 +655,10 @@ export type RateLimitInfo = {
   monthly?: { remaining: number; limit: number; resetTime: Date };
   // Included-bucket points deducted for potential refund on error
   pointsDeducted?: number;
+  includedUsageDebit?: IncludedUsageDebit;
   // Extra usage points deducted (only set when extra usage balance was used)
   extraUsagePointsDeducted?: number;
+  extraUsageDebits?: readonly ExtraUsageDebit[];
   /** Durable operation identity of the initial wallet debit, if any. */
   extraUsageAdmissionOperationId?: string;
   // True when rate limiting was skipped (Redis not configured)

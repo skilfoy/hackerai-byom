@@ -33,4 +33,38 @@ describe("createOpenRouterCacheSessionId", () => {
       }),
     ).not.toBe(baseline);
   });
+
+  it("isolates receipt destinations without changing affinity between steps", () => {
+    const production = { ...input, receiptEnvironment: "production" as const };
+    const id = createOpenRouterCacheSessionId(production);
+    expect(id).toMatch(/^hackerai-production-agent-v1-[A-Za-z0-9_-]{43}$/);
+    expect(createOpenRouterCacheSessionId({ ...production })).toBe(id);
+    expect(
+      createOpenRouterCacheSessionId({
+        ...input,
+        receiptEnvironment: "preview",
+      }),
+    ).toMatch(/^hackerai-preview-agent-v1-/);
+    expect(createOpenRouterCacheSessionId({ ...production, mode: "ask" })).toBe(
+      createOpenRouterCacheSessionId({ ...input, mode: "ask" }),
+    );
+    expect(
+      createOpenRouterCacheSessionId({ ...production, recoveryKey: "retry" }),
+    ).not.toBe(id);
+  });
+
+  // Within each environment, only a recovery request
+  // leaves the provider its session is pinned to.
+  it("starts a separate session only for a recovery key", () => {
+    const baseline = createOpenRouterCacheSessionId(input);
+    expect(
+      createOpenRouterCacheSessionId({ ...input, recoveryKey: undefined }),
+    ).toBe(baseline);
+    const recovery = createOpenRouterCacheSessionId({
+      ...input,
+      recoveryKey: "run:provider-skip",
+    });
+    expect(recovery).not.toBe(baseline);
+    expect(recovery).toMatch(/^hackerai-cache-v1-[A-Za-z0-9_-]{43}$/);
+  });
 });

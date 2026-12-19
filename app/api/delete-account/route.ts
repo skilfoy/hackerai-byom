@@ -14,6 +14,14 @@ import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandbox";
 import { ACCOUNT_CLEANUP_IN_PROGRESS_CODE } from "@/lib/account-deletion";
 import {
+  claimEvidenceDeletion,
+  type EvidenceDeletionClaim,
+  evidenceHoldResponse,
+  getEvidenceHoldRefusal,
+} from "@/lib/evidence-holds";
+import { isEvidenceHoldError } from "@/convex/lib/evidenceHolds";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
+import {
   acquireTeamInvitationLock,
   TeamInvitationLockUnavailableError,
   type TeamInvitationLock,
@@ -372,6 +380,7 @@ export const POST = async (req: NextRequest) => {
   const requestId = req.headers.get("x-vercel-id") ?? "unknown";
   const membershipLocks: TeamInvitationLock[] = [];
   const deletedOrganizationIds = new Set<string>();
+  let deletionClaim: EvidenceDeletionClaim | undefined;
 
   const assertMembershipLocksOwned = async () => {
     for (const lock of membershipLocks) {
@@ -385,6 +394,17 @@ export const POST = async (req: NextRequest) => {
       await getUserIDWithFreshLoginContext(req);
     userIdForLog = userId;
     freeQuotaSubjectPresent = Boolean(freeQuotaSubject);
+
+    // A banned account cannot be deleted. Checked before any destructive
+    // step; beginUserDataDeletionByService repeats it in Convex.
+    stage = "check_ban";
+    await assertUserCanAccessChatHistory(userId);
+
+    // A held account cannot be deleted either; the refusal does not say why.
+    // beginUserDataDeletionByService repeats this in Convex.
+    stage = "check_evidence_hold";
+    const holdRefusal = await getEvidenceHoldRefusal(userId);
+    if (holdRefusal) return holdRefusal;
 
     // List all org memberships for this user
     // NOTE: Pagination not required - users can only have one organization (max 2 if something goes wrong)
@@ -487,6 +507,12 @@ export const POST = async (req: NextRequest) => {
       ],
       "account-deleted",
     );
+
+    // Every later step destroys data outside Convex or cannot be undone.
+    // Recheck holds atomically and keep operator holds out until the request
+    // ends; a retry claims and rechecks again.
+    stage = "claim_evidence_deletion";
+    deletionClaim = await claimEvidenceDeletion(userId);
 
     stage = "terminate_cloud_sandboxes";
     // Keep below-threshold lifecycle events on both success and failure paths.
@@ -599,6 +625,8 @@ export const POST = async (req: NextRequest) => {
     if (error instanceof ChatSDKError) {
       return error.toResponse();
     }
+    // A hold placed after the early check is caught inside Convex.
+    if (isEvidenceHoldError(error)) return evidenceHoldResponse();
     const message =
       error && typeof error === "object" && "message" in (error as any)
         ? (error as any).message
@@ -623,6 +651,7 @@ export const POST = async (req: NextRequest) => {
     );
     return NextResponse.json({ error: message }, { status: 500 });
   } finally {
+    await deletionClaim?.release();
     for (const lock of membershipLocks.reverse()) {
       try {
         await lock.release();

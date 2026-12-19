@@ -9,6 +9,7 @@ const query = jest.fn();
 const run = jest.fn();
 const close = jest.fn();
 const isDesktopStopUnconfirmedResult = jest.fn();
+const deliveredExitCategory = jest.fn();
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({ query }),
 }));
@@ -17,6 +18,7 @@ jest.mock("@/lib/ai/tools/utils/centrifugo-sandbox", () => ({
     commands: { run },
     close,
     isDesktopStopUnconfirmedResult,
+    deliveredExitCategory,
   })),
 }));
 const input = (extra = {}) =>
@@ -26,20 +28,19 @@ beforeEach(() => {
   query.mockReset();
   run.mockReset();
   isDesktopStopUnconfirmedResult.mockReset().mockReturnValue(false);
+  deliveredExitCategory.mockReset().mockReturnValue(undefined);
   process.env.CONVEX_SERVICE_ROLE_KEY = "test";
   process.env.CENTRIFUGO_WS_URL = "wss://test.invalid";
   process.env.CENTRIFUGO_TOKEN_SECRET = "test";
-  query
-    .mockResolvedValueOnce("desktop-environment:machine")
-    .mockResolvedValueOnce([
-      {
-        connectionId: "session",
-        environmentId: "machine",
-        isDesktop: true,
-        name: "Test Mac",
-        osInfo: { platform: "darwin" },
-      },
-    ]);
+  query.mockResolvedValue([
+    {
+      connectionId: "session",
+      environmentId: "machine",
+      isDesktop: true,
+      name: "Test Mac",
+      osInfo: { platform: "darwin" },
+    },
+  ]);
   run.mockResolvedValue({
     exitCode: 0,
     stdout: JSON.stringify({
@@ -50,22 +51,27 @@ beforeEach(() => {
     }),
   });
 });
-it("targets the owner's selected connection and returns its root", async () => {
+it("targets the owner's selected connection with a single listConnections query and returns its root", async () => {
   expect(
-    await accessLocalWorkspaceFiles("owner", "environment:machine", input()),
+    await accessLocalWorkspaceFiles(
+      "owner",
+      "desktop-environment:machine",
+      input(),
+    ),
   ).toMatchObject({
     sandboxId: "session",
     root: "/home/test",
     environmentLabel: "Test Mac",
   });
-  expect(query.mock.calls[1][1]).toMatchObject({ userId: "owner" });
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(query.mock.calls[0][1]).toMatchObject({ userId: "owner" });
   expect(close).toHaveBeenCalled();
 });
 it("rejects a pinned session change without issuing any command", async () => {
   await expect(
     accessLocalWorkspaceFiles(
       "owner",
-      "environment:machine",
+      "desktop-environment:machine",
       input({ sandboxId: "old-session" }),
     ),
   ).rejects.toMatchObject({ code: "workspace_changed" });
@@ -74,12 +80,15 @@ it("rejects a pinned session change without issuing any command", async () => {
 it("never chooses another local computer when the selected one is absent", async () => {
   query
     .mockReset()
-    .mockResolvedValueOnce("environment:missing")
     .mockResolvedValueOnce([
       { connectionId: "session", environmentId: "other", name: "Other" },
     ]);
   expect(
-    await accessLocalWorkspaceFiles("owner", "environment:missing", input()),
+    await accessLocalWorkspaceFiles(
+      "owner",
+      "desktop-environment:missing",
+      input(),
+    ),
   ).toMatchObject({ state: "disconnected" });
   expect(run).not.toHaveBeenCalled();
 });
@@ -89,7 +98,7 @@ it("releases the relay on failures and preserves a file-change error", async () 
     stdout: JSON.stringify({ error: "file_changed" }),
   });
   await expect(
-    accessLocalWorkspaceFiles("owner", "environment:machine", input()),
+    accessLocalWorkspaceFiles("owner", "desktop-environment:machine", input()),
   ).rejects.toMatchObject({ code: "file_changed" });
   expect(close).toHaveBeenCalled();
 });
@@ -106,11 +115,144 @@ it.each([
       (result) => result === failed && stopUnconfirmed,
     );
     await expect(
-      accessLocalWorkspaceFiles("owner", "environment:machine", input()),
+      accessLocalWorkspaceFiles(
+        "owner",
+        "desktop-environment:machine",
+        input(),
+      ),
     ).rejects.toMatchObject({ code, status: 503 });
     expect(close).toHaveBeenCalled();
   },
 );
+
+describe("delivered exit attribution", () => {
+  const failed = { exitCode: 127, stdout: "", stderr: "secret stderr" };
+  const reject = (extra = {}) =>
+    accessLocalWorkspaceFiles(
+      "owner",
+      "desktop-environment:machine",
+      input(extra),
+    ).then(
+      () => {
+        throw new Error("expected a rejection");
+      },
+      (error: unknown) => error,
+    );
+  beforeEach(() => {
+    run.mockResolvedValue(failed);
+    // Only the exact registered result object yields a label.
+    deliveredExitCategory.mockImplementation((result) =>
+      result === failed ? "exit_127" : undefined,
+    );
+  });
+
+  it("attaches the exact result's closed exit label to a failed list", async () => {
+    const error = await reject();
+    expect(error).toMatchObject({
+      code: "local_reader_unavailable",
+      status: 503,
+    });
+    expect((error as { diagnostics?: unknown }).diagnostics).toEqual({
+      local_reader_delivered_exit_v1: "exit_127",
+    });
+    expect(JSON.stringify(error)).not.toContain("secret");
+    expect(close).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["empty", ""],
+    ["python_traceback", "Traceback (most recent call last):\nsecret frame"],
+    ["python_traceback", "Traceback (most recent call last):\r\nsecret frame"],
+    ["xcode_select", "xcode-select: note: secret tools prompt\nsecret more"],
+    ["other", "secret stderr"],
+    ["other", "secret line\nTraceback (most recent call last):\nsecret"],
+    ["other", "secret line\nxcode-select: note: secret"],
+    ["other", " Traceback (most recent call last):\nsecret"],
+    ["other", "Traceback (most recent call last): secret\nsecret"],
+  ])(
+    "adds the closed %s stderr class to a delivered exit_1 list",
+    async (stderrClass, stderr) => {
+      const exit1 = { exitCode: 1, stdout: "", stderr };
+      run.mockResolvedValue(exit1);
+      deliveredExitCategory.mockImplementation((result) =>
+        result === exit1 ? "exit_1" : undefined,
+      );
+      const error = await reject();
+      expect(error).toMatchObject({
+        code: "local_reader_unavailable",
+        status: 503,
+      });
+      expect((error as { diagnostics?: unknown }).diagnostics).toEqual({
+        local_reader_delivered_exit_v1: "exit_1",
+        local_reader_exit_1_stderr_v1: stderrClass,
+      });
+      expect(JSON.stringify(error)).not.toContain("secret");
+      expect(close).toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["copied result", {}, false],
+    ["non-list", { action: "status" }, true],
+  ] as const)(
+    "omits stderr for exit 1 on a %s",
+    async (_, extra, registered) => {
+      const result = { exitCode: 1, stdout: "", stderr: "secret" };
+      run.mockResolvedValue(registered ? result : { ...result });
+      deliveredExitCategory.mockImplementation((value) =>
+        value === result ? "exit_1" : undefined,
+      );
+      expect(await reject(extra)).toHaveProperty("diagnostics", undefined);
+    },
+  );
+
+  it("omits the label when the returned result is not the registered object", async () => {
+    run.mockResolvedValue({ ...failed });
+    const error = await reject();
+    expect(error).toMatchObject({ code: "local_reader_unavailable" });
+    expect(error).toHaveProperty("diagnostics", undefined);
+  });
+
+  it.each([
+    ["status", { action: "status" }],
+    ["resume", { action: "resume" }],
+    ["preview", { action: "preview", path: "a.txt" }],
+    ["download", { action: "download", path: "a.txt" }],
+  ])("omits the label for the original %s action", async (_action, extra) => {
+    const error = await reject(extra);
+    expect(error).toMatchObject({ code: "local_reader_unavailable" });
+    expect(error).toHaveProperty("diagnostics", undefined);
+  });
+
+  it("keeps a stop-unconfirmed result unlabeled", async () => {
+    isDesktopStopUnconfirmedResult.mockImplementation(
+      (result) => result === failed,
+    );
+    const error = await reject();
+    expect(error).toMatchObject({ code: "desktop_stop_unconfirmed" });
+    expect(error).toHaveProperty("diagnostics", undefined);
+  });
+
+  it("does not consult the exit label for a successful reader", async () => {
+    run.mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        root: "/home/test",
+        entries: [],
+        total: 0,
+        nextOffset: null,
+      }),
+    });
+    await expect(
+      accessLocalWorkspaceFiles(
+        "owner",
+        "desktop-environment:machine",
+        input(),
+      ),
+    ).resolves.toMatchObject({ state: "running" });
+    expect(deliveredExitCategory).not.toHaveBeenCalled();
+  });
+});
 
 it.each([
   ["lookup", () => query.mockReset().mockRejectedValue(new Error("relay"))],
@@ -124,7 +266,7 @@ it.each([
     await expect(
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input(),
         undefined,
         progress,
@@ -151,7 +293,7 @@ it.each(["status", "resume"])(
       }));
       const result = await accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, sandboxId: "session" }),
         root,
       );
@@ -185,7 +327,7 @@ it("labels an unreadable Local list root as the local reader only for list", asy
     const failure = (action: string) =>
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, sandboxId: "session" }),
         root,
       ).catch((error) => error);
@@ -198,17 +340,6 @@ it("labels an unreadable Local list root as the local reader only for list", asy
         os_error_category: "not_directory_or_symlink",
       },
     });
-    query
-      .mockResolvedValueOnce("desktop-environment:machine")
-      .mockResolvedValueOnce([
-        {
-          connectionId: "session",
-          environmentId: "machine",
-          isDesktop: true,
-          name: "Test Mac",
-          osInfo: { platform: "darwin" },
-        },
-      ]);
     const status = await failure("status");
     expect(status).toMatchObject({ code: "unreadable_path", status: 400 });
     expect(status.diagnostics).toBeUndefined();
@@ -234,7 +365,7 @@ it("lets the reader diagnose a moved linked folder instead of using it as the re
     }));
     const error = await accessLocalWorkspaceFiles(
       "owner",
-      "environment:machine",
+      "desktop-environment:machine",
       input({ sandboxId: "session" }),
       join(fixture, "moved-project"),
     ).catch((failure) => failure);
@@ -260,7 +391,7 @@ it.each(["list", "status", "resume", "preview", "download"])(
     await expect(
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, path: "report.txt", sandboxId: "session" }),
       ),
     ).rejects.toThrow();
@@ -276,7 +407,7 @@ it("preserves invalid_request for a chunk request missing its revision", async (
   await expect(
     accessLocalWorkspaceFiles(
       "owner",
-      "environment:machine",
+      "desktop-environment:machine",
       input({
         action: "download",
         path: "report.txt",
@@ -304,7 +435,7 @@ it.each(["preview", "download"])(
     await expect(
       accessLocalWorkspaceFiles(
         "owner",
-        "environment:machine",
+        "desktop-environment:machine",
         input({ action, path: "empty.txt", sandboxId: "session" }),
       ),
     ).resolves.toMatchObject({
@@ -315,3 +446,34 @@ it.each(["preview", "download"])(
     });
   },
 );
+
+it("accepts a 0-byte unchanged preview response when knownRevision matches", async () => {
+  const revision = "b".repeat(64);
+  run.mockResolvedValue({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      root: "/home/test",
+      unchanged: true,
+      size: 1024,
+      revision,
+    }),
+  });
+  const result = await accessLocalWorkspaceFiles(
+    "owner",
+    "desktop-environment:machine",
+    input({
+      action: "preview",
+      path: "report.txt",
+      sandboxId: "session",
+      knownRevision: revision,
+    }),
+  );
+  expect(result).toMatchObject({
+    state: "running",
+    sandboxId: "session",
+    unchanged: true,
+    size: 1024,
+    revision,
+  });
+  expect((result as Record<string, unknown>).data).toBeUndefined();
+});

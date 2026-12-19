@@ -10,11 +10,38 @@ import { z } from "zod";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
-import { failureSchema, type ResumeFailures } from "./failure";
+import {
+  failureSchema,
+  isRepeatedResumeTimeout,
+  type ResumeFailureReason,
+  type ResumeFailures,
+} from "./failure";
 
-export { failureSchema, type ResumeFailures } from "./failure";
+export {
+  failureSchema,
+  type ResumeFailureReason,
+  type ResumeFailures,
+} from "./failure";
 
 export const RECOVERY_FLAG = "cloud-workspace-customer-recovery";
+/**
+ * Separate rollout for offering recovery after E2B refuses a memory restore
+ * because the snapshot captured an unresponsive guest agent. It only widens
+ * what RECOVERY_FLAG users may be offered; a missing flag or failed evaluation
+ * is off.
+ */
+export const GUEST_UNRESPONSIVE_RECOVERY_FLAG =
+  "cloud-workspace-guest-unresponsive-recovery";
+export async function guestUnresponsiveRecoveryEnabled(userId: string) {
+  return (
+    (await getPostHogBooleanFlagDecisionForUser(
+      GUEST_UNRESPONSIVE_RECOVERY_FLAG,
+      userId,
+      undefined,
+      { sendFeatureFlagEvents: false },
+    )) === true
+  );
+}
 export const failureKey = cloudResumeFailureKey;
 export const consentKey = cloudRecoveryConsentKey;
 export const consentSchema = z.object({
@@ -37,6 +64,49 @@ export async function readFailures(userId: string) {
   const raw = await recoveryRedis().get(failureKey(userId));
   return raw === null ? null : failureSchema.parse(raw);
 }
+/** Customer-confirmed recovery is configured here and rolled out to the user. */
+export async function customerRecoveryEnabled(userId: string) {
+  if (!process.env.CLOUD_DISK_RECOVERY_TARGETS) return false;
+  return (
+    (await getPostHogBooleanFlagDecisionForUser(
+      RECOVERY_FLAG,
+      userId,
+      undefined,
+      { sendFeatureFlagEvents: false },
+    )) === true
+  );
+}
+/**
+ * Whether to stop sending resume requests to a workspace whose last two
+ * resumes timed out, and send the customer to recovery instead. Each further
+ * request waits ~70 s for the same hung guest and resets the idle window that
+ * recovery needs, so retrying keeps the customer stuck. Only while recovery is
+ * available to them, and never after a recovery that completed since those
+ * failures. Any read failure keeps today's behaviour: resume normally.
+ */
+export async function resumeTimeoutHoldActive(
+  userId: string,
+  failures: ResumeFailures,
+  sandboxId: string,
+): Promise<boolean> {
+  try {
+    if (!isRepeatedResumeTimeout(failures, sandboxId)) return false;
+    if (!(await customerRecoveryEnabled(userId))) return false;
+    const result = (await recoveryRedis().get(
+      recoveryResultKeyFor(userId),
+    )) as { sandboxId?: unknown; completedAt?: unknown } | null;
+    if (
+      result &&
+      result.sandboxId === failures.sandboxId &&
+      typeof result.completedAt === "string" &&
+      Date.parse(result.completedAt) >= failures.lastFailedAt
+    )
+      return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 export async function readConsent(userId: string) {
   const raw = await recoveryRedis().get(consentKey(userId));
   return raw === null ? null : consentSchema.parse(raw);
@@ -52,6 +122,12 @@ export async function recordResumeFailure(args: {
   acquisitionId: string;
   uncertain: boolean;
   timeoutOnly?: boolean;
+  reason?: ResumeFailureReason;
+  /**
+   * When the provider failure was observed, read before any await. Rollout
+   * checks below can delay this write past a newer failure's write.
+   */
+  observedAt: number;
 }) {
   // No new runtime writes until the environment has an explicit recovery target.
   if (!process.env.CLOUD_DISK_RECOVERY_TARGETS) return;
@@ -64,10 +140,20 @@ export async function recordResumeFailure(args: {
     )) !== true
   )
     return;
+  // A reason marks a definite refusal. Outside its rollout the same refusal
+  // keeps the earlier classification: uncertain, for support to reconcile.
+  const classification =
+    args.reason === undefined
+      ? {}
+      : (await guestUnresponsiveRecoveryEnabled(args.userId))
+        ? { uncertain: false, timeoutOnly: undefined }
+        : { reason: undefined, uncertain: true, timeoutOnly: false };
+  const { observedAt, ...failure } = args;
   const next = failureSchema.parse({
-    ...args,
+    ...failure,
+    ...classification,
     attempts: [args.acquisitionId],
-    lastFailedAt: Date.now(),
+    lastFailedAt: observedAt,
   });
   await recoveryRedis().eval(
     `local next = cjson.decode(ARGV[1])
@@ -78,24 +164,67 @@ export async function recordResumeFailure(args: {
      local raw = redis.call('GET', KEYS[1])
      if raw then
        local prior = cjson.decode(raw)
+       -- Evidence is ordered by provider observation, not by write: rollout
+       -- checks can delay an older failure's write past a newer one. A failure
+       -- observed no later than the stored one cannot be ordered after it, so
+       -- it may add uncertainty but never remove it or move lastFailedAt back.
+       local stale = type(prior.lastFailedAt) == 'number' and next.lastFailedAt <= prior.lastFailedAt
        if prior.sandboxId == next.sandboxId and prior.region == next.region and prior.template == next.template and prior.sandboxVersion == next.sandboxVersion then
          next.attempts = prior.attempts
-         next.timeoutOnly = (not prior.uncertain or prior.timeoutOnly == true) and (not next.uncertain or next.timeoutOnly == true)
-         next.uncertain = prior.uncertain or next.uncertain
+         if stale then
+           next.lastFailedAt = prior.lastFailedAt
+           -- An older refusal is not the latest evidence; unless the stored,
+           -- newer evidence is that same refusal, merge it as uncertain.
+           if next.reason ~= nil and (prior.reason ~= next.reason or prior.uncertain ~= false) then
+             next.reason = nil
+             next.uncertain = true
+             next.timeoutOnly = false
+           end
+         end
+         -- A provider refusal recorded with a reason is definite and replaces
+         -- earlier uncertainty: it answers for the paused snapshot itself.
+         -- It stays definite only while it is the latest evidence. Any other
+         -- failure after it is merged as if the refusal had been uncertain.
+         if next.reason == nil then
+           local priorUncertain = prior.uncertain or prior.reason ~= nil
+           next.timeoutOnly = (not priorUncertain or prior.timeoutOnly == true) and (not next.uncertain or next.timeoutOnly == true)
+           next.uncertain = priorUncertain or next.uncertain
+         end
          for _, id in ipairs(next.attempts) do
            if id == ARGV[2] then
-             if next.uncertain ~= prior.uncertain or (next.uncertain and next.timeoutOnly ~= prior.timeoutOnly) then
+             if next.reason ~= prior.reason or next.uncertain ~= prior.uncertain or (next.uncertain and next.timeoutOnly ~= prior.timeoutOnly) then
                redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400)
+             elseif next.lastFailedAt ~= prior.lastFailedAt then
+               -- Same acquisition and classification: advance the idle window
+               -- without renewing the evidence record's lifetime.
+               redis.call('SET', KEYS[1], cjson.encode(next), 'KEEPTTL')
              end
              return 0
            end
          end
          if #next.attempts < 2 then table.insert(next.attempts, ARGV[2]) end
+       elseif stale then
+         -- Never replace newer evidence for another target with older evidence.
+         return 0
        end
      end
      redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400); return 1`,
     [failureKey(args.userId), cloudWorkspaceStateKey(args.userId)],
     [JSON.stringify(next), args.acquisitionId],
+  );
+}
+/**
+ * True when this recovery state has not been reported for the user in the last
+ * day. The key holds closed analytics labels only and expires on its own.
+ */
+export async function claimRecoveryViewEvent(userId: string, state: string) {
+  return (
+    (await recoveryRedis().eval(
+      `if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 end
+       redis.call('SET', KEYS[1], ARGV[1], 'EX', 86400); return 1`,
+      [`cloud_recovery_view_event:v1:${userId}`],
+      [state],
+    )) === 1
   );
 }
 export async function clearResumeFailures(userId: string, sandboxId: string) {

@@ -41,8 +41,14 @@ import {
   NATIVE_AUTHORIZATION_RESPONSE_READ_TIMING_PROPERTIES,
   NATIVE_AUTHORIZATION_TRANSPORT_PROPERTIES,
 } from "@/lib/analytics/native-authorization-diagnostics";
-import { LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS } from "@/lib/centrifugo/presence";
 import {
+  LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+  LOCAL_SANDBOX_RETIRE_AFTER_MS,
+} from "@/lib/centrifugo/presence";
+import { DESKTOP_COMMAND_DELIVERY_GRACE_MS } from "@/lib/centrifugo/types";
+import {
+  advanceConvexAuthTokenDecisionContext,
+  beginConvexAuthRecoveryDecision,
   beginConvexAuthTokenDecision,
   createConvexAuthTokenDecisionOwner,
   publishConvexAuthProviderState,
@@ -51,6 +57,7 @@ import {
 // ── Mocks ─────────────────────────────────────────────────────────────
 
 const mockSubscription = {
+  state: "subscribed" as "unsubscribed" | "subscribing" | "subscribed",
   on: jest.fn(),
   subscribe: jest.fn(),
   unsubscribe: jest.fn(),
@@ -63,9 +70,12 @@ const mockSubscription = {
 };
 
 const mockClient = {
+  state: "connected" as "disconnected" | "connecting" | "connected",
   newSubscription: jest.fn().mockReturnValue(mockSubscription),
   connect: jest.fn(),
   disconnect: jest.fn(),
+  setToken: jest.fn(),
+  removeAllListeners: jest.fn(),
   removeSubscription: jest.fn(),
   on: jest.fn(),
   ready: jest.fn().mockResolvedValue(undefined),
@@ -73,6 +83,7 @@ const mockClient = {
 let mockClientOptions: {
   getToken?: () => Promise<string>;
   emulationEndpoint?: string;
+  maxReconnectDelay?: number;
 } | null = null;
 let mockClientEndpoint: unknown = null;
 
@@ -82,6 +93,16 @@ jest.mock("centrifuge", () => ({
     mockClientOptions = options;
     return mockClient;
   }),
+  State: {
+    Disconnected: "disconnected",
+    Connecting: "connecting",
+    Connected: "connected",
+  },
+  SubscriptionState: {
+    Unsubscribed: "unsubscribed",
+    Subscribing: "subscribing",
+    Subscribed: "subscribed",
+  },
   errorCodes: {
     timeout: 1,
     connectionClosed: 11,
@@ -244,6 +265,8 @@ function getPublicationHandler(): (ctx: { data: unknown }) => void {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockClient.state = "connected";
+  mockSubscription.state = "subscribed";
   mockUseAuthorizedNative = false;
   capturedChannel = null;
   mockClientEndpoint = null;
@@ -1818,6 +1841,33 @@ describe("native auth frontend state on authentication stops", () => {
       },
     );
 
+    it("never adds the registration refreshing flag to this stop", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const readRegistrationAuthRefreshing = jest.fn(() => true);
+      const config = buildConfig({ readRegistrationAuthRefreshing });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        const rejectCallback = await invokePendingCallback(path, config);
+        await rejectCallback(UNAUTHORIZED);
+
+        expect(authStopCapture(path)).toMatchObject({
+          native_auth_diagnostic_version: 1,
+        });
+        expect(
+          JSON.stringify([
+            jest.mocked(captureAuthenticatedEvent).mock.calls,
+            warn.mock.calls,
+          ]),
+        ).not.toContain("native_auth_request_refreshing_v1");
+      } finally {
+        await bridge.stop();
+        jest.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
     it.each([
       ["missing", undefined],
       [
@@ -2799,14 +2849,22 @@ describe("native auth frontend state on authentication stops", () => {
         context: "same",
         attempt: requestAttempt,
       };
+      let refreshing = false;
       const onTerminated = jest.fn();
       const config = buildConfig({
         onTerminated,
         readNativeAuthFrontendState: () => frontend,
         readNativeAuthProviderState: () => provider,
         readNativeAuthTokenDecision: () => decision,
+        // The refresh flag changes as the gate releases registration.
+        registrationAuthGate: () => {
+          refreshing = true;
+          return true;
+        },
+        readRegistrationAuthRefreshing: () => refreshing,
         connectDesktop: jest.fn(async () => {
           // State changes while registration is pending.
+          refreshing = false;
           frontend = "owner_present_convex_loading";
           provider = "token_recovery";
           decision = {
@@ -2875,6 +2933,7 @@ describe("native auth frontend state on authentication stops", () => {
               native_auth_token_age: "lt_1s",
               native_auth_token_context: "same",
               native_auth_token_attempt: "changed",
+              native_auth_request_refreshing_v1: "yes",
               telemetry_version: 2,
               telemetry_occurrences: 1,
               telemetry_summary: false,
@@ -2883,6 +2942,25 @@ describe("native auth frontend state on authentication stops", () => {
             },
           ],
         ]);
+        const [, properties] = registrationCaptures()[0];
+        const {
+          telemetry_version: _version,
+          telemetry_occurrences: _occurrences,
+          telemetry_summary: _summary,
+          telemetry_window_started_at: _windowStartedAt,
+          telemetry_last_seen_at: _lastSeenAt,
+          ...logged
+        } = properties as Record<string, unknown>;
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(
+          "[desktop-bridge]",
+          expect.any(String),
+        );
+        expect(JSON.parse(warn.mock.calls[0][1] as string)).toEqual({
+          timestamp: expect.any(String),
+          event: "desktop_bridge_relay_state_changed",
+          ...logged,
+        });
         // Observation only: no stop, retry, relay or second registration.
         expect(onTerminated).not.toHaveBeenCalled();
         expect(config.disconnectDesktop).not.toHaveBeenCalled();
@@ -2931,9 +3009,108 @@ describe("native auth frontend state on authentication stops", () => {
       }
     });
 
+    it.each<[string, () => unknown, string | undefined]>([
+      ["not refreshing", () => false, "no"],
+      ["refreshing", () => true, "yes"],
+      ["unknown owner or generation", () => undefined, undefined],
+      ["near-miss value", () => "true", undefined],
+      ["boxed value", () => new Boolean(true), undefined],
+      [
+        "throwing",
+        () => {
+          throw new Error("private-reader-canary");
+        },
+        undefined,
+      ],
+    ])(
+      "reports a %s registration reader without changing registration",
+      async (_label, readRegistrationAuthRefreshing, expected) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const config = buildConfig({
+          readRegistrationAuthRefreshing,
+          connectDesktop: jest.fn().mockRejectedValue(UNAUTHORIZED),
+        });
+        const bridge = new DesktopSandboxBridge(config);
+        try {
+          await expect(bridge.start()).rejects.toBe(UNAUTHORIZED);
+          expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+          const [[, properties]] = registrationCaptures();
+          expect(properties).toMatchObject({
+            source: "registration",
+            errorType: "unauthenticated",
+            convex_function: "localSandbox:connectDesktop",
+          });
+          if (expected === undefined) {
+            expect(properties).not.toHaveProperty(
+              "native_auth_request_refreshing_v1",
+            );
+          } else {
+            expect(properties).toHaveProperty(
+              "native_auth_request_refreshing_v1",
+              expected,
+            );
+          }
+          expect(
+            JSON.stringify([
+              jest.mocked(captureAuthenticatedEvent).mock.calls,
+              warn.mock.calls,
+            ]),
+          ).not.toContain("canary");
+        } finally {
+          await bridge.stop();
+          warn.mockRestore();
+        }
+      },
+    );
+
+    it.each<[string, () => unknown]>([
+      ["the owner or generation is replaced", () => undefined],
+      [
+        "the reader throws",
+        () => {
+          throw new Error("private-reader-canary");
+        },
+      ],
+    ])(
+      "omits the invocation's refreshing flag when %s before the rejection",
+      async (_label, atRejection) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        let read: () => unknown = () => true;
+        const config = buildConfig({
+          readRegistrationAuthRefreshing: () => read(),
+          connectDesktop: jest.fn(async () => {
+            read = atRejection;
+            throw UNAUTHORIZED;
+          }),
+        });
+        const bridge = new DesktopSandboxBridge(config);
+        try {
+          await expect(bridge.start()).rejects.toBe(UNAUTHORIZED);
+          const [[, properties]] = registrationCaptures();
+          expect(properties).toMatchObject({
+            source: "registration",
+            native_auth_request_state_version: 1,
+          });
+          expect(properties).not.toHaveProperty(
+            "native_auth_request_refreshing_v1",
+          );
+          expect(
+            JSON.stringify([
+              jest.mocked(captureAuthenticatedEvent).mock.calls,
+              warn.mock.calls,
+            ]),
+          ).not.toContain("canary");
+        } finally {
+          await bridge.stop();
+          warn.mockRestore();
+        }
+      },
+    );
+
     it("records nothing for a successful registration", async () => {
       const config = buildConfig({
         readNativeAuthFrontendState: () => "owner_present_convex_authenticated",
+        readRegistrationAuthRefreshing: () => true,
       });
       const bridge = new DesktopSandboxBridge(config);
       try {
@@ -2949,6 +3126,7 @@ describe("native auth frontend state on authentication stops", () => {
     it("records nothing for a non-authentication registration failure", async () => {
       const error = new Error("offline");
       const config = buildConfig({
+        readRegistrationAuthRefreshing: () => true,
         connectDesktop: jest.fn().mockRejectedValue(error),
       });
       const bridge = new DesktopSandboxBridge(config);
@@ -2971,6 +3149,7 @@ describe("native auth frontend state on authentication stops", () => {
           enteredConnect = resolve;
         });
         const config = buildConfig({
+          readRegistrationAuthRefreshing: () => true,
           connectDesktop: jest
             .fn()
             .mockImplementationOnce(
@@ -3246,6 +3425,40 @@ describe("heartbeat auth hold", () => {
         expect(config.heartbeatDesktop).toHaveBeenCalledTimes(1);
         expect(config.refreshCentrifugoTokenDesktop).not.toHaveBeenCalled();
       } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("never names a recovery step for a pre-send hold", async () => {
+      const owner = createConvexAuthTokenDecisionOwner();
+      const clear = publishConvexAuthProviderState("token_recovery", owner);
+      const { gate } = heartbeatGate(true, "hold");
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        readHeartbeatAuthHoldFrontendState: () =>
+          "owner_present_convex_loading",
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        beginConvexAuthRecoveryDecision(owner, true).enterStep(
+          "get_access_token",
+        );
+        await jest.advanceTimersByTimeAsync(
+          2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        const properties = holdStop();
+        expect(properties).toEqual(
+          expect.objectContaining({
+            holdEnd: "deadline",
+            hold_deadline_token_mode: "recovery",
+            hold_deadline_token_outcome: "pending",
+            hold_deadline_token_context: "same",
+          }),
+        );
+        expect(snapshotKeys(properties)).toHaveLength(8);
+      } finally {
+        clear();
         await bridge.stop();
       }
     });
@@ -4058,6 +4271,174 @@ describe("heartbeat auth hold", () => {
       }
     });
 
+    it.each<[string, "owner" | "fenced" | "fault"]>([
+      ["adds the hold snapshot beside the rejection-time diagnostics", "owner"],
+      [
+        "omits the snapshot when the hold lost its owner or generation",
+        "fenced",
+      ],
+      ["omits the snapshot when the fenced read fails", "fault"],
+    ])("%s at the deadline stop", async (_label, fence) => {
+      let decision: unknown = {
+        mode: "recovery",
+        outcome: "pending",
+        result: "pending",
+        age: "lt_1s",
+        context: "same",
+      };
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => {
+        if (fence === "fault") throw new Error("fence failed");
+        return fence === "owner" ? frontend : undefined;
+      });
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery({
+          readHeartbeatAuthHoldFrontendState,
+          readNativeAuthTokenDecision: () => decision,
+        });
+      try {
+        // State moves on after the rejection while the hold continues.
+        decision = {
+          mode: "recovery",
+          outcome: "null",
+          result: "no_result",
+          age: "lt_1m",
+          context: "superseded",
+        };
+        commit(LOADING, "ready");
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(onTerminated).toHaveBeenCalledTimes(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(readHeartbeatAuthHoldFrontendState).toHaveBeenCalledTimes(1);
+        const stops = heartbeatStops();
+        expect(stops).toEqual([
+          expect.objectContaining({
+            convex_function: "localSandbox:heartbeatDesktop",
+            convex_request_id: "0123456789abcdef",
+            native_auth_frontend_state: LOADING,
+            native_auth_provider_state: "token_recovery",
+            native_auth_token_outcome: "pending",
+            native_auth_token_context: "same",
+            source: "heartbeat_auth_retry",
+            holdEnd: "deadline",
+          }),
+        ]);
+        expect(
+          Object.fromEntries(
+            Object.entries(stops[0] ?? {}).filter(([key]) =>
+              key.startsWith("hold_deadline_"),
+            ),
+          ),
+        ).toEqual(
+          fence === "owner"
+            ? {
+                hold_deadline_snapshot_version: 1,
+                hold_deadline_frontend_state: LOADING,
+                hold_deadline_provider_state: "ready",
+                hold_deadline_token_mode: "recovery",
+                hold_deadline_token_outcome: "null",
+                hold_deadline_token_result: "no_result",
+                hold_deadline_token_age: "lt_1m",
+                hold_deadline_token_context: "superseded",
+              }
+            : {},
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it.each<
+      [
+        string,
+        (
+          owner: ReturnType<typeof createConvexAuthTokenDecisionOwner>,
+          recovery: ReturnType<typeof beginConvexAuthRecoveryDecision>,
+          clear: () => void,
+        ) => void,
+        string | undefined,
+        boolean?,
+      ]
+    >([
+      ["names the getter await still pending", () => {}, "get_access_token"],
+      [
+        "names a later await of the same attempt",
+        (_owner, recovery) => recovery.enterStep("reconcile_session"),
+        "reconcile_session",
+      ],
+      [
+        "omits a settled attempt",
+        (_owner, recovery) => recovery.settle("null"),
+        undefined,
+      ],
+      [
+        "omits an attempt superseded by a newer one",
+        (owner) => beginConvexAuthTokenDecision(owner, "ordinary", true),
+        undefined,
+      ],
+      [
+        "omits an attempt from a replaced auth context",
+        (owner, recovery) => {
+          advanceConvexAuthTokenDecisionContext(owner);
+          recovery.enterStep("refresh");
+        },
+        undefined,
+      ],
+      ["omits a missing provider", (_o, _r, clear) => clear(), undefined],
+      ["omits a fenced hold", () => {}, undefined, true],
+    ])(
+      "recovery step at the deadline stop: %s",
+      async (_label, change, expected, fenced = false) => {
+        const owner = createConvexAuthTokenDecisionOwner();
+        const clear = publishConvexAuthProviderState("token_recovery", owner);
+        // Pending at the rejection too: its diagnostics never carry the step.
+        const recovery = beginConvexAuthRecoveryDecision(owner, true);
+        recovery.enterStep("get_access_token");
+        const { bridge, onTerminated } = await rejectedDuringRecovery({
+          readHeartbeatAuthHoldFrontendState: () =>
+            fenced ? undefined : frontend,
+        });
+        try {
+          change(owner, recovery, clear);
+          await jest.advanceTimersByTimeAsync(
+            LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          const stops = heartbeatStops();
+          expect(stops).toEqual([
+            expect.objectContaining({
+              source: "heartbeat_auth_retry",
+              holdEnd: "deadline",
+              native_auth_token_mode: "recovery",
+              native_auth_token_outcome: "pending",
+            }),
+          ]);
+          expect(
+            Object.entries(stops[0] ?? {}).filter(([key]) =>
+              key.includes("recovery_step"),
+            ),
+          ).toEqual(
+            expected ? [["hold_deadline_recovery_step_v1", expected]] : [],
+          );
+          if (!fenced) {
+            expect(stops[0]).toHaveProperty(
+              "hold_deadline_snapshot_version",
+              1,
+            );
+          }
+        } finally {
+          clear();
+          await bridge.stop();
+        }
+      },
+    );
+
     it("keeps the original timeout when a clock rollback wakes a pending hold", async () => {
       const { bridge, config, onTerminated, commit } =
         await rejectedDuringRecovery();
@@ -4105,8 +4486,9 @@ describe("heartbeat auth hold", () => {
       ["Convex settles unauthenticated", () => UNAUTHENTICATED, "user-1"],
       ["another account commits", () => AUTHENTICATED, "user-2"],
     ])("stays terminal unsent when %s", async (_label, next, nextOwner) => {
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => LOADING);
       const { bridge, config, onTerminated, commit } =
-        await rejectedDuringRecovery();
+        await rejectedDuringRecovery({ readHeartbeatAuthHoldFrontendState });
       try {
         owner = nextOwner;
         commit(next());
@@ -4119,6 +4501,10 @@ describe("heartbeat auth hold", () => {
             holdEnd: "auth_ended",
           }),
         ]);
+        expect(heartbeatStops()[0]).not.toHaveProperty(
+          "hold_deadline_snapshot_version",
+        );
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
       } finally {
         await bridge.stop();
       }
@@ -4443,7 +4829,10 @@ describe("targetConnectionId filtering", () => {
     (invoke as jest.Mock).mockClear();
 
     // Set up streaming mock that sends exit event via channel
-    mockInvokeHandler = async (cmd: string, args?: Record<string, unknown>) => {
+    mockInvokeHandler = async (
+      cmd: string,
+      _args?: Record<string, unknown>,
+    ) => {
       if (cmd === "execute_stream_command") {
         // Simulate the Rust side sending an exit event via channel
         if (capturedChannel?.onmessage) {
@@ -5386,6 +5775,7 @@ describe("file_stat receiver diagnostics", () => {
           {
             authorizationId: "private-authorization",
             message: statMessage("stat-diagnostic"),
+            includeFileStatErrorKind: true,
           },
         ],
       ],
@@ -5411,6 +5801,7 @@ describe("file_stat receiver diagnostics", () => {
           {
             authorizationId: "private-authorization",
             message: statMessage("stat-diagnostic"),
+            includeFileStatErrorKind: true,
           },
         ],
         ["desktop_file_request", legacyRequest],
@@ -5546,6 +5937,167 @@ describe("file_stat receiver diagnostics", () => {
       }
     },
   );
+
+  describe("native stat error kind", () => {
+    // A real Rust std::io::Error display; the receipt must not carry it.
+    const metadataError = "Metadata error: Permission denied (os error 13)";
+    const authorizedStat = (requestId: string) => [
+      "authorized_desktop_file_request",
+      {
+        authorizationId: "private-authorization",
+        message: statMessage(requestId),
+        includeFileStatErrorKind: true,
+      },
+    ];
+    const statIpc = (invoke: jest.Mock) =>
+      invoke.mock.calls.filter(([cmd]) =>
+        String(cmd).includes("desktop_file_request"),
+      );
+
+    it.each(["permission_denied", "not_a_directory"])(
+      "records %s beside the exact native message",
+      async (kind) => {
+        const { bridge, invoke } = await startAs("0.0.74", (cmd) =>
+          cmd === "authorized_desktop_file_request"
+            ? Promise.reject({
+                message: metadataError,
+                fileStatError: { version: 1, kind },
+              })
+            : undefined,
+        );
+        try {
+          getPublicationHandler()({ data: statMessage("stat-kind") });
+          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+          // The same message and cause an older web or binary produces.
+          expect(fileErrors()[0]).toEqual({
+            type: "file_error",
+            requestId: "stat-kind",
+            message: metadataError,
+            fileFailure: "filesystem",
+            receiverDiagnostic: {
+              version: 1,
+              stage: "native_invoke",
+              adapter: "authorized_native",
+              nativeVersionLookup: "resolved_other",
+              nativeStatErrorKind: kind,
+            },
+          });
+          // One authorized stat; no fallback or retry.
+          expect(statIpc(invoke)).toEqual([authorizedStat("stat-kind")]);
+          expect(
+            JSON.stringify(fileErrors()[0].receiverDiagnostic),
+          ).not.toMatch(/os error|13|Permission denied|private/i);
+          expect(mockSubscription.publish).toHaveBeenCalledTimes(1);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it.each<[string, unknown]>([
+      ["an older binary's plain string", metadataError],
+      [
+        "an unsupported version",
+        { message: metadataError, fileStatError: { version: 2, kind: "x" } },
+      ],
+      [
+        "an unknown kind",
+        {
+          message: metadataError,
+          fileStatError: { version: 1, kind: "PRIVATE" },
+        },
+      ],
+    ])(
+      "keeps the same failure without a kind for %s",
+      async (_name, rejection) => {
+        const { bridge } = await startAs("0.0.74", (cmd) =>
+          cmd === "authorized_desktop_file_request"
+            ? Promise.reject(rejection)
+            : undefined,
+        );
+        try {
+          getPublicationHandler()({ data: statMessage("stat-plain") });
+          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+          expect(fileErrors()[0]).toEqual({
+            type: "file_error",
+            requestId: "stat-plain",
+            message: metadataError,
+            fileFailure: "filesystem",
+            receiverDiagnostic: {
+              version: 1,
+              stage: "native_invoke",
+              adapter: "authorized_native",
+              nativeVersionLookup: "resolved_other",
+            },
+          });
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("keeps a genuinely missing path a successful stat", async () => {
+      const { bridge, invoke } = await startAs("0.0.74", (cmd) =>
+        cmd === "authorized_desktop_file_request"
+          ? Promise.resolve({ kind: "missing", path: PRIVATE_PATH })
+          : undefined,
+      );
+      try {
+        getPublicationHandler()({ data: statMessage("stat-missing") });
+        await waitFor(() =>
+          expect(mockSubscription.publish).toHaveBeenCalledTimes(1),
+        );
+
+        expect(mockSubscription.publish).toHaveBeenCalledWith({
+          type: "file_stat_result",
+          requestId: "stat-missing",
+          kind: "missing",
+          path: PRIVATE_PATH,
+        });
+        expect(statIpc(invoke)).toEqual([authorizedStat("stat-missing")]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("never opts in other authorized file operations or legacy commands", async () => {
+      const { bridge, invoke } = await startAs("0.0.74", (cmd) =>
+        cmd === "authorized_desktop_file_request"
+          ? Promise.reject({
+              message: metadataError,
+              fileStatError: { version: 1, kind: "permission_denied" },
+            })
+          : undefined,
+      );
+      try {
+        getPublicationHandler()({
+          data: {
+            type: "file_list",
+            requestId: "list-kind",
+            path: PRIVATE_PATH,
+            targetConnectionId: "conn-123",
+            authorizationId: "private-authorization",
+          },
+        });
+        await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+        expect(statIpc(invoke)).toEqual([
+          [
+            "authorized_desktop_file_request",
+            expect.not.objectContaining({
+              includeFileStatErrorKind: expect.anything(),
+            }),
+          ],
+        ]);
+        // A structured value it did not ask for is never decoded.
+        expect(fileErrors()[0]).not.toHaveProperty("receiverDiagnostic");
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
 
   /** Starts with a controlled version lookup; fake timers drive its deadline. */
   async function startWithLookup(
@@ -7987,7 +8539,7 @@ describe("desktop lifecycle recovery", () => {
     }
   });
 
-  it("re-registers once the run's recovery window has passed", async () => {
+  it("re-registers once a waiting run's recovery window has surely ended", async () => {
     jest.useFakeTimers();
     const onTerminated = jest.fn();
     const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
@@ -7995,13 +8547,68 @@ describe("desktop lifecycle recovery", () => {
       await bridge.start();
       challengeFromRun();
       getClientHandler("connecting")({ code: 1, reason: "offline" });
-      await jest.advanceTimersByTimeAsync(119_999);
+      // The run notices the departure up to a minute late, then waits two.
+      await jest.advanceTimersByTimeAsync(179_999);
       expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
       await jest.advanceTimersByTimeAsync(1);
       expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
     } finally {
       await bridge.stop();
       jest.useRealTimers();
+    }
+  });
+
+  it("reconnects the same connection after a late handshake instead of registering anew", async () => {
+    const onTerminated = jest.fn();
+    const config = buildConfig({ onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      mockClient.connect.mockClear();
+      getClientHandler("connecting")({ code: 1, reason: "woke from sleep" });
+      getClientHandler("disconnected")({ code: 3502, reason: "stale" });
+
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+      expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+      expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+        "desktop_bridge_relay_state_changed",
+        expect.objectContaining({
+          state: "disconnected",
+          code: 3502,
+          sameConnectionRetry: true,
+        }),
+      );
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("gives up on repeated late handshakes until a subscription is ready", async () => {
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      mockClient.connect.mockClear();
+      const disconnected = getClientHandler("disconnected");
+      for (let i = 0; i < 3; i++) disconnected({ code: 3502, reason: "stale" });
+      // A ready subscription resets the allowance.
+      getSubscriptionHandler("subscribed")({
+        recovered: true,
+        wasRecovering: true,
+      });
+      for (let i = 0; i < 3; i++) disconnected({ code: 3502, reason: "stale" });
+      expect(mockClient.connect).toHaveBeenCalledTimes(6);
+      expect(onTerminated).not.toHaveBeenCalled();
+
+      disconnected({ code: 3502, reason: "stale" });
+      expect(mockClient.connect).toHaveBeenCalledTimes(6);
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      await bridge.stop();
     }
   });
 
@@ -8060,6 +8667,19 @@ describe("desktop lifecycle recovery", () => {
     const announced = mockSubscription.publish.mock.invocationCallOrder.at(-1)!;
     expect(announced).toBeLessThan(
       mockSubscription.unsubscribe.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("announces an unloading page as a departure, not an intentional stop", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    await bridge.stop({ pageUnloading: true });
+    expect(mockSubscription.publish).toHaveBeenCalledWith({
+      type: "desktop_page_unloaded",
+      connectionId: "conn-123",
+    });
+    expect(mockSubscription.publish).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "desktop_session_ended" }),
     );
   });
 
@@ -8172,6 +8792,35 @@ describe("desktop lifecycle recovery", () => {
     expect(config.disconnectDesktop).toHaveBeenCalledTimes(1);
     resolveDisconnect({ success: true });
     await pending;
+  });
+
+  it("lets a sign-out wait for its remote disconnect before navigating", async () => {
+    let rejectDisconnect!: (error: Error) => void;
+    const config = buildConfig({
+      disconnectDesktop: jest.fn(
+        () =>
+          new Promise<{ success: boolean }>((_, reject) => {
+            rejectDisconnect = reject;
+          }),
+      ),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    await bridge.start();
+    let stopped = false;
+    const stopping = bridge.stop({ awaitDisconnect: true }).then(() => {
+      stopped = true;
+    });
+    for (let turn = 0; turn < 20 && !rejectDisconnect; turn += 1) {
+      await Promise.resolve();
+    }
+    expect(config.disconnectDesktop).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    rejectDisconnect(new Error("offline"));
+    await stopping;
+    expect(stopped).toBe(true);
+    warn.mockRestore();
   });
 
   it.each(["token", "heartbeat"])(
@@ -8972,9 +9621,13 @@ it.each([false, true])(
   },
 );
 
-it.each([0, 2])(
+it.each([
+  [0, false],
+  [2, false],
+  [127, true],
+])(
   "preserves native ACK delivery while reducing routine telemetry (exit %i)",
-  async (exitCode) => {
+  async (exitCode, diagnostic) => {
     jest.useFakeTimers();
     jest.mocked(sampleDiagnosticOperation).mockReturnValue(false);
     const bridge = new DesktopSandboxBridge(buildConfig());
@@ -9037,8 +9690,8 @@ it.each([0, 2])(
       const finals = captures.filter(
         ([event]) => event.event === "desktop_ack_command_settled",
       );
-      expect(finals).toHaveLength(exitCode === 0 ? 0 : 1);
-      if (exitCode !== 0)
+      expect(finals).toHaveLength(diagnostic ? 1 : 0);
+      if (diagnostic)
         expect(finals[0][0].properties).toMatchObject({
           terminalExitCode: exitCode,
           telemetry_sampled: false,
@@ -10789,6 +11442,274 @@ describe("native authorization send receipt", () => {
       expect(connectorKeys(finals()[0].properties)).toHaveLength(4);
     });
 
+    it("offers TCP timing beside progress and records a Windows v5 snapshot", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!({
+            ...timedOut,
+            platform: "windows",
+          });
+          channels(call).connector.onmessage!({
+            version: 5,
+            phase: "pending",
+            attempts: 1,
+            elapsedMs: 8_000,
+            tcpProgress: "tcp_connected",
+            tcpFirstAttemptMs: 3,
+            tcpConnectedMs: 7_990,
+            tcpAttempts: 2,
+          });
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0]).toMatchObject({
+        includeConnectorTcpProgress: true,
+        includeConnectorTcpTiming: true,
+      });
+      const expected = {
+        native_authorization_connector_version: 5,
+        native_authorization_connector_phase: "pending",
+        native_authorization_connector_attempts: 1,
+        native_authorization_connector_elapsed_ms: 8_000,
+        native_authorization_connector_tcp_progress: "tcp_connected",
+        native_authorization_connector_tcp_first_attempt_ms: 3,
+        native_authorization_connector_tcp_connected_ms: 7_990,
+        native_authorization_connector_tcp_attempts: 2,
+      };
+      const final = finals()[0];
+      expect(final.properties).toMatchObject(expected);
+      expect(connectorKeys(final.properties)).toHaveLength(8);
+      expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(expected);
+    });
+
+    const pooledSnapshot = {
+      version: 3,
+      phase: "not_started",
+      attempts: 0,
+      elapsedMs: null,
+      poolCheckout: "observed",
+    };
+    const windowsTimeout = { ...timedOut, platform: "windows" };
+
+    it("offers and records a Windows send timeout's pooled checkout", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!(windowsTimeout);
+          channels(call).connector.onmessage!(pooledSnapshot);
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0].includeConnectorPoolCheckout).toBe(true);
+      const expected = {
+        native_authorization_connector_version: 3,
+        native_authorization_connector_phase: "not_started",
+        native_authorization_connector_attempts: 0,
+        native_authorization_connector_elapsed_ms: null,
+        native_authorization_connector_pool_checkout: "observed",
+      };
+      const final = finals()[0];
+      expect(final.properties).toMatchObject(expected);
+      expect(connectorKeys(final.properties)).toHaveLength(5);
+      expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(expected);
+    });
+
+    it.each<[string, string, Record<string, unknown>, () => unknown]>([
+      ["unsupported platform", "linux", timedOut, () => pooledSnapshot],
+      [
+        "a send that did not time out",
+        "windows",
+        { ...windowsTimeout, timeout: false },
+        () => pooledSnapshot,
+      ],
+      [
+        "v2",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 2 }),
+      ],
+      [
+        "a connector call",
+        "windows",
+        windowsTimeout,
+        () => ({
+          ...pooledSnapshot,
+          phase: "pending",
+          attempts: 1,
+          elapsedMs: 9,
+        }),
+      ],
+      [
+        "TCP progress beside it",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, tcpProgress: "tcp_connected" }),
+      ],
+      [
+        "an unknown value",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, poolCheckout: "PRIVATE" }),
+      ],
+      [
+        "a negative value",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, poolCheckout: "not_observed" }),
+      ],
+    ])(
+      "drops a pooled checkout snapshot with %s",
+      async (_case, nativeOs, sendReceipt, snapshot) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!(sendReceipt);
+            channels(call).connector.onmessage!(snapshot());
+            return reject(unavailable);
+          },
+          { nativeOs },
+        );
+        expect(calls[0].includeConnectorPoolCheckout).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(connectorKeys(finals()[0].properties)).toEqual([]);
+        expect(nativeKeys(finals()[0].properties)).toHaveLength(8);
+        expect(JSON.stringify(finals())).not.toContain("PRIVATE");
+      },
+    );
+
+    it.each(["retired", "already_replaced", "already_empty"])(
+      "offers and records a Windows pooled timeout's lease settlement %s",
+      async (clientRetirement) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!(windowsTimeout);
+            channels(call).connector.onmessage!({
+              ...pooledSnapshot,
+              version: 4,
+              clientRetirement,
+            });
+            return reject(unavailable);
+          },
+          { nativeOs: "windows" },
+        );
+        expect(calls[0].includeConnectorClientRetirement).toBe(true);
+        const expected = {
+          native_authorization_connector_version: 4,
+          native_authorization_connector_phase: "not_started",
+          native_authorization_connector_attempts: 0,
+          native_authorization_connector_elapsed_ms: null,
+          native_authorization_connector_pool_checkout: "observed",
+          native_authorization_connector_client_retirement: clientRetirement,
+        };
+        const final = finals()[0];
+        expect(final.properties).toMatchObject(expected);
+        expect(connectorKeys(final.properties)).toHaveLength(6);
+        expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(
+          expected,
+        );
+        // One settled event: the lease settlement is not reported twice.
+        expect(finals()).toHaveLength(1);
+      },
+    );
+
+    it("keeps an older Windows build's v3 after offering the lease settlement", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!(windowsTimeout);
+          channels(call).connector.onmessage!(pooledSnapshot);
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0].includeConnectorClientRetirement).toBe(true);
+      expect(connectorKeys(finals()[0].properties)).toHaveLength(5);
+      expect(finals()[0].properties).toMatchObject({
+        native_authorization_connector_version: 3,
+        native_authorization_connector_pool_checkout: "observed",
+      });
+    });
+
+    it.each<[string, string, Record<string, unknown>, () => unknown]>([
+      [
+        "unsupported platform",
+        "linux",
+        timedOut,
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: "retired" }),
+      ],
+      [
+        "a send that did not time out",
+        "windows",
+        { ...windowsTimeout, timeout: false },
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: "retired" }),
+      ],
+      [
+        "v3 with a settlement",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, clientRetirement: "retired" }),
+      ],
+      [
+        "v4 without a settlement",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 4 }),
+      ],
+      [
+        "no pooled checkout",
+        "windows",
+        windowsTimeout,
+        () => ({
+          version: 4,
+          phase: "not_started",
+          attempts: 0,
+          elapsedMs: null,
+          clientRetirement: "retired",
+        }),
+      ],
+      [
+        "an unknown value",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: "PRIVATE" }),
+      ],
+      [
+        "a generation",
+        "windows",
+        windowsTimeout,
+        () => ({ ...pooledSnapshot, version: 4, clientRetirement: 7 }),
+      ],
+      [
+        "an extra key",
+        "windows",
+        windowsTimeout,
+        () => ({
+          ...pooledSnapshot,
+          version: 4,
+          clientRetirement: "retired",
+          generation: 7,
+        }),
+      ],
+    ])(
+      "drops a lease settlement snapshot with %s",
+      async (_case, nativeOs, sendReceipt, snapshot) => {
+        const { calls } = await run(
+          (call) => {
+            channels(call).receipt.onmessage!(sendReceipt);
+            channels(call).connector.onmessage!(snapshot());
+            return reject(unavailable);
+          },
+          { nativeOs },
+        );
+        expect(calls[0].includeConnectorClientRetirement).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(connectorKeys(finals()[0].properties)).toEqual([]);
+        expect(nativeKeys(finals()[0].properties)).toHaveLength(8);
+        expect(JSON.stringify(finals())).not.toContain("PRIVATE");
+      },
+    );
+
     const tcpSnapshot = {
       ...connector,
       version: 2,
@@ -10832,6 +11753,27 @@ describe("native authorization send receipt", () => {
         }),
       ],
       ["extra field", "windows", () => ({ ...tcpSnapshot, host: "PRIVATE" })],
+      [
+        "timing beside v2",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          tcpFirstAttemptMs: 1,
+          tcpConnectedMs: 2,
+          tcpAttempts: 1,
+        }),
+      ],
+      [
+        "timing after the call's own time",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          version: 5,
+          tcpFirstAttemptMs: 1,
+          tcpConnectedMs: 32,
+          tcpAttempts: 1,
+        }),
+      ],
     ])(
       "drops a TCP progress snapshot with %s",
       async (_case, nativeOs, snapshot) => {
@@ -10847,6 +11789,9 @@ describe("native authorization send receipt", () => {
           { nativeOs },
         );
         expect(calls[0].includeConnectorTcpProgress).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(calls[0].includeConnectorTcpTiming).toBe(
           nativeOs === "windows" ? true : undefined,
         );
         expect(connectorKeys(finals()[0].properties)).toEqual([]);
@@ -11125,6 +12070,9 @@ describe("native authorization send receipt", () => {
       expect(calls[0]).not.toHaveProperty("onAuthorizationDiagnostic");
       expect(calls[0]).not.toHaveProperty("onAuthorizationConnectorDiagnostic");
       expect(calls[0]).not.toHaveProperty("includeConnectorTcpProgress");
+      expect(calls[0]).not.toHaveProperty("includeConnectorTcpTiming");
+      expect(calls[0]).not.toHaveProperty("includeConnectorPoolCheckout");
+      expect(calls[0]).not.toHaveProperty("includeConnectorClientRetirement");
     });
   });
 
@@ -14497,6 +15445,9 @@ describe("native authorization send receipt", () => {
       expect(calls[0]).not.toHaveProperty(
         "includeStreamFenceWindowsTaskkillRootReport",
       );
+      expect(calls[0]).not.toHaveProperty(
+        "includeStreamFenceProcessErrorSource",
+      );
       expect(sequencedFrames(replies[0])).toEqual([
         expect.objectContaining({ type: "error", message: "[object Object]" }),
       ]);
@@ -14524,6 +15475,9 @@ describe("native authorization send receipt", () => {
         );
         expect(calls[0]).not.toHaveProperty(
           "includeStreamFenceStopRequestSource",
+        );
+        expect(calls[0]).not.toHaveProperty(
+          "includeStreamFenceProcessErrorSource",
         );
         expect(sequencedFrames(replies[0])).toEqual([
           expect.objectContaining({ type: "error", message: stopUnconfirmed }),
@@ -14687,6 +15641,358 @@ describe("native authorization send receipt", () => {
           ).not.toContain("PRIVATE");
         },
       );
+    });
+
+    describe("process error source receipt", () => {
+      const processError = { version: 1, origin: "owner_process_error" };
+      const processErrorGroup = {
+        desktop_stream_fence_version: 1,
+        desktop_stream_fence_origin: "owner_process_error",
+      };
+      const sourceKey = "desktop_stream_fence_process_error_source_v1";
+      const launchKey = "desktop_stream_fence_unproven_launch_path_v1";
+
+      it.each([
+        ["windows", "unexpected_resume"],
+        ["windows", "cleanup_unconfirmed"],
+        ["darwin", "unexpected_resume"],
+        ["windows", "PRIVATE"],
+      ] as const)(
+        "limits the launch path to acknowledged Windows receipts (%s, %s)",
+        async (nativeOs, path) => {
+          const { calls, replies } = await run(
+            () =>
+              Promise.reject({
+                ...fenced(processError),
+                streamFenceProcessErrorSource: {
+                  version: 1,
+                  source: "unproven_launch",
+                },
+                streamFenceUnprovenLaunch: { version: 1, path },
+              }),
+            { version: "0.0.110", nativeOs },
+          );
+          expect(calls[0].includeStreamFenceUnprovenLaunch).toBe(
+            nativeOs === "windows" ? true : undefined,
+          );
+          expect(calls[0].message).not.toHaveProperty(
+            "includeStreamFenceUnprovenLaunch",
+          );
+          expect(sequencedFrames(replies[0])).toEqual([
+            expect.objectContaining({
+              type: "error",
+              message: stopUnconfirmed,
+            }),
+          ]);
+          expect(JSON.stringify(replies)).not.toContain(path);
+          const [final] = finals();
+          expect(final.properties).toMatchObject({
+            ...processErrorGroup,
+            [sourceKey]: "unproven_launch",
+          });
+          const sanitize = (override: Record<string, unknown>) =>
+            sanitizeDesktopAckEvent({
+              ...final,
+              properties: { ...final.properties, ...override },
+            }).properties;
+          const kept = sanitize({});
+          if (nativeOs === "windows" && path !== "PRIVATE") {
+            expect(final.properties?.[launchKey]).toBe(path);
+            expect(kept?.[launchKey]).toBe(path);
+            for (const override of [
+              { terminalAcknowledged: false },
+              { [sourceKey]: "process_error_cleanup" },
+              { [sourceKey]: undefined },
+              { desktop_stream_fence_origin: "owner_timeout" },
+              { [launchKey]: "PRIVATE" },
+            ])
+              expect(sanitize(override)).not.toHaveProperty(launchKey);
+          } else {
+            expect(final.properties).not.toHaveProperty(launchKey);
+            expect(kept).not.toHaveProperty(launchKey);
+          }
+          expect(JSON.stringify([final, kept])).not.toContain("PRIVATE");
+        },
+      );
+
+      const countKey = "desktop_stream_fence_resume_count_v1";
+      // [os, receipt, path kept, count kept]
+      it.each<["windows" | "darwin", unknown, string | null, string | null]>([
+        [
+          "windows",
+          { version: 2, path: "unexpected_resume", resumeCount: "zero" },
+          "unexpected_resume",
+          "zero",
+        ],
+        [
+          "windows",
+          { version: 2, path: "unexpected_resume", resumeCount: "multiple" },
+          "unexpected_resume",
+          "multiple",
+        ],
+        [
+          "darwin",
+          { version: 2, path: "unexpected_resume", resumeCount: "zero" },
+          null,
+          null,
+        ],
+        [
+          "windows",
+          { version: 2, path: "unexpected_resume", resumeCount: 2 },
+          null,
+          null,
+        ],
+        [
+          "windows",
+          { version: 2, path: "cleanup_unconfirmed", resumeCount: "zero" },
+          null,
+          null,
+        ],
+        [
+          "windows",
+          { version: 1, path: "unexpected_resume", resumeCount: "zero" },
+          null,
+          null,
+        ],
+      ])(
+        "projects the v2 resume count only on Windows (%s, %j)",
+        async (nativeOs, receipt, path, count) => {
+          const { calls, replies } = await run(
+            () =>
+              Promise.reject({
+                ...fenced(processError),
+                streamFenceProcessErrorSource: {
+                  version: 1,
+                  source: "unproven_launch",
+                },
+                streamFenceUnprovenLaunch: receipt,
+              }),
+            { version: "0.0.110", nativeOs },
+          );
+          expect(calls[0].includeStreamFenceResumeCount).toBe(
+            nativeOs === "windows" ? true : undefined,
+          );
+          expect(calls[0].message).not.toHaveProperty(
+            "includeStreamFenceResumeCount",
+          );
+          expect(sequencedFrames(replies[0])).toEqual([
+            expect.objectContaining({
+              type: "error",
+              message: stopUnconfirmed,
+            }),
+          ]);
+          const [final] = finals();
+          // The source always survives a malformed launch receipt.
+          expect(final.properties).toMatchObject({
+            ...processErrorGroup,
+            [sourceKey]: "unproven_launch",
+          });
+          const sanitize = (override: Record<string, unknown>) =>
+            sanitizeDesktopAckEvent({
+              ...final,
+              properties: { ...final.properties, ...override },
+            }).properties;
+          const kept = sanitize({});
+          for (const properties of [final.properties, kept]) {
+            expect(properties?.[launchKey]).toBe(path ?? undefined);
+            expect(properties?.[countKey]).toBe(count ?? undefined);
+          }
+          if (count) {
+            for (const override of [
+              { terminalAcknowledged: false },
+              { [sourceKey]: "process_error_cleanup" },
+              { [launchKey]: "cleanup_unconfirmed" },
+              { [launchKey]: undefined },
+              { [countKey]: "PRIVATE" },
+              { [countKey]: 2 },
+            ])
+              expect(sanitize(override)).not.toHaveProperty(countKey);
+            // A malformed count drops alone.
+            expect(sanitize({ [countKey]: "PRIVATE" })?.[launchKey]).toBe(path);
+          }
+          expect(JSON.stringify([final, kept])).not.toContain("PRIVATE");
+        },
+      );
+
+      const sourceGetter = () => {
+        const hostile = { ...fenced(processError) } as Record<string, unknown>;
+        Object.defineProperty(hostile, "streamFenceProcessErrorSource", {
+          enumerable: true,
+          get() {
+            throw new Error("PRIVATE");
+          },
+        });
+        return hostile;
+      };
+
+      // [case, native rejection, origin kept, source kept]
+      it.each<[string, () => unknown, string, string | null]>([
+        [
+          "an unproven launch",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "unproven_launch",
+            },
+          }),
+          "owner_process_error",
+          "unproven_launch",
+        ],
+        [
+          "a process error's unconfirmed cleanup",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "process_error_cleanup",
+            },
+          }),
+          "owner_process_error",
+          "process_error_cleanup",
+        ],
+        [
+          "an older native app's origin alone",
+          () => fenced(processError),
+          "owner_process_error",
+          null,
+        ],
+        [
+          "an unlisted source",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: { version: 1, source: "PRIVATE" },
+          }),
+          "owner_process_error",
+          null,
+        ],
+        [
+          "a version mismatch",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 2,
+              source: "unproven_launch",
+            },
+          }),
+          "owner_process_error",
+          null,
+        ],
+        [
+          "an extra private field",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "unproven_launch",
+              pid: "PRIVATE",
+            },
+          }),
+          "owner_process_error",
+          null,
+        ],
+        ["a source getter", sourceGetter, "owner_process_error", null],
+        [
+          "another origin",
+          () => ({
+            ...fenced({ version: 1, origin: "owner_delivery_failed" }),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "unproven_launch",
+            },
+          }),
+          "owner_delivery_failed",
+          null,
+        ],
+      ])(
+        "keeps the product error and forwards only a closed source for %s",
+        async (_name, rejection, origin, source) => {
+          const { calls, replies } = await run(
+            () => Promise.reject(rejection()),
+            {
+              version: "0.0.108",
+              nativeOs:
+                source === "process_error_cleanup" ? "darwin" : "windows",
+            },
+          );
+          expect(calls).toHaveLength(1);
+          expect(calls[0].includeStreamFenceProcessErrorSource).toBe(true);
+          expect(calls[0].message).not.toHaveProperty(
+            "includeStreamFenceProcessErrorSource",
+          );
+          expect(sequencedFrames(replies[0])).toEqual([
+            expect.objectContaining({
+              type: "error",
+              message: stopUnconfirmed,
+            }),
+          ]);
+          const [final] = finals();
+          expect(final.properties).toMatchObject({
+            desktop_stream_fence_version: 1,
+            desktop_stream_fence_origin: origin,
+          });
+          if (source) {
+            expect(final.properties?.[sourceKey]).toBe(source);
+            expect(fenceKeys(final.properties)).toHaveLength(3);
+          } else {
+            expect(final.properties).not.toHaveProperty(sourceKey);
+            expect(fenceKeys(final.properties)).toHaveLength(2);
+          }
+          const serialized = JSON.stringify(final);
+          expect(serialized).not.toContain("PRIVATE");
+          expect(serialized).not.toContain("streamFence");
+        },
+      );
+
+      it("keeps the source only beside its validated origin on an acknowledged terminal", async () => {
+        await run(
+          () =>
+            Promise.reject({
+              ...fenced(processError),
+              streamFenceProcessErrorSource: {
+                version: 1,
+                source: "unproven_launch",
+              },
+            }),
+          { version: "0.0.98", nativeOs: "windows" },
+        );
+        const [final] = finals();
+        expect(final.properties).toMatchObject({
+          ...processErrorGroup,
+          [sourceKey]: "unproven_launch",
+        });
+        const kept = sanitizeDesktopAckEvent({
+          ...final,
+          properties: { ...final.properties },
+        });
+        expect(kept.properties?.[sourceKey]).toBe("unproven_launch");
+        const unacknowledged = sanitizeDesktopAckEvent({
+          ...final,
+          properties: { ...final.properties, terminalAcknowledged: false },
+        });
+        expect(unacknowledged.properties).toMatchObject(processErrorGroup);
+        expect(unacknowledged.properties).not.toHaveProperty(sourceKey);
+        const wrongOrigin = sanitizeDesktopAckEvent({
+          ...final,
+          properties: {
+            ...final.properties,
+            desktop_stream_fence_origin: "owner_timeout",
+          },
+        });
+        expect(wrongOrigin.properties?.desktop_stream_fence_origin).toBe(
+          "owner_timeout",
+        );
+        expect(wrongOrigin.properties).not.toHaveProperty(sourceKey);
+        const unlisted = sanitizeDesktopAckEvent({
+          ...final,
+          properties: { ...final.properties, [sourceKey]: "PRIVATE" },
+        });
+        expect(unlisted.properties).toMatchObject(processErrorGroup);
+        expect(unlisted.properties).not.toHaveProperty(sourceKey);
+        expect(
+          JSON.stringify([kept, unacknowledged, wrongOrigin, unlisted]),
+        ).not.toContain("PRIVATE");
+      });
     });
 
     describe("stop cleanup failure", () => {
@@ -16376,4 +17682,1421 @@ describe("native authorization send receipt", () => {
       }
     },
   );
+});
+
+describe("DPR bridge auth recovery, reconnect watchdog, PTY lifecycle, and cleanup", () => {
+  const UNAUTHORIZED = { data: { code: "UNAUTHORIZED" } };
+
+  it("configures Centrifuge with maxReconnectDelay of 5 seconds", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    try {
+      await bridge.start();
+      expect(mockClientOptions?.maxReconnectDelay).toBe(5_000);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("holds getToken() during Convex token recovery and returns fresh token without terminating", async () => {
+    jest.useFakeTimers();
+    const onTerminated = jest.fn();
+    let wakeGate!: () => void;
+    let recovered = false;
+    const heartbeatAuthGate = jest.fn(
+      (_signal: AbortSignal, previouslyDeferred: boolean) => {
+        if (recovered) return true;
+        if (!previouslyDeferred) {
+          return new Promise<void>((resolve) => {
+            wakeGate = resolve;
+          });
+        }
+        return new Promise<void>((resolve) => {
+          wakeGate = resolve;
+        });
+      },
+    );
+    const config = buildConfig({
+      onTerminated,
+      heartbeatAuthGate,
+      refreshCentrifugoTokenDesktop: jest
+        .fn()
+        .mockResolvedValue({ ok: true, centrifugoToken: "recovered-jwt" }),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      recovered = true;
+      await bridge.start();
+      recovered = false;
+
+      const tokenPromise = mockClientOptions!.getToken!();
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(config.refreshCentrifugoTokenDesktop).not.toHaveBeenCalled();
+      expect(onTerminated).not.toHaveBeenCalled();
+
+      recovered = true;
+      wakeGate();
+      await expect(tokenPromise).resolves.toBe("recovered-jwt");
+      expect(config.refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("recovers getToken() when UNAUTHORIZED races Convex token_recovery, and terminates if bounded hold expires", async () => {
+    jest.useFakeTimers();
+    const onTerminated = jest.fn();
+    let frontend:
+      "owner_present_convex_authenticated" | "owner_present_convex_loading" =
+      "owner_present_convex_authenticated";
+    let provider: "ready" | "token_recovery" = "ready";
+    let wakeGate: (() => void) | undefined;
+    const heartbeatAuthGate = jest.fn(
+      (_signal: AbortSignal, previouslyDeferred: boolean) => {
+        if (
+          !previouslyDeferred &&
+          frontend === "owner_present_convex_authenticated"
+        )
+          return true;
+        if (
+          previouslyDeferred &&
+          frontend === "owner_present_convex_authenticated"
+        )
+          return true;
+        return new Promise<void>((resolve) => {
+          wakeGate = resolve;
+        });
+      },
+    );
+    let rejectFirst!: (err: unknown) => void;
+    const refreshCentrifugoTokenDesktop = jest
+      .fn()
+      .mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectFirst = reject;
+        }),
+      )
+      .mockResolvedValueOnce({ ok: true, centrifugoToken: "retried-jwt" });
+    const config = buildConfig({
+      onTerminated,
+      heartbeatAuthGate,
+      readNativeAuthFrontendState: () => frontend,
+      readNativeAuthProviderState: () => provider,
+      refreshCentrifugoTokenDesktop,
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      const tokenPromise = mockClientOptions!.getToken!();
+      // Convex enters token_recovery while refresh is in flight.
+      frontend = "owner_present_convex_loading";
+      provider = "token_recovery";
+      rejectFirst(UNAUTHORIZED);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Convex recovers -> getToken retries once and succeeds.
+      frontend = "owner_present_convex_authenticated";
+      provider = "ready";
+      wakeGate?.();
+      await expect(tokenPromise).resolves.toBe("retried-jwt");
+      expect(refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(2);
+      expect(onTerminated).not.toHaveBeenCalled();
+
+      // When a held getToken hits the 30s hold deadline, it terminates as unauthenticated.
+      frontend = "owner_present_convex_loading";
+      provider = "token_recovery";
+      const expiredPromise = mockClientOptions!.getToken!();
+      const caught = expiredPromise.catch((err: unknown) => err);
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(await caught).toBeInstanceOf(Error);
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("ignores stale getToken() calls and late rejections after stop/restart", async () => {
+    const onTerminated = jest.fn();
+    let rejectStale!: (err: unknown) => void;
+    const config = buildConfig({
+      onTerminated,
+      refreshCentrifugoTokenDesktop: jest.fn().mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectStale = reject;
+        }),
+      ),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      const staleGetToken = mockClientOptions!.getToken!;
+      const inFlight = staleGetToken();
+      await bridge.stop();
+      config.connectDesktop.mockResolvedValueOnce({
+        connectionId: "conn-new",
+        centrifugoToken: createTestJwt("user-456"),
+        centrifugoWsUrl: "ws://localhost:8000/connection/websocket",
+      });
+      await bridge.start();
+      rejectStale(UNAUTHORIZED);
+      await expect(inFlight).rejects.toBe(UNAUTHORIZED);
+      await expect(staleGetToken()).rejects.toThrow("connectionId is null");
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-new");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("does not tear down a valid connectionId while offline and negotiates fresh after long offline sleep", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+
+      // Stay offline past 30s -> must NOT terminate while offline.
+      await jest.advanceTimersByTimeAsync(90_000);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Return online before 4-min retire window -> re-arms 30s online watchdog.
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      await jest.advanceTimersByTimeAsync(10_000);
+      getSubscriptionHandler("subscribed")({
+        recovered: true,
+        wasRecovering: true,
+      });
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Long offline sleep (> 4 min) -> negotiates fresh immediately on online return.
+      online.mockReturnValue(false);
+      getClientHandler("connecting")({ code: 1, reason: "sleep" });
+      await jest.advanceTimersByTimeAsync(250_000);
+      expect(onTerminated).not.toHaveBeenCalled();
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("reports connecting and arms reconnect watchdog when start() finishes after socket dropped", async () => {
+    jest.useFakeTimers();
+    const onConnectionState = jest.fn();
+    const onTerminated = jest.fn();
+    mockClient.ready.mockImplementationOnce(async () => {
+      mockClient.state = "connecting";
+      mockSubscription.state = "subscribing";
+    });
+    const bridge = new DesktopSandboxBridge(
+      buildConfig({ onConnectionState, onTerminated }),
+    );
+    try {
+      await bridge.start();
+      expect(onConnectionState).not.toHaveBeenCalledWith("connected");
+      expect(onConnectionState).toHaveBeenLastCalledWith("connecting");
+      expect(bridge.isRelayConnected()).toBe(false);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("nudges heartbeat and reconnects same connection on handleSystemWake when presence probe fails", async () => {
+    jest.useFakeTimers();
+    const onTerminated = jest.fn();
+    const config = buildConfig({ onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(0);
+      const heartbeatsBefore = config.heartbeatDesktop.mock.calls.length;
+      mockClient.connect.mockClear();
+      mockClient.disconnect.mockClear();
+      mockSubscription.presence.mockRejectedValueOnce(new Error("half-open"));
+
+      bridge.handleSystemWake();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(
+        heartbeatsBefore + 1,
+      );
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("cancels native command when acknowledged output hits buffer_limit while still active", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const cancels: string[] = [];
+    let releaseCommand!: () => void;
+    const commandChannel = {
+      ...mockSubscription,
+      on: jest.fn(),
+      publish: jest.fn().mockResolvedValue(undefined),
+      unsubscribe: jest.fn(),
+      removeAllListeners: jest.fn(),
+    };
+    mockClient.newSubscription.mockReturnValueOnce(commandChannel);
+    const native = mockInvokeHandler;
+    let outputChannel: {
+      onmessage?: (event: unknown) => void;
+      cleanupCallback?: jest.Mock;
+    } | null = null;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        outputChannel = args?.onEvent as typeof outputChannel;
+        await new Promise<void>((resolve) => {
+          releaseCommand = resolve;
+        });
+        return;
+      }
+      if (cmd === "cancel_stream_command") {
+        cancels.push(args!.commandId as string);
+        return true;
+      }
+      return native(cmd, args);
+    };
+    try {
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-overflow-ack",
+          command: "yes",
+          outputProtocol: "ack-v1",
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(outputChannel?.onmessage).toBeDefined());
+      // Exceed AcknowledgedCommandOutput's 8 MiB buffer limit with unacked frames.
+      const oneMiB = "a".repeat(1024 * 1024);
+      for (let i = 0; i < 9; i++) {
+        outputChannel!.onmessage!({ type: "stdout", data: oneMiB });
+      }
+      await waitFor(() => expect(cancels).toContain("cmd-overflow-ack"));
+      releaseCommand();
+      await waitFor(() =>
+        expect(outputChannel!.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+    } finally {
+      releaseCommand?.();
+      await bridge.stop();
+    }
+  });
+
+  it("cleans up output Channel on legacy executeCommand settlement", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    let outputChannel: {
+      onmessage?: (event: unknown) => void;
+      cleanupCallback?: jest.Mock;
+    } | null = null;
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        outputChannel = args?.onEvent as typeof outputChannel;
+        outputChannel?.onmessage?.({ type: "exit", exitCode: 0 });
+        return;
+      }
+      return native(cmd, args);
+    };
+    try {
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-legacy-cleanup",
+          command: "echo ok",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(outputChannel?.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("handles pre-kill PTY tombstone race, kills active PTYs on stop, and cleans up PTY channels without JSON.parse on raw output", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const kills: string[] = [];
+    const createdChannels = new Map<
+      string,
+      { onmessage?: (chunk: string) => void; cleanupCallback: jest.Mock }
+    >();
+    let resolvePreKilledCreate!: () => void;
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_pty_create") {
+        const sid = args!.sessionId as string;
+        createdChannels.set(
+          sid,
+          args!.onData as {
+            onmessage?: (chunk: string) => void;
+            cleanupCallback: jest.Mock;
+          },
+        );
+        if (sid === "pty-pre-killed") {
+          await new Promise<void>((resolve) => {
+            resolvePreKilledCreate = resolve;
+          });
+        }
+        return { pid: 4242, session_id: sid };
+      }
+      if (cmd === "execute_pty_kill") {
+        kills.push(args!.sessionId as string);
+        return;
+      }
+      return native(cmd, args);
+    };
+    const parseSpy = jest.spyOn(JSON, "parse");
+    try {
+      // 1. Pre-kill tombstone race: pty_kill arrives while execute_pty_create is pending.
+      getPublicationHandler()({
+        data: {
+          type: "pty_create",
+          sessionId: "pty-pre-killed",
+          command: "bash",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(createdChannels.has("pty-pre-killed")).toBe(true),
+      );
+      getPublicationHandler()({
+        data: {
+          type: "pty_kill",
+          sessionId: "pty-pre-killed",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(kills).toEqual(["pty-pre-killed"]));
+      resolvePreKilledCreate();
+      await waitFor(() =>
+        expect(
+          createdChannels.get("pty-pre-killed")!.cleanupCallback,
+        ).toHaveBeenCalledTimes(1),
+      );
+      // Newly spawned PTY is immediately killed again and pty_ready is never sent.
+      expect(kills.filter((id) => id === "pty-pre-killed")).toHaveLength(2);
+      expect(mockSubscription.publish).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "pty_ready",
+          sessionId: "pty-pre-killed",
+        }),
+      );
+
+      // 2. Live PTY: raw terminal output never invokes JSON.parse; stop() kills it & cleans channel.
+      getPublicationHandler()({
+        data: {
+          type: "pty_create",
+          sessionId: "pty-live",
+          command: "bash",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "pty_ready", sessionId: "pty-live" }),
+        ),
+      );
+      parseSpy.mockClear();
+      createdChannels.get("pty-live")!.onmessage!("plain terminal output\n");
+      createdChannels.get("pty-live")!.onmessage!('{"not_exit":true}\n');
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(
+        createdChannels.get("pty-live")!.cleanupCallback,
+      ).not.toHaveBeenCalled();
+
+      await bridge.stop();
+      await waitFor(() => expect(kills).toContain("pty-live"));
+      expect(
+        createdChannels.get("pty-live")!.cleanupCallback,
+      ).toHaveBeenCalledTimes(1);
+      expect(mockClient.removeSubscription).toHaveBeenCalledWith(
+        mockSubscription,
+      );
+      expect(mockClient.removeAllListeners).toHaveBeenCalledTimes(1);
+    } finally {
+      parseSpy.mockRestore();
+      resolvePreKilledCreate?.();
+      await bridge.stop();
+    }
+  });
+
+  it("keeps legacy executeCommand output Channel registered for late output/exit frames after invoke resolves, and cleans up on settle, deadline, or teardown", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const channels = new Map<
+      string,
+      { onmessage?: (event: unknown) => void; cleanupCallback: jest.Mock }
+    >();
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        const commandId = args!.commandId as string;
+        const channel = args!.onEvent as {
+          onmessage?: (event: unknown) => void;
+          cleanupCallback: jest.Mock;
+        };
+        channels.set(commandId, channel);
+        if (commandId === "cmd-late-fail") {
+          throw new Error("spawn denied");
+        }
+        // Return BEFORE Tauri finishes delivering async channel frames.
+        return;
+      }
+      return native(cmd, args);
+    };
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 1. Late stdout + exit arriving after invoke resolves still deliver and then clean up.
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-settle",
+          command: "echo trailing",
+          timeout: 5_000,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(channels.has("cmd-late-settle")).toBe(true));
+      // Allow executeCommand's finally block to run before frames arrive.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const settleChannel = channels.get("cmd-late-settle")!;
+      expect(settleChannel.cleanupCallback).not.toHaveBeenCalled();
+
+      settleChannel.onmessage?.({ type: "stdout", data: "trailing-frame\n" });
+      settleChannel.onmessage?.({ type: "exit", exitCode: 0 });
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "stdout",
+            commandId: "cmd-late-settle",
+            data: "trailing-frame\n",
+          }),
+        ),
+      );
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "exit",
+            commandId: "cmd-late-settle",
+            exitCode: 0,
+          }),
+        ),
+      );
+      await waitFor(() =>
+        expect(settleChannel.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+
+      // 2. Invocation rejection cleans up output Channel immediately.
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-fail",
+          command: "bad",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(
+          channels.get("cmd-late-fail")?.cleanupCallback,
+        ).toHaveBeenCalledTimes(1),
+      );
+
+      // 3. If terminal frame never arrives, bridge stop() tears down the Channel.
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-teardown",
+          command: "hang-frame",
+          timeout: 5_000,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(channels.has("cmd-late-teardown")).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const teardownChannel = channels.get("cmd-late-teardown")!;
+      expect(teardownChannel.cleanupCallback).not.toHaveBeenCalled();
+
+      await bridge.stop();
+      expect(teardownChannel.cleanupCallback).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("releases legacy executeCommand output Channel at the delivery deadline when terminal frame never arrives", async () => {
+    jest.useFakeTimers();
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    let channel:
+      | { onmessage?: (event: unknown) => void; cleanupCallback: jest.Mock }
+      | undefined;
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        channel = args!.onEvent as typeof channel;
+        return;
+      }
+      return native(cmd, args);
+    };
+    try {
+      await bridge.start();
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-deadline",
+          command: "silent",
+          timeout: 5_000,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(channel).toBeDefined();
+      expect(channel!.cleanupCallback).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(
+        5_000 + DESKTOP_COMMAND_DELIVERY_GRACE_MS - 1,
+      );
+      expect(channel!.cleanupCallback).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(1);
+      expect(channel!.cleanupCallback).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps a live PTY tracked for bridge teardown when pty_kill fails, and stops tracking it once pty_kill succeeds", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const killAttempts: string[] = [];
+    let failNextKill = true;
+    const createdChannels = new Map<
+      string,
+      { onmessage?: (chunk: string) => void; cleanupCallback: jest.Mock }
+    >();
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_pty_create") {
+        const sid = args!.sessionId as string;
+        createdChannels.set(
+          sid,
+          args!.onData as {
+            onmessage?: (chunk: string) => void;
+            cleanupCallback: jest.Mock;
+          },
+        );
+        return { pid: 5150, session_id: sid };
+      }
+      if (cmd === "execute_pty_kill") {
+        const sid = args!.sessionId as string;
+        killAttempts.push(sid);
+        if (sid === "pty-kill-fail" && failNextKill) {
+          failNextKill = false;
+          throw new Error("authorization POST failed");
+        }
+        return;
+      }
+      return native(cmd, args);
+    };
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Spawn two live PTYs.
+      for (const sessionId of ["pty-kill-fail", "pty-kill-ok"]) {
+        getPublicationHandler()({
+          data: {
+            type: "pty_create",
+            sessionId,
+            command: "bash",
+            targetConnectionId: "conn-123",
+          },
+        });
+        await waitFor(() =>
+          expect(mockSubscription.publish).toHaveBeenCalledWith(
+            expect.objectContaining({ type: "pty_ready", sessionId }),
+          ),
+        );
+      }
+
+      // First PTY kill fails -> pty_error published, PTY must stay tracked for teardown.
+      getPublicationHandler()({
+        data: {
+          type: "pty_kill",
+          sessionId: "pty-kill-fail",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "pty_error",
+            sessionId: "pty-kill-fail",
+          }),
+        ),
+      );
+
+      // Second PTY kill succeeds -> removed from activePtySessions so teardown does not re-kill it.
+      getPublicationHandler()({
+        data: {
+          type: "pty_kill",
+          sessionId: "pty-kill-ok",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(killAttempts).toContain("pty-kill-ok"));
+      // Flush microtasks so activePtySessions.delete completes.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      killAttempts.length = 0;
+
+      await bridge.stop();
+      await waitFor(() => expect(killAttempts).toEqual(["pty-kill-fail"]));
+      expect(
+        createdChannels.get("pty-kill-fail")!.cleanupCallback,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        createdChannels.get("pty-kill-ok")!.cleanupCallback,
+      ).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("defers offline retirement until connectivity returns even when sleeping past 4 minutes before the first watchdog tick", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      const sleepStart = Date.now();
+      getClientHandler("connecting")({ code: 1, reason: "sleep" });
+
+      // Simulate OS sleep jumping wall clock > 4 minutes BEFORE the 30s watchdog tick runs
+      // while navigator.onLine is still false.
+      jest.setSystemTime(sleepStart + LOCAL_SANDBOX_RETIRE_AFTER_MS + 10_000);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Once connectivity returns, apply the 4-minute retirement bound and renegotiate fresh.
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not return a successful retried token to a stale Centrifuge client after bridge stop", async () => {
+    let frontend:
+      "owner_present_convex_authenticated" | "owner_present_convex_loading" =
+      "owner_present_convex_authenticated";
+    let provider: "ready" | "token_recovery" = "ready";
+    let wakeGate: (() => void) | undefined;
+    const heartbeatAuthGate = jest.fn(() => {
+      if (frontend === "owner_present_convex_authenticated") return true;
+      return new Promise<void>((resolve) => {
+        wakeGate = resolve;
+      });
+    });
+    let rejectFirst!: (err: unknown) => void;
+    let resolveRetry!: (res: { ok: true; centrifugoToken: string }) => void;
+    const refreshCentrifugoTokenDesktop = jest
+      .fn()
+      .mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectFirst = reject;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveRetry = resolve;
+        }),
+      );
+    const bridge = new DesktopSandboxBridge(
+      buildConfig({
+        heartbeatAuthGate,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+        refreshCentrifugoTokenDesktop,
+      }),
+    );
+    try {
+      await bridge.start();
+      const tokenPromise = mockClientOptions!.getToken!();
+      frontend = "owner_present_convex_loading";
+      provider = "token_recovery";
+      rejectFirst(UNAUTHORIZED);
+      await waitFor(() => expect(wakeGate).toBeDefined());
+
+      frontend = "owner_present_convex_authenticated";
+      provider = "ready";
+      wakeGate!();
+      await waitFor(() =>
+        expect(refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(2),
+      );
+
+      // Stop bridge while the retried refresh mutation is still pending.
+      await bridge.stop();
+      resolveRetry({ ok: true, centrifugoToken: "late-recovered-jwt" });
+
+      await expect(tokenPromise).rejects.toThrow("connectionId is null");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("rechecks legacy command delivery deadline after hasCommandReceiver resolves before publishing", async () => {
+    jest.useFakeTimers();
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    const channels = new Map<
+      string,
+      { onmessage?: (event: unknown) => void; cleanupCallback: jest.Mock }
+    >();
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        channels.set(
+          args!.commandId as string,
+          args!.onEvent as {
+            onmessage?: (event: unknown) => void;
+            cleanupCallback: jest.Mock;
+          },
+        );
+        return;
+      }
+      return native(cmd, args);
+    };
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await bridge.start();
+
+      // 1. Lookup resolves AFTER delivery deadline -> expired frame must be dropped.
+      let resolveExpiredPresence!: (value: {
+        clients: Record<
+          string,
+          { user: string; connInfo: { connectionId: string } }
+        >;
+      }) => void;
+      const expiredSub = {
+        ...mockSubscription,
+        on: jest.fn(),
+        publish: jest.fn().mockResolvedValue(undefined),
+        presence: jest.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveExpiredPresence = resolve;
+            }),
+        ),
+        unsubscribe: jest.fn(),
+        removeAllListeners: jest.fn(),
+      };
+      mockClient.newSubscription.mockReturnValueOnce(expiredSub);
+
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-presence-expired",
+          command: "echo late",
+          timeout: 5_000,
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      // Simulate relay reconnect so forwardChunkWithRetry checks hasCommandReceiver.
+      getClientHandler("connected")({ client: "c-2", transport: "websocket" });
+
+      const deadlineMs = 5_000 + DESKTOP_COMMAND_DELIVERY_GRACE_MS;
+      await jest.advanceTimersByTimeAsync(deadlineMs - 500);
+      channels.get("cmd-presence-expired")!.onmessage?.({
+        type: "stdout",
+        data: "expired-frame",
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(expiredSub.presence).toHaveBeenCalledTimes(1);
+
+      // Advance past deadline while hasCommandReceiver is still awaiting presence.
+      await jest.advanceTimersByTimeAsync(600);
+      resolveExpiredPresence({
+        clients: {
+          worker: { user: "user-456", connInfo: { connectionId: "worker-1" } },
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(expiredSub.publish).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "stdout",
+          commandId: "cmd-presence-expired",
+          data: "expired-frame",
+        }),
+      );
+
+      // 2. Lookup resolves BEFORE delivery deadline -> frame publishes cleanly.
+      let resolveTimelyPresence!: (value: {
+        clients: Record<
+          string,
+          { user: string; connInfo: { connectionId: string } }
+        >;
+      }) => void;
+      const timelySub = {
+        ...mockSubscription,
+        on: jest.fn(),
+        publish: jest.fn().mockResolvedValue(undefined),
+        presence: jest.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveTimelyPresence = resolve;
+            }),
+        ),
+        unsubscribe: jest.fn(),
+        removeAllListeners: jest.fn(),
+      };
+      mockClient.newSubscription.mockReturnValueOnce(timelySub);
+
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-presence-timely",
+          command: "echo ok",
+          timeout: 5_000,
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      getClientHandler("connected")({ client: "c-3", transport: "websocket" });
+      await jest.advanceTimersByTimeAsync(1_000);
+      channels.get("cmd-presence-timely")!.onmessage?.({
+        type: "stdout",
+        data: "timely-frame",
+      });
+      channels.get("cmd-presence-timely")!.onmessage?.({
+        type: "exit",
+        exitCode: 0,
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(timelySub.presence).toHaveBeenCalledTimes(1);
+      resolveTimelyPresence({
+        clients: {
+          worker: { user: "user-456", connInfo: { connectionId: "worker-1" } },
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      // Resolve presence for exit chunk as well.
+      if (timelySub.presence.mock.calls.length > 1) {
+        resolveTimelyPresence({
+          clients: {
+            worker: {
+              user: "user-456",
+              connInfo: { connectionId: "worker-1" },
+            },
+          },
+        });
+        await jest.advanceTimersByTimeAsync(0);
+      }
+      expect(timelySub.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "stdout",
+          commandId: "cmd-presence-timely",
+          data: "timely-frame",
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps a live PTY tracked for bridge teardown when overflow kill IPC fails, while releasing its output channel immediately", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const kills: string[] = [];
+    let failFirstOverflowKill = true;
+    let ptyChannel:
+      | { onmessage?: (chunk: string) => void; cleanupCallback: jest.Mock }
+      | undefined;
+    let releaseFirstPublish!: () => void;
+    const ptySub = {
+      ...mockSubscription,
+      on: jest.fn(),
+      publish: jest.fn(() => {
+        if (ptySub.publish.mock.calls.length === 1) {
+          return Promise.resolve();
+        }
+        // Stall subsequent publishes so the operation queue overflows.
+        return new Promise<void>((resolve) => {
+          releaseFirstPublish = resolve;
+        });
+      }),
+      unsubscribe: jest.fn(),
+      removeAllListeners: jest.fn(),
+    };
+    mockClient.newSubscription.mockReturnValueOnce(ptySub);
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_pty_create") {
+        ptyChannel = args!.onData as typeof ptyChannel;
+        return { pid: 6262, session_id: args!.sessionId as string };
+      }
+      if (cmd === "execute_pty_kill") {
+        const sid = args!.sessionId as string;
+        kills.push(sid);
+        if (failFirstOverflowKill) {
+          failFirstOverflowKill = false;
+          throw new Error("overflow kill IPC failed");
+        }
+        return;
+      }
+      return native(cmd, args);
+    };
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      getPublicationHandler()({
+        data: {
+          type: "pty_create",
+          sessionId: "pty-overflow-fail",
+          command: "bash",
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(ptySub.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "pty_ready",
+            sessionId: "pty-overflow-fail",
+          }),
+        ),
+      );
+      expect(ptyChannel).toBeDefined();
+
+      // Exceed the relay output queue byte budget with >16 KiB chunks (flushing synchronously).
+      const bigChunk = "x".repeat(256 * 1024);
+      for (let i = 0; i < 32; i++) {
+        ptyChannel!.onmessage!(bigChunk);
+      }
+
+      // Output channel is released immediately and overflow kill is attempted (and fails).
+      await waitFor(() =>
+        expect(ptyChannel!.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+      await waitFor(() => expect(kills).toEqual(["pty-overflow-fail"]));
+
+      // Because overflow kill IPC failed, bridge stop() must still kill the live PTY.
+      await bridge.stop();
+      await waitFor(() =>
+        expect(kills).toEqual(["pty-overflow-fail", "pty-overflow-fail"]),
+      );
+    } finally {
+      releaseFirstPublish?.();
+      errorSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("clears expired Centrifugo JWT before reconnect and sleep wake without clock-skew false positives", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-12-12T10:00:00Z"));
+    // Build a token whose server `exp` looks 2h behind the client's skewed clock
+    // (no `iat` claim) — local elapsed time must still prevent spurious refresh.
+    const skewedPayload = btoa(
+      JSON.stringify({
+        sub: "user-123",
+        exp: Math.floor(Date.now() / 1000) - 7200,
+      }),
+    )
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    const skewedToken = `${btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }))}.${skewedPayload}.sig`;
+
+    const config = buildConfig({
+      connectDesktop: jest.fn().mockResolvedValue({
+        connectionId: "conn-123",
+        centrifugoToken: skewedToken,
+        centrifugoWsUrl: "wss://relay.example.com/connection/websocket",
+      }),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      mockClient.setToken.mockClear();
+
+      // Within 59m -> connecting must NOT clear token even with skewed exp.
+      jest.setSystemTime(new Date("2026-12-12T10:10:00Z"));
+      getClientHandler("connecting")({ code: 1, reason: "transport closed" });
+      expect(mockClient.setToken).not.toHaveBeenCalled();
+
+      // Past 59m (e.g. after 1h+ sleep) -> connecting clears token so Centrifuge calls getToken() first.
+      jest.setSystemTime(new Date("2026-12-12T11:01:00Z"));
+      getClientHandler("connecting")({ code: 1, reason: "transport closed" });
+      expect(mockClient.setToken).toHaveBeenCalledTimes(1);
+      expect(mockClient.setToken).toHaveBeenCalledWith("");
+
+      // Refreshing resets tokenIssuedAtMs so subsequent reconnects stay clean.
+      await mockClientOptions!.getToken!();
+      mockClient.setToken.mockClear();
+      jest.setSystemTime(new Date("2026-12-12T11:15:00Z"));
+      getClientHandler("connecting")({ code: 1, reason: "transport closed" });
+      expect(mockClient.setToken).not.toHaveBeenCalled();
+
+      // OS sleep wake >59m while client still thinks it's Connected:
+      // reconnect immediately with cleared token without burning 5s on presence().
+      mockClient.state = "connected";
+      mockSubscription.state = "subscribed";
+      mockSubscription.presence.mockClear();
+      mockClient.disconnect.mockClear();
+      mockClient.connect.mockClear();
+      jest.setSystemTime(new Date("2026-12-12T12:20:00Z"));
+      bridge.handleSystemWake();
+      expect(mockSubscription.presence).not.toHaveBeenCalled();
+      expect(mockClient.setToken).toHaveBeenCalledWith("");
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("pauses Centrifuge reconnect spin while offline and resumes cleanly when online returns", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      mockClient.disconnect.mockClear();
+      mockClient.connect.mockClear();
+
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+
+      // Entering offline wait pauses Centrifuge so it stops 5s reconnect spinning.
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+      // Resulting disconnected event while offline-paused must NOT terminate the bridge.
+      getClientHandler("disconnected")({
+        code: 0,
+        reason: "disconnect called",
+      });
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Returning online within 4 minutes reconnects immediately.
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("suppresses startup_readiness error on clean stop and extracts Centrifuge { code, message } on real failure", async () => {
+    let rejectReady!: (error: unknown) => void;
+    mockClient.ready.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectReady = reject;
+        }),
+    );
+    const bridgeStopped = new DesktopSandboxBridge(buildConfig());
+    const startStopped = bridgeStopped.start();
+    await waitFor(() => expect(rejectReady).toBeDefined());
+    const stopPromise = bridgeStopped.stop();
+    rejectReady({ code: 3, message: "client disconnected" });
+    await expect(startStopped).rejects.toEqual({
+      code: 3,
+      message: "client disconnected",
+    });
+    await stopPromise;
+    expect(
+      (captureAuthenticatedEvent as jest.Mock).mock.calls.filter(
+        ([event, props]) =>
+          event === "desktop_bridge_relay_error" &&
+          props?.errorType === "startup_readiness",
+      ),
+    ).toHaveLength(0);
+
+    (captureAuthenticatedEvent as jest.Mock).mockClear();
+    mockClient.ready.mockRejectedValueOnce({ code: 1, message: "timeout" });
+    const bridgeTimedOut = new DesktopSandboxBridge(buildConfig());
+    await expect(bridgeTimedOut.start()).rejects.toEqual({
+      code: 1,
+      message: "timeout",
+    });
+    expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+      "desktop_bridge_relay_error",
+      expect.objectContaining({
+        errorType: "startup_readiness",
+        code: 1,
+        reason: "timeout",
+      }),
+    );
+    await bridgeTimedOut.stop();
+  });
+
+  it("emits desktop_file_bridge_probe_failed zero times on transient recovery and once on persistent or ACL failure", async () => {
+    const original = mockInvokeHandler;
+    // 1. Attempt 0 fails transiently, attempt 1 succeeds -> 0 failure events.
+    let transientCalls = 0;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "desktop_file_request" && ++transientCalls === 1) {
+        throw new TypeError("Load failed");
+      }
+      return original(cmd, args);
+    };
+    const bridgeRecovered = new DesktopSandboxBridge(buildConfig());
+    await bridgeRecovered.start();
+    expect(transientCalls).toBe(2);
+    expect(
+      (captureAuthenticatedEvent as jest.Mock).mock.calls.filter(
+        ([event]) => event === "desktop_file_bridge_probe_failed",
+      ),
+    ).toHaveLength(0);
+    await bridgeRecovered.stop();
+
+    // 2. Persistent failure across both attempts -> exactly 1 failure event (not 2).
+    (captureAuthenticatedEvent as jest.Mock).mockClear();
+    let persistentCalls = 0;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "desktop_file_request") {
+        persistentCalls++;
+        throw new TypeError("Load failed");
+      }
+      return original(cmd, args);
+    };
+    const bridgePersistent = new DesktopSandboxBridge(buildConfig());
+    await bridgePersistent.start();
+    expect(persistentCalls).toBe(2);
+    expect(
+      (captureAuthenticatedEvent as jest.Mock).mock.calls.filter(
+        ([event]) => event === "desktop_file_bridge_probe_failed",
+      ),
+    ).toHaveLength(1);
+    await bridgePersistent.stop();
+
+    // 3. Deterministic ACL denial on probe_desktop_file_bridge -> stops after attempt 0, 1 event.
+    (captureAuthenticatedEvent as jest.Mock).mockClear();
+    mockUseAuthorizedNative = true;
+    let aclCalls = 0;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "probe_desktop_file_bridge") {
+        aclCalls++;
+        throw new Error("Command probe_desktop_file_bridge not allowed by ACL");
+      }
+      return original(cmd, args);
+    };
+    const bridgeAcl = new DesktopSandboxBridge(buildConfig());
+    await bridgeAcl.start();
+    expect(aclCalls).toBe(1);
+    expect(
+      (captureAuthenticatedEvent as jest.Mock).mock.calls.filter(
+        ([event]) => event === "desktop_file_bridge_probe_failed",
+      ),
+    ).toHaveLength(1);
+    await bridgeAcl.stop();
+  });
+
+  it("does not pause Centrifuge offline while a legacy command is active or draining retained output", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    try {
+      await bridge.start();
+      mockClient.disconnect.mockClear();
+
+      // Case 1: 1 finished ack-v1 output still in acknowledgedOutputs + 1 active legacy command
+      // (both collections have size 1, but command IDs differ — must NOT pause).
+      const internals = bridge as unknown as {
+        activeCommands: Set<string>;
+        acknowledgedOutputs: Map<string, { stop: () => void }>;
+        commandDeliveryDeadlines: Map<string, number>;
+      };
+      internals.activeCommands.add("legacy-cmd-1");
+      internals.acknowledgedOutputs.set("ack-cmd-done", { stop: jest.fn() });
+
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).not.toHaveBeenCalled();
+
+      // Reset reconnect wait cleanly before Case 2.
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      getSubscriptionHandler("subscribed")({
+        recovered: false,
+        wasRecovering: true,
+      });
+
+      // Case 2: 0 activeCommands, 0 acknowledgedOutputs, but a legacy command is still
+      // draining retained output in commandDeliveryDeadlines — must NOT pause.
+      internals.activeCommands.clear();
+      internals.acknowledgedOutputs.clear();
+      internals.commandDeliveryDeadlines.set(
+        "legacy-draining-1",
+        Date.now() + 120_000,
+      );
+      online.mockReturnValue(false);
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).not.toHaveBeenCalled();
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("recovers an offline-paused relay via focus, heartbeat, or explicit forced retry even if online event was missed", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    try {
+      await bridge.start();
+      mockClient.disconnect.mockClear();
+      mockClient.connect.mockClear();
+
+      // 1) Offline pause -> missed `online` -> window focus while online resumes.
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+
+      // Re-enter offline pause with navigator.onLine stuck false (WKWebView quirk).
+      getSubscriptionHandler("subscribed")({
+        recovered: false,
+        wasRecovering: true,
+      });
+      online.mockReturnValue(false);
+      mockClient.disconnect.mockClear();
+      mockClient.connect.mockClear();
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+
+      // Non-forced resume respects navigator.onLine === false; forced Retry overrides it.
+      expect(bridge.resumeIfOfflinePaused(false)).toBe(false);
+      expect(mockClient.connect).not.toHaveBeenCalled();
+      expect(bridge.resumeIfOfflinePaused(true)).toBe(true);
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("ignores stale overlapping getToken completion and pre-clears expired JWT on pre-30s online return", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-12-12T10:00:00Z"));
+    let resolveFirst!: (v: { ok: true; centrifugoToken: string }) => void;
+    let resolveSecond!: (v: { ok: true; centrifugoToken: string }) => void;
+    const refreshMock = jest
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    const online = jest.spyOn(navigator, "onLine", "get").mockReturnValue(true);
+    const bridge = new DesktopSandboxBridge(
+      buildConfig({ refreshCentrifugoTokenDesktop: refreshMock }),
+    );
+    try {
+      await bridge.start();
+      mockClient.setToken.mockClear();
+
+      // Start refresh #1 at 10:00, then start refresh #2 at 10:50.
+      const p1 = mockClientOptions!.getToken!();
+      jest.setSystemTime(new Date("2026-12-12T10:50:00Z"));
+      const p2 = mockClientOptions!.getToken!();
+
+      // #2 resolves first (fresh until ~11:49), then stale #1 resolves late (would expire at ~10:59).
+      resolveSecond({ ok: true, centrifugoToken: createTestJwt("user-123") });
+      await p2;
+      resolveFirst({ ok: true, centrifugoToken: createTestJwt("user-123") });
+      await p1;
+
+      // At 11:10, #2 is only 20m old (fresh), while #1 would look 70m old (expired).
+      // Stale #1 must NOT have overwritten tokenIssuedAtMs.
+      jest.setSystemTime(new Date("2026-12-12T11:10:00Z"));
+      getClientHandler("connecting")({ code: 1, reason: "transport closed" });
+      expect(mockClient.setToken).not.toHaveBeenCalled();
+
+      // Pre-30s online recovery while connecting after >59m offline must clear expired JWT.
+      jest.setSystemTime(new Date("2026-12-12T11:55:00Z"));
+      online.mockReturnValue(false);
+      mockClient.state = "connecting";
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      expect(mockClient.setToken).not.toHaveBeenCalled();
+
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(mockClient.setToken).toHaveBeenCalledTimes(1);
+      expect(mockClient.setToken).toHaveBeenCalledWith("");
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
 });

@@ -4,17 +4,26 @@ import {
   mutation,
   query,
 } from "./lib/serviceFunctions";
-import { v, ConvexError } from "convex/values";
+import { v, ConvexError, getDocumentSize } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
-import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { isSupportedImageMediaType } from "../lib/utils/file-utils";
 import { fileCountAggregate } from "./fileAggregate";
 import { convexLogger } from "./lib/logger";
-import { scheduleFileDeletion } from "./lib/fileDeletion";
+import {
+  scheduleFileDeletion,
+  scheduleUntrackedFileObjectDeletion,
+} from "./lib/fileDeletion";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
+import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 
 // Maximum storage per user: 10 GB
 const MAX_STORAGE_BYTES = 10 * 1024 * 1024 * 1024; // 10737418240 bytes
+// Unconfirmed upload reservations per account: five full Agent messages of
+// attachments. Abandoned reservations are purged after a day.
+export const MAX_PENDING_UPLOAD_RESERVATIONS = 100;
+// Leave room for deletion reads, hold lookups and copies to the archive.
+const MAX_UPLOAD_BYTES_PER_PURGE = 4 * 1024 * 1024;
 const MAX_AUXILIARY_VISION_DESCRIPTION_CHARS = 12_000;
 
 /** Cache an owned image description so later turns do not rebill vision. */
@@ -57,6 +66,47 @@ export const saveAuxiliaryVisionDescription = mutation({
     await ctx.db.patch(file._id, {
       auxiliary_vision_description: description,
       auxiliary_vision_model: args.model,
+    });
+    return null;
+  },
+});
+
+/** Mark an owned S3 image as validated so later turns skip re-downloading S3 bytes. */
+export const markImageValidated = mutation({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    fileId: v.id("files"),
+    validatedMediaType: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const file = await ctx.db.get(args.fileId);
+    if (!file || file.user_id !== args.userId) {
+      throw new ConvexError({
+        code: "UNAUTHORIZED",
+        message: "File does not belong to user",
+      });
+    }
+    if (!file.s3_key) {
+      throw new ConvexError({
+        code: "INVALID_REQUEST",
+        message: "Only S3-backed files can be marked image-validated",
+      });
+    }
+    const lower = args.validatedMediaType.trim().toLowerCase();
+    const canonicalMediaType = lower === "image/jpg" ? "image/jpeg" : lower;
+    if (!isSupportedImageMediaType(canonicalMediaType)) {
+      throw new ConvexError({
+        code: "INVALID_FILE_TYPE",
+        message: "Validated media type must be a supported image format",
+      });
+    }
+
+    await ctx.db.patch(file._id, {
+      image_validated: true,
+      validated_media_type: canonicalMediaType,
     });
     return null;
   },
@@ -134,51 +184,6 @@ export const getFileTokensByFileIds = query({
     return files.map((file) =>
       file && file.user_id === args.userId ? file.file_token_size : 0,
     );
-  },
-});
-
-/**
- * Get file metadata by file IDs using service key (for backend processing)
- */
-export const getFileMetadataByFileIds = query({
-  args: {
-    serviceKey: v.string(),
-    userId: v.string(),
-    fileIds: v.array(v.id("files")),
-  },
-  returns: v.array(
-    v.union(
-      v.object({
-        fileId: v.id("files"),
-        name: v.string(),
-        mediaType: v.string(),
-        s3Key: v.optional(v.string()),
-      }),
-      v.null(),
-    ),
-  ),
-  handler: async (ctx, args) => {
-    // Verify service role key
-    validateServiceKey(args.serviceKey);
-
-    // Get file records from database
-    const files = await Promise.all(
-      args.fileIds.map((fileId) => ctx.db.get(fileId)),
-    );
-
-    // Return file metadata
-    return files.map((file, index) => {
-      if (!file || file.user_id !== args.userId) {
-        return null;
-      }
-
-      return {
-        fileId: args.fileIds[index],
-        name: file.name,
-        mediaType: file.media_type,
-        s3Key: file.s3_key,
-      };
-    });
   },
 });
 
@@ -290,55 +295,52 @@ export const getTextFileContentForCurrentUser = query({
 });
 
 /**
- * Internal mutation: purge unattached files older than cutoff
+ * Purge unattached files older than the cutoff. A held account's file leaves
+ * the scan too: its row is copied to data_hold_archive as it is deleted (see
+ * contentDeletionGuard.ts) and its stored object is kept by a held receipt,
+ * so later runs do not read it again and both are deleted once the hold ends.
+ * A full batch, or one that reached the copy budget, returns `resumeAfter`.
  */
 export const purgeExpiredUnattachedFiles = internalMutation({
   args: {
     cutoffTimeMs: v.number(),
     limit: v.optional(v.number()),
+    after: v.optional(v.number()),
   },
-  returns: v.object({ deletedCount: v.number() }),
+  returns: v.object({
+    deletedCount: v.number(),
+    resumeAfter: v.union(v.number(), v.null()),
+  }),
   handler: async (ctx, args) => {
     const limit = args.limit ?? 100;
+    const after = args.after;
 
-    const candidates = await ctx.db
+    const candidates = ctx.db
       .query("files")
       .withIndex("by_is_attached", (q) =>
-        q.eq("is_attached", false).lt("_creationTime", args.cutoffTimeMs),
+        after === undefined
+          ? q.eq("is_attached", false).lt("_creationTime", args.cutoffTimeMs)
+          : q
+              .eq("is_attached", false)
+              .gt("_creationTime", after)
+              .lt("_creationTime", args.cutoffTimeMs),
       )
-      .order("asc")
-      .take(limit);
+      .order("asc");
 
     let deletedCount = 0;
-    for (const file of candidates) {
-      try {
-        if (file.s3_key) {
-          await ctx.scheduler.runAfter(
-            0,
-            internal.s3Cleanup.deleteS3ObjectAction,
-            {
-              s3Key: file.s3_key,
-              ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-              ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-            },
-          );
-        } else {
-          console.warn(
-            `File ${file._id} has no s3_key, skipping storage deletion`,
-          );
-        }
-      } catch (e) {
-        console.error(`Failed to delete storage for file ${file._id}:`, e);
-      }
-
+    let bytes = 0;
+    // Stream rows so large file contents cannot exhaust the read budget
+    // before the first deletion. Only advance after preservation succeeds.
+    for await (const file of candidates) {
+      bytes += getDocumentSize(file);
+      await scheduleUntrackedFileObjectDeletion(ctx, file);
       await fileCountAggregate.deleteIfExists(ctx, file);
-
-      // Delete database record regardless of storage deletion result
-      await ctx.db.delete(file._id);
+      await deleteLoadedDocument(ctx.db, "files", file);
       deletedCount++;
+      if (deletedCount >= limit || bytes >= MAX_UPLOAD_BYTES_PER_PURGE)
+        return { deletedCount, resumeAfter: file._creationTime };
     }
-
-    return { deletedCount };
+    return { deletedCount, resumeAfter: null };
   },
 });
 
@@ -353,6 +355,8 @@ const fileForStorageLookupValidator = v.union(
     size: v.number(),
     auxiliary_vision_description: v.optional(v.string()),
     auxiliary_vision_model: v.optional(v.string()),
+    image_validated: v.optional(v.boolean()),
+    validated_media_type: v.optional(v.string()),
   }),
   v.null(),
 );
@@ -376,6 +380,12 @@ const toFileForStorageLookup = (file: Doc<"files"> | null) => {
       : {}),
     ...(file.auxiliary_vision_model !== undefined
       ? { auxiliary_vision_model: file.auxiliary_vision_model }
+      : {}),
+    ...(file.image_validated !== undefined
+      ? { image_validated: file.image_validated }
+      : {}),
+    ...(file.validated_media_type !== undefined
+      ? { validated_media_type: file.validated_media_type }
       : {}),
   };
 };
@@ -439,6 +449,23 @@ export const createPendingS3File = internalMutation({
   },
   returns: v.id("files"),
   handler: async (ctx, args) => {
+    // Checked in the reserving transaction, so a ban or a burst of requests
+    // racing the upload action's earlier checks cannot add reservations.
+    // A hold does not refuse uploads, which would reveal it; the cap bounds
+    // a held account's reservations, which purges keep until the hold ends.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
+    const pending = await ctx.db
+      .query("file_upload_reservations")
+      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+      .take(MAX_PENDING_UPLOAD_RESERVATIONS);
+    if (pending.length >= MAX_PENDING_UPLOAD_RESERVATIONS) {
+      throw new ConvexError({
+        code: "TOO_MANY_PENDING_UPLOADS",
+        message:
+          "Too many uploads are still in progress. Wait for them to finish or try again later.",
+      });
+    }
+
     const existing = await ctx.db
       .query("files")
       .withIndex("by_s3_key", (q) => q.eq("s3_key", args.s3Key))
@@ -471,6 +498,9 @@ export const createPendingS3File = internalMutation({
       size: args.size,
       file_token_size: 0,
       is_attached: false,
+      upload_reservation_id: await ctx.db.insert("file_upload_reservations", {
+        user_id: args.userId,
+      }),
     });
 
     const doc = await ctx.db.get(fileId);
@@ -498,6 +528,8 @@ export const saveFileToDb = internalMutation({
     trustedServiceGenerated: v.optional(v.boolean()),
     s3Region: v.optional(v.string()),
     s3Bucket: v.optional(v.string()),
+    imageValidated: v.optional(v.boolean()),
+    validatedMediaType: v.optional(v.string()),
   },
   returns: v.id("files"),
   handler: async (ctx, args) => {
@@ -526,12 +558,21 @@ export const saveFileToDb = internalMutation({
         });
       }
 
+      if (existing.upload_reservation_id)
+        await ctx.db.delete(existing.upload_reservation_id);
       await ctx.db.patch(existing._id, {
         name: args.name,
         media_type: args.mediaType,
         file_token_size: args.fileTokenSize,
         content: args.content,
         is_attached: false,
+        upload_reservation_id: undefined,
+        ...(args.imageValidated !== undefined
+          ? { image_validated: args.imageValidated }
+          : {}),
+        ...(args.validatedMediaType !== undefined
+          ? { validated_media_type: args.validatedMediaType }
+          : {}),
       });
       return existing._id;
     }
@@ -565,6 +606,12 @@ export const saveFileToDb = internalMutation({
       file_token_size: args.fileTokenSize,
       content: args.content,
       is_attached: false,
+      ...(args.imageValidated !== undefined
+        ? { image_validated: args.imageValidated }
+        : {}),
+      ...(args.validatedMediaType !== undefined
+        ? { validated_media_type: args.validatedMediaType }
+        : {}),
     });
 
     const doc = await ctx.db.get(fileId);

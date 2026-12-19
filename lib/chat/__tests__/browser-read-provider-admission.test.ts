@@ -20,11 +20,23 @@ import {
   type UIMessageChunk,
 } from "ai";
 import { z } from "zod";
+import { isAgentMode } from "@/lib/utils/mode-helpers";
+import { getAgentAutoContinueStopSource } from "@/lib/chat/stop-conditions";
 import {
   isTrustedBrowserHandoffReadFailure,
   rethrowBrowserHandoffReadError,
 } from "@/lib/ai/browser-handoff/read-error";
-import { isProviderApiError } from "@/lib/api/chat-stream-helpers";
+import {
+  getFallbackSlugs,
+  isProviderApiError,
+} from "@/lib/api/chat-stream-helpers";
+import { myProvider } from "@/lib/ai/providers";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { messagesNeedMaxVisionModel } from "@/lib/ai/max-text-model";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
+import { createAgentUsageLifecycle } from "@/lib/api/agent-usage-lifecycle";
+import { settleFinalChatUsage } from "@/lib/api/chat-usage-settlement";
+import { recordFreeMonthlyCost as mockedRecordFreeMonthlyCost } from "@/lib/rate-limit";
 import {
   createProviderContentBlockedFinishReasonError,
   isInvalidImageInputError,
@@ -36,7 +48,11 @@ import {
   appendAgentFinishContinuationLimit,
   appendProviderEmptyResponseFailure,
   classifyAgentRetryFinalization,
+  emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   decideProviderRecovery,
+  fitsAgentRecoveryContext,
+  getNextProviderDisconnectRetryModel as selectNextRetryModel,
   hasUncertainProviderToolOutcome,
   isTerminalEmptyAssistantResponse,
   prepareProviderDisconnectContinuation,
@@ -45,7 +61,15 @@ import {
 import { stripAgentLongHeartbeatParts } from "../agent-long-heartbeat";
 import { createProviderErrorDeferral } from "../provider-error-stream";
 
+jest.mock("@/lib/analytics/agent-usage-checkpoint", () => ({
+  saveAgentUsageCheckpoint: jest.fn(async () => undefined),
+}));
+jest.mock("next/server", () => ({ after: jest.fn() }));
 jest.mock("@/lib/db/actions", () => ({ getNotes: jest.fn() }));
+jest.mock("@/lib/rate-limit", () => ({
+  ...jest.requireActual("@/lib/rate-limit"),
+  recordFreeMonthlyCost: jest.fn(async () => undefined),
+}));
 
 const descriptors = ["WritableStream", "structuredClone"].map(
   (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
@@ -110,14 +134,78 @@ const declaration = (source: ts.SourceFile, name: string) =>
 
 /** Compile an expression; a missing scope name fails as a ReferenceError. */
 const compile =
-  (source: ts.SourceFile, node: ts.Node) =>
+  (source: ts.SourceFile, node: ts.Node, prelude = "") =>
   (scope: Record<string, unknown>): unknown =>
     new Function(
       ...Object.keys(scope),
-      ts.transpileModule(`return (${node.getText(source)});`, {
+      ts.transpileModule(`${prelude} return (${node.getText(source)});`, {
         compilerOptions: { target: ts.ScriptTarget.ES2022 },
       }).outputText,
     )(...Object.values(scope));
+
+// Exercise the actual auto-continue branches. A budget finish or persistent
+// Goal must never start another run, even with a valid context-limit signal.
+describe.each([
+  ["Trigger", agent],
+  ["chat handler", ask],
+] as const)("%s client auto-continuation", (_label, source) => {
+  const gate = only(
+    collect(
+      source,
+      (node): node is ts.IfStatement =>
+        ts.isIfStatement(node) &&
+        ts.isBlock(node.thenStatement) &&
+        node.thenStatement.statements.some(
+          (statement) =>
+            ts.isExpressionStatement(statement) &&
+            ts.isCallExpression(statement.expression) &&
+            statement.expression.expression.getText(source) ===
+              "writeAutoContinue",
+        ),
+    ),
+    "auto-continuation guard",
+  );
+  const shouldContinue = compile(source, gate.expression);
+  const context = {
+    // Only expose names available to this handler. A copied guard from the
+    // other path must fail here instead of silently reading a permissive stub.
+    ...(source === agent
+      ? { activeGoal: undefined, budgetTerminal: () => false }
+      : { mode: "agent", isAgentMode }),
+    autoContinueStopSource: getAgentAutoContinueStopSource({
+      finishReason: "context-limit",
+      stoppedDueToTokenExhaustion: false,
+      stoppedDueToPostSummarizationIncomplete: false,
+    }),
+    isAutomaticContinuation: false,
+  };
+  it("only continues a context-limit finish once", () => {
+    expect(shouldContinue(context)).toBe(true);
+    expect(
+      shouldContinue({ ...context, autoContinueStopSource: null }),
+    ).toBeFalsy();
+    expect(shouldContinue({ ...context, isAutomaticContinuation: true })).toBe(
+      false,
+    );
+    if (source === agent) {
+      expect(shouldContinue({ ...context, activeGoal: {} })).toBe(false);
+      const terminal = compile(
+        agent,
+        declaration(agent, "budgetTerminal").initializer!,
+      );
+      for (const state of [
+        { budgetFinishReason: "usage" },
+        { stoppedDueToStepLimit: true },
+        { stoppedDueToBudgetExhaustion: true },
+      ]) {
+        const budgetTerminal = terminal({ state, budgetFinish: {} });
+        expect(shouldContinue({ ...context, budgetTerminal })).toBe(false);
+      }
+    } else {
+      expect(shouldContinue({ ...context, mode: "ask" })).toBe(false);
+    }
+  });
+});
 
 const prestreamAdmission = (source: ts.SourceFile) => {
   const attempt = only(
@@ -194,6 +282,10 @@ const agentFinalContinuation = compile(
 const agentBedrockRecoveryFailed = compile(
   agent,
   declaration(agent, "bedrockRecoveryFailed").initializer!,
+);
+const agentPaidProviderSkipFailed = compile(
+  agent,
+  declaration(agent, "paidProviderSkipFailed").initializer!,
 );
 const isTerminalProviderStreamError = compile(
   agent,
@@ -307,7 +399,7 @@ const stopped = (() => {
 
 describe.each([
   ["Ask", ask, {}],
-  ["Agent", agent, { isInvalidImageInputError }],
+  ["Agent", agent, { isInvalidImageInputError, budgetTerminal: () => false }],
 ] as const)("%s pre-stream fallback admission", (_name, source, extra) => {
   const admits = prestreamAdmission(source);
   const scope = (error: unknown, overrides: Record<string, unknown>) => ({
@@ -423,7 +515,7 @@ const publishThroughDeferral = async (
 
 describe.each([
   ["Ask", ask, 1],
-  ["Agent", agent, 2],
+  ["Agent", agent, 3],
 ] as const)("%s provider error deferral", (_name, source, attempts) => {
   const predicates = immediatePublication(source);
 
@@ -527,6 +619,7 @@ describe("Agent onFinish provider recovery admission", () => {
     overrides: Record<string, unknown> = {},
   ) => ({
     decideProviderRecovery,
+    budgetTerminal: () => false,
     isTrustedBrowserHandoffReadFailure,
     AbliterationVisionError,
     userStopSignal: running,
@@ -548,6 +641,7 @@ describe("Agent onFinish provider recovery admission", () => {
     finishContinuation: undefined,
     shouldContinueAfterProviderDisconnect: false,
     isAutoModel: false,
+    paidProviderSkip: false,
     providerContentBlocked: false,
     shouldRetryInterruptedToolInput: false,
     shouldRetryExplicitDeepSeekProReasoning: false,
@@ -559,6 +653,10 @@ describe("Agent onFinish provider recovery admission", () => {
   it.each([
     ["Abliteration", { shouldRecoverAbliterationStreamError: true }],
     ["Auto generic", { shouldRetryWithFallback: true, isAutoModel: true }],
+    [
+      "paid provider skip",
+      { shouldRetryWithFallback: true, paidProviderSkip: true },
+    ],
     [
       "disconnect continuation",
       { shouldContinueAfterProviderDisconnect: true },
@@ -623,6 +721,18 @@ describe("Agent onFinish provider recovery admission", () => {
     ).toBe(true);
   });
 
+  it("does not replay the protected final request after a provider disconnect", () => {
+    expect(
+      decide(
+        { providerError: providerFailures.provider_disconnect },
+        {
+          shouldContinueAfterProviderDisconnect: true,
+          budgetTerminal: () => true,
+        },
+      ).attempt,
+    ).toBe(false);
+  });
+
   it("keeps Stop, used retry and uncertain-tool reasons unchanged", () => {
     const overrides = { shouldRecoverAbliterationStreamError: true };
     expect(
@@ -678,13 +788,27 @@ describe("Agent onFinish provider recovery admission", () => {
       }
       return false;
     };
+    // Upstream exclusions are set only by the leg routing helper.
+    const routingHelper = declaration(agent, "setRecoveryLegProviderRouting");
+    const exclusions = collect(
+      agent,
+      (node): node is ts.BinaryExpression =>
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        node.left.getText(agent) === "streamCtx.ignoredProviderSlugs",
+    );
+    expect(exclusions.length).toBeGreaterThan(0);
+    for (const node of exclusions)
+      expect(
+        node.getStart(agent) >= routingHelper.getStart(agent) &&
+          node.getEnd() <= routingHelper.getEnd(),
+      ).toBe(true);
     const sensitive = [
       ...collect(
         agent,
-        (node): node is ts.BinaryExpression =>
-          ts.isBinaryExpression(node) &&
-          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-          node.left.getText(agent) === "streamCtx.ignoredProviderSlugs",
+        (node): node is ts.CallExpression =>
+          ts.isCallExpression(node) &&
+          node.expression.getText(agent) === "setRecoveryLegProviderRouting",
       ),
       declaration(agent, "retryModel"),
     ];
@@ -732,6 +856,7 @@ describe("Agent final Pro/Max disconnect continuation", () => {
     const bedrockRecoveryFailed = agentBedrockRecoveryFailed({
       retryModel: "model-deepseek-v4.1-flash-1017-pro",
       GROK_4_6_BEDROCK_MODEL_KEY: "model-grok-4.6-bedrock",
+      MAX_ERGO_MODEL_KEY: "model-ergo-1.0-bedrock",
       isTerminalProviderStreamError,
       isTerminalEmptyAssistantResponse,
       state,
@@ -741,7 +866,15 @@ describe("Agent final Pro/Max disconnect continuation", () => {
       ),
       ...overrides,
     });
+    const paidProviderSkipFailed = agentPaidProviderSkipFailed({
+      paidProviderSkip: false,
+      recoveryLeg: 1,
+      isTerminalProviderStreamError,
+      state,
+      ...overrides,
+    });
     return agentFinalContinuation({
+      budgetTerminal: () => false,
       isTrustedBrowserHandoffReadFailure,
       isTerminalProviderStreamError,
       isRetriableProviderStreamDisconnectError,
@@ -752,8 +885,10 @@ describe("Agent final Pro/Max disconnect continuation", () => {
       normalizedRetryMessages: retryMessages(),
       retryAssistantParts,
       bedrockRecoveryFailed,
+      paidProviderSkipFailed,
       retryAborted: false,
       selectedModelOverride: "hackerai-max",
+      paidDeepSeekRoute: false,
       ...overrides,
     }) as ReturnType<typeof prepareProviderDisconnectContinuation>;
   };
@@ -766,6 +901,12 @@ describe("Agent final Pro/Max disconnect continuation", () => {
         { selectedModelOverride },
       );
       expect(genuine?.preservedCompletedToolCount).toBe(1);
+      expect(
+        continuation(
+          { providerError: providerFailures.provider_disconnect },
+          { selectedModelOverride, budgetTerminal: () => true },
+        ),
+      ).toBeUndefined();
       for (const failure of [local, wrappedLocal])
         expect(
           continuation({ providerError: failure }, { selectedModelOverride }),
@@ -782,33 +923,70 @@ describe("Agent final Pro/Max disconnect continuation", () => {
     },
   );
 
-  it("hands a refused or failed Bedrock leg to the next attempt, never a local read", () => {
-    const bedrock = { retryModel: "model-grok-4.6-bedrock" };
-    // A content filter is not a disconnect, so only the Bedrock leg admits it.
+  it.each(["model-grok-4.6-bedrock", "model-ergo-1.0-bedrock"])(
+    "hands a refused or failed %s leg to the next attempt, never a local read",
+    (retryModel) => {
+      const bedrock = { retryModel };
+      // A content filter is not a disconnect, so only the Bedrock leg admits it.
+      expect(
+        continuation({ streamFinishReason: "content-filter" }, bedrock)
+          ?.preservedCompletedToolCount,
+      ).toBe(1);
+      expect(
+        continuation({ streamFinishReason: "content-filter" }),
+      ).toBeUndefined();
+      expect(
+        continuation(
+          {
+            providerError: new Error("Bad request"),
+            streamFinishReason: "error",
+          },
+          bedrock,
+        )?.preservedCompletedToolCount,
+      ).toBe(1);
+      for (const failure of [local, wrappedLocal])
+        expect(
+          continuation({ providerError: failure }, bedrock),
+        ).toBeUndefined();
+      expect(
+        continuation(
+          { streamFinishReason: "content-filter" },
+          { ...bedrock, retryAborted: true },
+        ),
+      ).toBeUndefined();
+    },
+  );
+
+  // Ignoring the failed upstream can leave no endpoint or a rate limit.
+  it("hands any provider failure of the first paid skip leg to the model switch", () => {
+    const rejected = {
+      providerError: new Error("No endpoints found"),
+      streamFinishReason: "error",
+    };
+    const skipLeg = { paidProviderSkip: true, recoveryLeg: 1 };
+    expect(continuation(rejected, skipLeg)?.preservedCompletedToolCount).toBe(
+      1,
+    );
+    expect(continuation(rejected)).toBeUndefined();
     expect(
-      continuation({ streamFinishReason: "content-filter" }, bedrock)
-        ?.preservedCompletedToolCount,
-    ).toBe(1);
-    expect(
-      continuation({ streamFinishReason: "content-filter" }),
+      continuation(rejected, { ...skipLeg, recoveryLeg: 2 }),
     ).toBeUndefined();
-    expect(
-      continuation(
-        {
-          providerError: new Error("Bad request"),
-          streamFinishReason: "error",
-        },
-        bedrock,
-      )?.preservedCompletedToolCount,
-    ).toBe(1);
     for (const failure of [local, wrappedLocal])
-      expect(continuation({ providerError: failure }, bedrock)).toBeUndefined();
+      expect(continuation({ providerError: failure }, skipLeg)).toBeUndefined();
+  });
+
+  // A paid leg that fails before any output still continues down the chain.
+  it("continues an empty paid DeepSeek leg only on a paid route", () => {
+    const empty = {
+      normalizedRetryMessages: [],
+      retryAssistantParts: [],
+      selectedModelOverride: "hackerai-pro",
+    };
+    const failure = { providerError: providerFailures.provider_disconnect };
     expect(
-      continuation(
-        { streamFinishReason: "content-filter" },
-        { ...bedrock, retryAborted: true },
-      ),
-    ).toBeUndefined();
+      continuation(failure, { ...empty, paidDeepSeekRoute: true }),
+    ).toEqual(expect.objectContaining({ messages: [] }));
+    expect(continuation(failure, empty)).toBeUndefined();
   });
 
   it("keeps Stop terminal for a genuine disconnect", () => {
@@ -1027,6 +1205,57 @@ const settleAsk = (
   return { outcome, chatLogger };
 };
 
+describe("Ask fallback completion log", () => {
+  const success = compile(
+    ask,
+    only(
+      collect(
+        ask,
+        (node): node is ts.PropertyAssignment =>
+          ts.isPropertyAssignment(node) &&
+          node.name.getText(ask) === "fallbackSuccess",
+      ),
+      "fallbackSuccess",
+    ).initializer,
+  );
+
+  function loggedSuccess({
+    reason = "stop",
+    retryAborted = false,
+    retryEmptyResponse = false,
+    fallbackHasContent = true,
+    localReadFailed = false,
+  } = {}) {
+    const { outcome } = settleAsk(
+      "fallback",
+      localReadFailed ? local : undefined,
+      reason,
+      retryAborted,
+      retryEmptyResponse,
+    );
+    return success({
+      outcome,
+      retryAborted,
+      retryEmptyResponse,
+      fallbackHasContent,
+    });
+  }
+
+  it("rejects partial content after an abort or failed settlement", () => {
+    expect(loggedSuccess({ retryAborted: true, reason: "error" })).toBe(false);
+    expect(loggedSuccess({ reason: "content-filter" })).toBe(false);
+    expect(loggedSuccess({ localReadFailed: true })).toBe(false);
+    expect(loggedSuccess({ retryEmptyResponse: true, reason: "error" })).toBe(
+      false,
+    );
+  });
+
+  it("requires content even on a successful settlement", () => {
+    expect(loggedSuccess({ fallbackHasContent: false })).toBe(false);
+    expect(loggedSuccess()).toBe(true);
+  });
+});
+
 describe.each(["primary", "fallback"] as const)(
   "Ask %s outcome after a local read",
   (leg) => {
@@ -1206,6 +1435,7 @@ const synthesize = (
     run.state.streamFinishReason,
   );
   synthesisSites[site]({
+    budgetTerminal: () => false,
     isTrustedBrowserHandoffReadFailure,
     isTerminalEmptyAssistantResponse,
     appendProviderEmptyResponseFailure,
@@ -1342,6 +1572,145 @@ describe.each(Object.keys(synthesisSites) as SynthesisSite[])(
   },
 );
 
+describe("Agent finish continuation terminal reporting", () => {
+  const retry = declaration(agent, "finalizeRetryStream");
+  const classify = compile(
+    agent,
+    declaration(agent, "finalization").initializer!,
+  );
+  const report = compile(
+    agent,
+    only(
+      collect(
+        retry,
+        (node): node is ts.PropertyAssignment =>
+          ts.isPropertyAssignment(node) &&
+          node.name.getText(agent) === "finishContinuationTerminalEmpty",
+      ),
+      "retry completion diagnostic",
+    ).initializer,
+  );
+
+  it.each([
+    "stop",
+    "error",
+    "aborted",
+    "tool stop",
+    "earlier tool",
+    "final tool",
+  ] as const)(
+    "logs only bounded final step diagnostics for an empty retry (%s)",
+    (finish) => {
+      const hasBoundary = finish === "earlier tool" || finish === "final tool";
+      const toolStop = finish === "tool stop" || hasBoundary;
+      const info = jest.fn();
+      const result = classify({
+        budgetTerminal: () => false,
+        state: {
+          streamFinishReason: finish === "error" ? "error" : "stop",
+          streamUsage: {
+            outputTokens: 12345,
+            outputTokenDetails: { reasoningTokens: 12345 },
+            raw: "PRIVATE",
+          },
+        },
+        isTrustedBrowserHandoffReadFailure,
+        classifyAgentRetryFinalization,
+        stripAgentLongHeartbeatParts,
+        emptyRetryOutputBucket,
+        emptyRetryReasoningShare,
+        triggerLogger: { info },
+        retryMessages: [
+          {
+            role: "assistant",
+            parts: toolStop
+              ? [
+                  ...(hasBoundary ? [{ type: "step-start" }] : []),
+                  {
+                    type: "tool-PRIVATE",
+                    toolCallId: "PRIVATE",
+                    ...(hasBoundary
+                      ? { state: "output-available", output: "PRIVATE" }
+                      : { state: "input-available" }),
+                    input: { query: "PRIVATE" },
+                  },
+                  ...(finish === "earlier tool"
+                    ? [
+                        { type: "step-start" },
+                        { type: "reasoning", text: "PRIVATE" },
+                      ]
+                    : []),
+                ]
+              : [{ type: "reasoning", text: "PRIVATE" }],
+          },
+        ],
+        finishContinuationAttempted: !toolStop,
+        retryAborted: finish === "aborted",
+        userStopSignal: running,
+      });
+      if (finish !== "stop" && !toolStop) {
+        expect(info).not.toHaveBeenCalled();
+        return;
+      }
+      expect(result).toBe("terminal_empty");
+      expect(info.mock.calls).toStrictEqual([
+        [
+          "Agent retry stopped without an answer",
+          {
+            event: "agent_retry_terminal_empty",
+            diagnostic_version: 1,
+            finish_continuation_attempted: !toolStop,
+            ...(toolStop
+              ? {
+                  shape: "tool",
+                  final_tool_state_v1: hasBoundary
+                    ? "completed_only"
+                    : "input_available",
+                  ...(hasBoundary && {
+                    final_step_has_tool_v1: finish === "final tool",
+                  }),
+                }
+              : { shape: "reasoning" }),
+            final_step_output_tokens_v1: "lt_32k",
+            final_step_sdk_reasoning_share_v1: "all",
+          },
+        ],
+      ]);
+    },
+  );
+
+  it.each([
+    ["stop", true, "error", true],
+    ["error", true, "error", false],
+    ["stop", false, "error", undefined],
+    ["stop", true, "aborted", undefined],
+    ["stop", true, "success", undefined],
+  ] as const)(
+    "reports the final leg only for a failed continuation (%s, attempted %s, %s)",
+    (streamFinishReason, finishContinuationAttempted, outcome, expected) => {
+      const finalization = classify({
+        budgetTerminal: () => false,
+        state: { streamFinishReason },
+        isTrustedBrowserHandoffReadFailure,
+        classifyAgentRetryFinalization,
+        stripAgentLongHeartbeatParts,
+        retryMessages: [
+          {
+            role: "assistant",
+            parts: [{ type: "reasoning", text: "PRIVATE" }],
+          },
+        ],
+        finishContinuationAttempted,
+        retryAborted: outcome === "aborted",
+        userStopSignal: running,
+      });
+      expect(
+        report({ finalization, finishContinuationAttempted, outcome }),
+      ).toBe(expected);
+    },
+  );
+});
+
 // --- Agent goal completion judging during final usage settlement ----------
 
 describe("Agent final usage settlement with an active goal", () => {
@@ -1350,6 +1719,8 @@ describe("Agent final usage settlement with an active goal", () => {
   const deductAccumulatedUsage = compile(
     agent,
     declaration(agent, "deductAccumulatedUsage").initializer!,
+    // Both closures share hasRecordedUsage in the worker.
+    `const ${declaration(agent, "usageLifecycle").getText(agent)};`,
   );
 
   const settle = (state: object, signal = running) => {
@@ -1361,10 +1732,16 @@ describe("Agent final usage settlement with an active goal", () => {
       verdict: "done",
       reason: "Criteria met.",
     }));
-    const recordFreeMonthlyCost = jest.fn(async () => undefined);
+    const recordFreeMonthlyCost = mockedRecordFreeMonthlyCost as jest.Mock;
+    recordFreeMonthlyCost.mockClear();
     const releaseFreeRunLockOnce = jest.fn(async () => undefined);
     const noop = () => undefined;
     const run = deductAccumulatedUsage({
+      createAgentUsageLifecycle,
+      observedUsageTracker: undefined,
+      observeUsageMeasurement: undefined,
+      settleUsageAfterStep: noop,
+      triggerLogger: { warn: noop },
       hasRecordedUsage: false,
       goalJudgePromise: undefined,
       goalJudgment: undefined,
@@ -1395,13 +1772,17 @@ describe("Agent final usage settlement with an active goal", () => {
       },
       paidDailyFreeAllowanceReservation: undefined,
       subscription: "free",
-      recordFreeMonthlyCost,
+      settleFinalChatUsage,
+      assistantMessageId: "assistant",
+      estimatedInputTokens: 0,
+      extraUsageConfig: undefined,
+      usageRefundTracker: undefined,
       freeUsageSubject: "user",
-      resolveServedModelForCostAccounting: () => "model",
+      freeAllowance: undefined,
       runReporting: { captureCost: jest.fn() },
       captureUsageCost: noop,
       usageSettlementState: null,
-      usageSettlementSequence: 0,
+      getUsageSettlementMidRunCount: () => 0,
       localConnectionLost: () => false,
       releaseFreeRunLockOnce,
       selectedModel: "model",
@@ -1450,19 +1831,49 @@ describe("Agent final usage settlement with an active goal", () => {
     },
   );
 
+  // Exercise the caller too. The primary leg still has a "stop" reason until
+  // reconciliation decides whether an empty answer or a budget stop wins.
+  const primaryBlock = ts.findAncestor(
+    declaration(agent, "finalManualResume"),
+    ts.isBlock,
+  )!;
+  const primarySettlement = compile(
+    agent,
+    only(
+      collect(
+        primaryBlock,
+        (node): node is ts.CallExpression =>
+          ts.isCallExpression(node) &&
+          node.expression.getText(agent) === "deductAccumulatedUsage" &&
+          ts.findAncestor(node, ts.isBlock) === primaryBlock,
+      ),
+      "primary final settlement",
+    ),
+  );
+
   it.each([
-    ["an ordinary answer", "success"],
-    ["an ordinary empty answer after tools", "empty_after_tool_stop"],
-  ] as const)("still judges %s once and settles once", async (_kind, mode) => {
-    const { state } = await runThroughUi(mode);
-    expect(state.streamFinishReason).toBe("stop");
-    const settlement = settle(state);
-    await settlement.run();
-    await settlement.run();
-    expect(settlement.getGoal).toHaveBeenCalledTimes(1);
-    expect(settlement.judgeGoalCompletion).toHaveBeenCalledTimes(1);
-    expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
-  });
+    ["an ordinary answer", "success", 1],
+    ["an empty answer after tools", "empty_after_tool_stop", 0],
+  ] as const)(
+    "settles %s once and judges only usable responses",
+    async (_kind, mode, judgments) => {
+      const { state, messages } = await runThroughUi(mode);
+      expect(state.streamFinishReason).toBe("stop");
+      const settlement = settle(state);
+      const scope = {
+        deductAccumulatedUsage: settlement.run,
+        terminalEmptyResponse: isTerminalEmptyAssistantResponse(
+          messages.findLast((m) => m.role === "assistant")?.parts ?? [],
+          state.streamFinishReason,
+        ),
+      };
+      await primarySettlement(scope);
+      await primarySettlement(scope);
+      expect(settlement.getGoal).toHaveBeenCalledTimes(judgments);
+      expect(settlement.judgeGoalCompletion).toHaveBeenCalledTimes(judgments);
+      expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("still judges an unmarked provider error under the same stale stop", async () => {
     // Stale-state fixture: a genuine SDK-delivered provider failure left with
@@ -1484,4 +1895,328 @@ describe("Agent final usage settlement with an active goal", () => {
     expect(settlement.judgeGoalCompletion).not.toHaveBeenCalled();
     expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
   });
+});
+
+// --- Agent recovery leg that ends on a provider failure --------------------
+
+describe("Agent recovery leg provider terminal diagnostic", () => {
+  const settleRecoveryLeg = compile(
+    agent,
+    declaration(agent, "settleRecoveryLeg").initializer!,
+  );
+  const completion = compile(
+    agent,
+    declaration(agent, "recoveryFields").initializer!,
+  );
+  const PRIVATE = "PRIVATE-retry-leg-text";
+  const step = { type: "step-start" };
+  const savedTool = {
+    type: "tool-save",
+    toolCallId: "saved-once",
+    state: "output-available",
+    input: { query: PRIVATE },
+    output: { saved: PRIVATE },
+  };
+  const text = { type: "text", text: PRIVATE, state: "streaming" };
+  const assistant = (...parts: unknown[]) =>
+    [{ id: "retry", role: "assistant", parts }] as UIMessage[];
+
+  const settle = async (options: Record<string, unknown> = {}) => {
+    const {
+      retryMessages = assistant(step, savedTool, step, text),
+      retryAborted = false,
+      providerError,
+      outcome = "error",
+      retryModel = "model-deepseek-v4.1-flash-1017-pro",
+      getNextProviderDisconnectRetryModel = jest.fn(() => undefined),
+      ...overrides
+    } = { providerError: providerFailures.provider_disconnect, ...options };
+    const finalizeRetryStream = jest.fn(
+      async (_args: Record<string, unknown>) => undefined,
+    );
+    const releaseFreeRunLockOnce = jest.fn(async () => undefined);
+    const state = {
+      providerError,
+      streamFinishReason: providerError ? "error" : "stop",
+      finalMessages: [],
+    };
+    const leg = {
+      retryModel: retryModel as string,
+      retryMessages,
+      retryAborted,
+      retryMessageId: "retry",
+      fallbackStartTime: 1,
+      retryProviderErrors: { release: jest.fn(), discard: jest.fn() },
+      recoveryLeg: 1,
+    };
+    const run = settleRecoveryLeg({
+      hasUncertainProviderToolOutcome,
+      prepareProviderDisconnectContinuation,
+      isTerminalEmptyAssistantResponse,
+      getNextProviderDisconnectRetryModel,
+      activeGoal: undefined,
+      goalFinalMessages: [],
+      retainGoalRunMessages: (retained: UIMessage[]) => retained,
+      goalRunMessageIds: new Set(),
+      stripAgentLongHeartbeatParts,
+      isProviderContentFilterFinishReason,
+      isTerminalProviderStreamError,
+      isRetriableProviderStreamDisconnectError,
+      isTrustedBrowserHandoffReadFailure,
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      MAX_ERGO_MODEL_KEY,
+      paidProviderSkip: false,
+      paidDeepSeekRoute: false,
+      selectedModelOverride: undefined,
+      grokContextContinuation: undefined,
+      providerRecoveryAttempts: 1,
+      agentModelContextEnabled: false,
+      subscription: "pro",
+      budgetTerminal: () => false,
+      userStopSignal: running,
+      streamError: undefined,
+      state,
+      withProviderDisconnectContinuationPrompt: (messages: UIMessage[]) =>
+        messages,
+      finalizeRetryStream,
+      releaseFreeRunLockOnce,
+      ...overrides,
+    }) as (args: typeof leg) => Promise<void>;
+    await run(leg);
+    expect(finalizeRetryStream).toHaveBeenCalledTimes(1);
+    const { retryDecision, ...original } = finalizeRetryStream.mock.calls[0][0];
+    expect(original).toEqual({
+      retryProviderErrors: leg.retryProviderErrors,
+      retryMessages,
+      retryAborted,
+      retryMessageId: "retry",
+      retryStartTime: 1,
+    });
+    expect(releaseFreeRunLockOnce).toHaveBeenCalledTimes(1);
+    const base = {
+      userId: "user",
+      run_id: "run",
+      chat_id: "chat",
+      original_model: "original",
+      final_model: leg.retryModel,
+      recovery_attempts: 1,
+      recovery_models: [leg.retryModel],
+      outcome,
+    };
+    const terminal = completion({
+      userId: base.userId,
+      ctx: { run: { id: base.run_id } },
+      chatId: base.chat_id,
+      selectedModel: base.original_model,
+      activeModelName: leg.retryModel,
+      providerRecoveryAttempts: 1,
+      providerRecoveryModels: base.recovery_models,
+      outcome,
+      retryDecision,
+    });
+    expect(JSON.stringify(terminal)).not.toContain(PRIVATE);
+    return { terminal, base, getNextProviderDisconnectRetryModel };
+  };
+
+  it.each([
+    ["no next model", assistant(step, savedTool, step, text), "no_next_model"],
+    ["no step boundary", assistant(text), "missing_step_boundary"],
+    ["no assistant", [], "missing_assistant"],
+  ])(
+    "reports why a disconnected leg ended: %s",
+    async (_case, retryMessages, continuation) => {
+      const { terminal, base, getNextProviderDisconnectRetryModel } =
+        await settle({
+          retryMessages,
+        });
+      expect(terminal).toStrictEqual({
+        ...base,
+        retry_continuation_v1: continuation,
+        retry_uncertain_tool_outcome_v1: false,
+      });
+      expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(
+        continuation === "no_next_model" ? 1 : 0,
+      );
+    },
+  );
+
+  it("reports an uncertain tool without evaluating a continuation", async () => {
+    const pending = {
+      type: "tool-save",
+      toolCallId: "pending",
+      state: "input-available",
+      input: { query: PRIVATE },
+    };
+    const { terminal, base } = await settle({
+      retryMessages: assistant(step, savedTool, step, pending),
+    });
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "not_evaluated",
+      retry_uncertain_tool_outcome_v1: true,
+    });
+  });
+
+  it.each([
+    [
+      "failed diagnostic inspection",
+      {
+        providerError: new Error("non-retryable"),
+        hasUncertainProviderToolOutcome: () => {
+          throw new Error(PRIVATE);
+        },
+      },
+    ],
+    ["final outcome aborted", { outcome: "aborted" }],
+    ["final outcome success", { outcome: "success" }],
+    ["no recovery attempt", { providerRecoveryAttempts: 0 }],
+    ["no provider error", { providerError: undefined }],
+    ["retry aborted", { retryAborted: true }],
+    ["Stop", { userStopSignal: stopped }],
+    ["budget terminal", { budgetTerminal: () => true }],
+    ["local read stream error", () => ({ streamError: local })],
+    ["local read provider error", () => ({ providerError: local })],
+    ["wrapped local read", () => ({ providerError: wrappedLocal })],
+  ])("stays quiet after %s", async (_case, options) => {
+    const { terminal, base } = await settle(
+      typeof options === "function" ? options() : options,
+    );
+    expect(terminal).toStrictEqual(base);
+  });
+
+  // A text-only Pro paid DeepSeek leg on the paid 480k policy, sized by one
+  // estimator call and admitted by the real paid chain and real fit check.
+  const OVERSIZED = 9_876_543;
+  const paid = (estimate: number | undefined) => {
+    const estimateRecoveryContextTokens = jest.fn(
+      async (_messages: UIMessage[], _tools: unknown) => estimate,
+    );
+    const fits = jest.fn(fitsAgentRecoveryContext);
+    return {
+      estimateRecoveryContextTokens,
+      fits,
+      overrides: {
+        paidDeepSeekRoute: true,
+        getNextProviderDisconnectRetryModel: jest.fn(selectNextRetryModel),
+        fitsAgentRecoveryContext: fits,
+        estimateRecoveryContextTokens,
+        streamCtx: { tools: {} },
+        requestHasImages: false,
+        messagesNeedMaxVisionModel,
+        agentContextPolicy: "paid_480k",
+        trackedProvider: myProvider,
+        getFallbackSlugs,
+        mode: "agent",
+      },
+    };
+  };
+
+  // Both candidates use the 175.5K threshold below Grok’s price cliff, so every
+  // band boundary below is refused by the real fit check.
+  it.each([
+    ["an unavailable estimate", undefined, "estimate_unavailable", undefined],
+    ["an invalid estimate", NaN, "estimate_unavailable", undefined],
+    ["a 199,999 token estimate", 199_999, "over_threshold", "lt_200k"],
+    ["a 200,000 token estimate", 200_000, "over_threshold", "lt_480k"],
+    ["a 479,999 token estimate", 479_999, "over_threshold", "lt_480k"],
+    ["a 480,000 token estimate", 480_000, "over_threshold", "gte_480k"],
+    ["an oversized estimate", OVERSIZED, "over_threshold", "gte_480k"],
+  ] as const)(
+    "reports why a paid fit check ended the chain after %s",
+    async (_case, estimate, reason, band) => {
+      const { estimateRecoveryContextTokens, fits, overrides } = paid(estimate);
+      const { terminal, base, getNextProviderDisconnectRetryModel } =
+        await settle(overrides);
+      expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(1);
+      expect(getNextProviderDisconnectRetryModel).toHaveReturnedWith(undefined);
+      expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+      // Text-only: Ergo first, then Grok 4.6 on Bedrock, both refused.
+      expect(
+        fits.mock.calls.map(([args]) => args.requiredContextTokens),
+      ).toEqual([estimate, estimate]);
+      expect(fits.mock.results.map(({ value }) => value)).toEqual([
+        false,
+        false,
+      ]);
+      expect(terminal).toStrictEqual({
+        ...base,
+        retry_continuation_v1: "no_next_model",
+        retry_uncertain_tool_outcome_v1: false,
+        retry_paid_context_v1: reason,
+        ...(band ? { retry_paid_estimate_v1: band } : {}),
+      });
+      const serialized = JSON.stringify(terminal);
+      for (const raw of [String(estimate), MAX_ERGO_MODEL_KEY, "bedrock"])
+        expect(serialized).not.toContain(raw);
+    },
+  );
+
+  it("reports a vision retry just above the single candidate’s threshold", async () => {
+    const { fits, overrides, estimateRecoveryContextTokens } = paid(175_501);
+    const { terminal, base } = await settle({
+      ...overrides,
+      requestHasImages: true,
+    });
+    expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+    expect(fits).toHaveBeenCalledTimes(1);
+    expect(fits).toHaveReturnedWith(false);
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "no_next_model",
+      retry_uncertain_tool_outcome_v1: false,
+      retry_paid_context_v1: "over_threshold",
+      retry_paid_estimate_v1: "lt_200k",
+    });
+  });
+
+  it("omits the paid fit reason when the paid chain ends without a fit check", async () => {
+    // A failed Grok 4.6 Bedrock leg is the end of the paid chain.
+    const { estimateRecoveryContextTokens, fits, overrides } = paid(OVERSIZED);
+    const { terminal, base, getNextProviderDisconnectRetryModel } =
+      await settle({ ...overrides, retryModel: GROK_4_6_BEDROCK_MODEL_KEY });
+    expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(1);
+    expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+    expect(fits).not.toHaveBeenCalled();
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "no_next_model",
+      retry_uncertain_tool_outcome_v1: false,
+    });
+  });
+
+  it("omits the paid fit reason when no continuation reaches the selector", async () => {
+    const { estimateRecoveryContextTokens, fits, overrides } = paid(OVERSIZED);
+    const { terminal, base, getNextProviderDisconnectRetryModel } =
+      await settle({ ...overrides, retryMessages: assistant(text) });
+    expect(getNextProviderDisconnectRetryModel).not.toHaveBeenCalled();
+    expect(estimateRecoveryContextTokens).not.toHaveBeenCalled();
+    expect(fits).not.toHaveBeenCalled();
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "missing_step_boundary",
+      retry_uncertain_tool_outcome_v1: false,
+    });
+  });
+
+  it.each([
+    ["final outcome success", { outcome: "success" }],
+    ["no recovery attempt", { providerRecoveryAttempts: 0 }],
+    ["retry aborted", { retryAborted: true }],
+    ["Stop", { userStopSignal: stopped }],
+    ["budget terminal", { budgetTerminal: () => true }],
+    ["local read provider error", () => ({ providerError: local })],
+  ])(
+    "keeps a refused paid fit check quiet after %s",
+    async (_case, options) => {
+      const { estimateRecoveryContextTokens, overrides } = paid(OVERSIZED);
+      const { terminal, base } = await settle({
+        ...overrides,
+        ...(typeof options === "function" ? options() : options),
+      });
+      expect(
+        estimateRecoveryContextTokens.mock.calls.length,
+      ).toBeLessThanOrEqual(1);
+      expect(terminal).toStrictEqual(base);
+    },
+  );
 });

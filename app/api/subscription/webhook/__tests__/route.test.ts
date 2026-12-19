@@ -6,7 +6,11 @@ import {
   beforeEach,
   afterEach,
 } from "@jest/globals";
-import { HACKERAI_PRO_20_MONTHLY_PRICE_ID } from "@/lib/billing/included-usage";
+import {
+  HACKERAI_PRO_20_MONTHLY_PRICE_ID,
+  HACKERAI_PRO_29_MONTHLY_PRICE_ID,
+  PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+} from "@/lib/billing/included-usage";
 import {
   PAID_FUNNEL_EVENTS,
   billingPaymentRecoveryInsertId,
@@ -136,6 +140,9 @@ jest.mock("@/convex/_generated/api", () => ({
     involuntaryChurn: {
       recordEvent: "involuntaryChurn.recordEvent",
     },
+    checkoutRecovery: {
+      enqueue: "checkoutRecovery.enqueue",
+    },
     subscriptionPauses: {
       markPauseEffective: "subscriptionPauses.markPauseEffective",
       getActivePauseForUser: "subscriptionPauses.getActivePauseForUser",
@@ -175,9 +182,21 @@ jest.mock("@/lib/suspensions", () => ({
 
 const mockNewPayerRiskScoringEnabled = jest.fn(() => false);
 const mockQueueNewPayerRiskScore = jest.fn(() => Promise.resolve("queued"));
+const mockRestartPeriodAfterLateRenewal = jest.fn();
+const mockWasRecentlyRestartedFromInvoice = jest.fn();
+jest.mock("@/lib/billing/late-renewal-period-restart", () => ({
+  restartPeriodAfterLateRenewal: mockRestartPeriodAfterLateRenewal,
+  wasRecentlyRestartedFromInvoice: mockWasRecentlyRestartedFromInvoice,
+}));
 jest.mock("@/lib/billing/new-payer-risk-intake", () => ({
   newPayerRiskScoringEnabled: mockNewPayerRiskScoringEnabled,
   queueNewPayerRiskScore: mockQueueNewPayerRiskScore,
+}));
+const mockPaymentRiskShadowEnabled = jest.fn(() => false);
+const mockObserveAutoReloadPayment = jest.fn<() => Promise<string>>();
+jest.mock("@/lib/billing/payment-risk-shadow-intake", () => ({
+  paymentRiskShadowEnabled: mockPaymentRiskShadowEnabled,
+  observeAutoReloadPayment: mockObserveAutoReloadPayment,
 }));
 
 /** Build the request-body and header boundary used by isolated webhook tests. */
@@ -391,7 +410,9 @@ function mockInvoicePaymentFailedAnalytics({
   invoiceStatus = "open",
   subscriptionStatus,
   eventCreated = 1_782_000_100,
+  eventAttempt = 2,
 }: {
+  eventAttempt?: number;
   invoicePaymentIntent?:
     | ReturnType<typeof expandedInvoicePaymentIntent>
     | ReturnType<typeof hydratedPaymentIntent>
@@ -417,7 +438,7 @@ function mockInvoicePaymentFailedAnalytics({
         status: invoiceStatus,
         collection_method: "charge_automatically",
         billing_reason: billingReason,
-        attempt_count: 2,
+        attempt_count: eventAttempt,
         next_payment_attempt: 1_782_000_000,
         parent: {
           subscription_details: {
@@ -535,6 +556,10 @@ describe("POST /api/subscription/webhook", () => {
       remainingPoints: 100_000,
       previousAllocationPoints: 250_000,
     } as never);
+    mockRestartPeriodAfterLateRenewal
+      .mockReset()
+      .mockResolvedValue({ kind: "skipped", reason: "not_late" });
+    mockWasRecentlyRestartedFromInvoice.mockReset().mockReturnValue(false);
     mockResetRateLimitBucketAfterPayment.mockResolvedValue({
       outcome: "applied",
       recoveredFromPaymentFailure: false,
@@ -721,6 +746,60 @@ describe("POST /api/subscription/webhook", () => {
     expect(serializedLogFields).not.toContain(
       "24cdc6311e7ea9669746b0e1cd1e8ac53b51ad96070e7919be7172b1dc1e9f30",
     );
+  });
+
+  it("queues a checkout reminder and records analytics for an expired subscription checkout", async () => {
+    const expiredEvent = {
+      id: "evt_checkout_expired",
+      type: "checkout.session.expired",
+      created: 1_790_000_000,
+      livemode: false,
+      data: {
+        object: {
+          id: "cs_expired",
+          mode: "subscription",
+          status: "expired",
+          payment_status: "unpaid",
+          customer: "cus_expired",
+          success_url: "https://app.example.test/?checkout=success",
+          created: 1_789_900_000,
+          expires_at: 1_790_000_000,
+          consent: null,
+          consent_collection: { promotions: "auto" },
+          livemode: false,
+          metadata: {
+            checkoutType: "new_subscription",
+            userId: "user_expired",
+            requestedPlan: "pro-monthly-plan",
+          },
+        },
+      },
+    };
+    mockConstructEvent.mockReturnValue(expiredEvent);
+    mockConvexMutation.mockResolvedValueOnce({ queued: true });
+
+    const { POST } = await import("../route");
+    expect((await POST(makeWebhookRequest())).status).toBe(200);
+    expect(mockConvexMutation).toHaveBeenCalledTimes(1);
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "checkoutRecovery.enqueue",
+      expect.objectContaining({
+        sessionId: "cs_expired",
+        userId: "user_expired",
+        customerId: "cus_expired",
+        requestedPlan: "pro-monthly-plan",
+        appUrl: "https://app.example.test",
+      }),
+    );
+    expect(mockPostHogEvent).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ userId: "user_expired" }),
+    );
+
+    // A failed enqueue asks Stripe to retry instead of dropping the reminder.
+    mockConvexMutation.mockReset();
+    mockConvexMutation.mockRejectedValueOnce(new Error("convex down"));
+    expect((await POST(makeWebhookRequest())).status).toBe(500);
   });
 
   it("ignores non-subscription Checkout sessions before shared webhook idempotency", async () => {
@@ -1964,6 +2043,530 @@ describe("POST /api/subscription/webhook", () => {
     );
   });
 
+  describe("renewal paid from the customer's credit balance", () => {
+    const periodStart = 1_790_000_000;
+    const periodEnd = periodStart + 30 * 24 * 60 * 60;
+    const paidAt = periodStart + 60;
+
+    function mockCreditCoveredRenewal({
+      team = false,
+      members = ["user_credit"],
+      metadata = { userId: "user_credit", workOSOrganizationId: "org_credit" },
+      invoice: invoiceOverrides = {},
+      line: lineOverrides = {},
+    }: {
+      team?: boolean;
+      members?: readonly string[];
+      metadata?: Record<string, string>;
+      invoice?: Record<string, unknown>;
+      line?: Record<string, unknown>;
+    } = {}) {
+      const invoice = {
+        id: "in_credit",
+        customer: "cus_credit",
+        status: "paid",
+        total: 2500,
+        amount_paid: 0,
+        amount_due: 0,
+        amount_remaining: 0,
+        starting_balance: -4000,
+        ending_balance: -1500,
+        currency: "usd",
+        billing_reason: "subscription_cycle",
+        collection_method: "charge_automatically",
+        metadata: {},
+        parent: { subscription_details: { subscription: "sub_credit" } },
+        lines: {
+          data: [
+            {
+              ...subscriptionInvoiceLine("sub_credit", "price_pro", 2500, 1),
+              period: { start: periodStart, end: periodEnd },
+              ...lineOverrides,
+            },
+          ],
+          has_more: false,
+        },
+        status_transitions: { paid_at: paidAt },
+        ...invoiceOverrides,
+      };
+      mockConstructEvent.mockReturnValue({
+        id: "evt_credit",
+        type: "invoice.paid",
+        created: paidAt,
+        data: { object: invoice },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_credit",
+        metadata: { workOSOrganizationId: "org_credit" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue(members.map((userId) => ({ userId }))),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_credit",
+        customer: "cus_credit",
+        status: "active",
+        latest_invoice: "in_credit",
+        metadata,
+        items: {
+          data: [
+            {
+              quantity: 1,
+              current_period_start: periodStart,
+              current_period_end: periodEnd,
+              price: {
+                id: "price_pro",
+                lookup_key: team ? "team-monthly-plan" : "pro-monthly-plan",
+                unit_amount: 2500,
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_pro",
+                  name: team ? "HackerAI Team" : "HackerAI Pro",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+    }
+
+    it.each([
+      ["multiple active members", { members: ["user_credit", "user_other"] }],
+      ["a different member", { members: ["user_other"] }],
+      ["missing payer metadata", { metadata: {} }],
+      [
+        "another organization",
+        {
+          metadata: {
+            userId: "user_credit",
+            workOSOrganizationId: "org_other",
+          },
+        },
+      ],
+    ] as const)(
+      "skips an ambiguous personal renewal with %s",
+      async (_, overrides) => {
+        mockCreditCoveredRenewal(overrides);
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+        expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps credit-only team invoices out of the seat debt reset path", async () => {
+      mockCreditCoveredRenewal({ team: true });
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(mockClearOrgRemovedUsage).not.toHaveBeenCalled();
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
+    it("refreshes the allowance for the current period", async () => {
+      mockCreditCoveredRenewal();
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+        "user_credit",
+        "pro",
+        {
+          subscriptionId: "sub_credit",
+          invoiceId: "in_credit",
+          occurredAtMs: paidAt * 1000,
+        },
+        periodEnd,
+        undefined,
+      );
+      expect(mockPostHogInfo).toHaveBeenCalledWith(
+        "billing_customer_balance_renewal_reset",
+        expect.objectContaining({
+          stripe_invoice_id: "in_credit",
+          stripe_subscription_id: "sub_credit",
+          total_dollars: 25,
+        }),
+      );
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
+      // No cash was collected, so no revenue is recorded for the credit.
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "unitEconomics.recordRevenueEvent",
+        expect.anything(),
+      );
+    });
+
+    it.each([
+      {
+        name: "a partly discounted renewal",
+        invoice: { total: 2000, ending_balance: -2000 },
+        line: {},
+        reason: "line_not_full_price_renewal",
+      },
+      {
+        name: "a prorated line",
+        invoice: {},
+        line: {
+          parent: {
+            type: "subscription_item_details",
+            subscription_item_details: {
+              subscription: "sub_credit",
+              proration: true,
+            },
+          },
+        },
+        reason: "line_not_full_price_renewal",
+      },
+      {
+        name: "a renewal for an earlier period",
+        invoice: {},
+        line: { period: { start: periodStart - 2_592_000, end: periodStart } },
+        reason: "period_not_current",
+      },
+    ])("keeps skipping $name", async ({ invoice, line, reason }) => {
+      mockCreditCoveredRenewal({ invoice, line });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      expect(mockPostHogInfo).toHaveBeenCalledWith(
+        "billing_customer_balance_renewal_not_applicable",
+        expect.objectContaining({
+          stripe_invoice_id: "in_credit",
+          skip_reason: reason,
+        }),
+      );
+    });
+
+    it("keeps skipping a zero-dollar renewal without a credit balance", async () => {
+      mockCreditCoveredRenewal({
+        invoice: { total: 0, starting_balance: 0, ending_balance: 0 },
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      expect(mockPostHogInfo).not.toHaveBeenCalledWith(
+        expect.stringMatching(/^billing_customer_balance_renewal/),
+        expect.anything(),
+      );
+    });
+  });
+
+  describe("payment risk shadow intake", () => {
+    // A synthetic personal auto-reload invoice: one-off, no subscription.
+    const autoReloadEvent = {
+      id: "evt_auto_reload",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_reload1",
+          customer: "cus_reload",
+          amount_paid: 1_000,
+          currency: "usd",
+          parent: null,
+          metadata: { type: "extra_usage_auto_reload", userId: "user_reload" },
+          status_transitions: { paid_at: 1_719_504_000 },
+        },
+      },
+    };
+
+    beforeEach(() => {
+      mockPaymentRiskShadowEnabled.mockReturnValue(false);
+    });
+
+    it("observes after responding, and a failure leaves the webhook's outcome unchanged", async () => {
+      mockConstructEvent.mockReturnValue(autoReloadEvent);
+      mockPaymentRiskShadowEnabled.mockReturnValue(true);
+      mockObserveAutoReloadPayment.mockRejectedValue(new Error("down"));
+      const deferred: Array<() => unknown> = [];
+      const { after } = await import("next/server");
+      jest.mocked(after).mockImplementation((task) => {
+        if (typeof task === "function") deferred.push(task);
+      });
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      // Responded and marked processed before any observation ran, so a
+      // failure cannot cause a Stripe retry.
+      expect(response.status).toBe(200);
+      expect(mockObserveAutoReloadPayment).not.toHaveBeenCalled();
+      expect(mockConvexMutation).toHaveBeenLastCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_auto_reload" },
+      );
+
+      await Promise.all(deferred.map((task) => task()));
+      expect(mockObserveAutoReloadPayment).toHaveBeenCalledWith({
+        invoiceId: "in_reload1",
+        source: "live",
+      });
+      expect(console.warn).toHaveBeenCalledWith(
+        "[Payment risk shadow] Intake failed",
+      );
+    });
+
+    it("observes nothing while the switch is off", async () => {
+      mockConstructEvent.mockReturnValue(autoReloadEvent);
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockObserveAutoReloadPayment).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("late renewal period restart", () => {
+    const oldPeriodEnd = 1_785_000_000;
+    const restartedPeriodEnd = 1_786_200_000;
+    const creditIdentity = {
+      subscriptionId: "sub_pro_20",
+      invoiceId: "in_pro_20",
+      occurredAtMs: 1_782_000_000_000,
+    };
+    const subscriptionEndingAt = (
+      periodEnd: number,
+      latestInvoice = "in_pro_20",
+      plan: "pro" | "team" = "pro",
+    ) => ({
+      id: "sub_pro_20",
+      status: "active",
+      latest_invoice: latestInvoice,
+      metadata: {},
+      items: {
+        data: [
+          {
+            quantity: 1,
+            current_period_end: periodEnd,
+            price:
+              plan === "team"
+                ? {
+                    id: "price_team",
+                    lookup_key: "team-monthly-plan",
+                    recurring: { interval: "month", interval_count: 1 },
+                  }
+                : {
+                    id: HACKERAI_PRO_20_MONTHLY_PRICE_ID,
+                    lookup_key: null,
+                    recurring: { interval: "month", interval_count: 1 },
+                    product: {
+                      id: "prod_hackerai_pro",
+                      name: "HackerAI Pro",
+                      metadata: {},
+                    },
+                  },
+          },
+        ],
+      },
+    });
+
+    function arrangeRecoveredRenewal({
+      latestInvoice,
+      plan,
+    }: { latestInvoice?: string; plan?: "pro" | "team" } = {}) {
+      const subscription = subscriptionEndingAt(
+        oldPeriodEnd,
+        latestInvoice,
+        plan,
+      );
+      mockConstructEvent.mockReturnValue({
+        id: "evt_invoice_paid_late",
+        type: "invoice.paid",
+        data: {
+          object: {
+            id: "in_pro_20",
+            customer: "cus_pro_20",
+            amount_paid: 2000,
+            currency: "usd",
+            billing_reason: "subscription_cycle",
+            attempt_count: 6,
+            parent: {
+              subscription_details: { subscription: "sub_pro_20" },
+            },
+            lines: {
+              data: [
+                subscriptionInvoiceLine(
+                  "sub_pro_20",
+                  subscription.items.data[0].price.id,
+                  2000,
+                ),
+              ],
+            },
+            status_transitions: { paid_at: 1_782_000_000 },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_pro_20",
+        metadata: { workOSOrganizationId: "org_pro_20" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_pro_20" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue(subscription as never);
+    }
+
+    it("leaves the billing date alone for a team with only one member", async () => {
+      arrangeRecoveredRenewal({ plan: "team" });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+    });
+
+    it("moves the refilled allowance to the restarted period's deadline", async () => {
+      arrangeRecoveredRenewal();
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "restarted",
+        subscription: subscriptionEndingAt(restartedPeriodEnd),
+        billingMode: "flexible",
+        lateSeconds: 14 * 86_400,
+        creditCents: 933,
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      // Access is restored on the old deadline first; the same paid invoice
+      // then only moves the deadline, so the allowance cannot refill twice.
+      expect(mockResetRateLimitBucketAfterPayment.mock.calls).toEqual([
+        ["user_pro_20", "pro", creditIdentity, oldPeriodEnd, 200_000],
+        ["user_pro_20", "pro", creditIdentity, restartedPeriodEnd, 200_000],
+      ]);
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        "billing_late_renewal_period_restarted",
+        expect.objectContaining({
+          userId: "user_pro_20",
+          late_days: 14,
+          credit_dollars: 9.33,
+          billing_mode: "flexible",
+        }),
+      );
+    });
+
+    it("keeps paid access and flags an outstanding credit when the restart fails for good", async () => {
+      arrangeRecoveredRenewal();
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "failed",
+        reason: "update: rejected",
+        creditOutstanding: true,
+        retry: false,
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+      expect(mockPostHogError).toHaveBeenCalledWith(
+        "billing_late_renewal_period_restart_failed",
+        expect.objectContaining({
+          credit_outstanding: true,
+          requires_manual_reconciliation: true,
+        }),
+      );
+    });
+
+    it("asks Stripe to redeliver when the restart outcome is unknown, after restoring access", async () => {
+      arrangeRecoveredRenewal();
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "failed",
+        reason: "update: stripe unavailable",
+        creditOutstanding: true,
+        retry: true,
+      });
+
+      const { POST } = await import("../route");
+      // Unprocessed, so Stripe redelivers: a credit without its anchor reset
+      // must converge instead of waiting for a human.
+      await expect(POST(makeWebhookRequest())).rejects.toThrow(
+        "Late renewal period restart incomplete",
+      );
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+      expect(mockPostHogError).toHaveBeenCalledWith(
+        "billing_late_renewal_period_restart_failed",
+        expect.objectContaining({
+          will_retry: true,
+          requires_manual_reconciliation: false,
+        }),
+      );
+    });
+
+    it("repairs the deadline when another delivery already restarted the period", async () => {
+      arrangeRecoveredRenewal();
+      mockRestartPeriodAfterLateRenewal.mockResolvedValue({
+        kind: "already_restarted",
+        subscription: subscriptionEndingAt(restartedPeriodEnd),
+      });
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      // This delivery read the subscription before the other one restarted it.
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenLastCalledWith(
+        "user_pro_20",
+        "pro",
+        creditIdentity,
+        restartedPeriodEnd,
+        200_000,
+      );
+      expect(mockPostHogEvent).not.toHaveBeenCalledWith(
+        "billing_late_renewal_period_restarted",
+        expect.anything(),
+      );
+    });
+
+    it("leaves shared subscriptions alone, where the payer cannot be identified", async () => {
+      arrangeRecoveredRenewal();
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([
+            { userId: "user_pro_20" },
+            { userId: "user_other" },
+          ]),
+      } as never);
+
+      const { POST } = await import("../route");
+      await POST(makeWebhookRequest());
+
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
+    });
+
+    it("still restores credits when Stripe redelivers the renewal after a classic-mode restart", async () => {
+      // The restart's proration invoice is now the subscription's latest.
+      arrangeRecoveredRenewal({ latestInvoice: "in_restart_proration" });
+      mockWasRecentlyRestartedFromInvoice.mockReturnValue(true);
+
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+        "user_pro_20",
+        "pro",
+        creditIdentity,
+        oldPeriodEnd,
+        200_000,
+      );
+    });
+  });
+
   it("resets recovered credits and emits a payment recovery event", async () => {
     const periodEnd = 1_785_000_000;
     const paymentFailureAtMs = 1_781_990_000_000;
@@ -2321,6 +2924,187 @@ describe("POST /api/subscription/webhook", () => {
         retained_mrr_dollars: 58,
       }),
     );
+  });
+
+  describe("subscription_started attribution", () => {
+    const PAID_AT = 1_782_000_000;
+    const ONE_DAY = 86_400;
+
+    /** A first subscription invoice for one trusted user (Stripe mocked). */
+    function arrangeSubscriptionCreate({
+      eventId,
+      eventCreated,
+      paidAt = PAID_AT,
+      amountPaid = 2000,
+      subscriptionMetadata = {},
+    }: {
+      eventId: string;
+      eventCreated: number;
+      paidAt?: number | null;
+      amountPaid?: number;
+      subscriptionMetadata?: Record<string, string>;
+    }) {
+      const price = {
+        id: "price_pro",
+        lookup_key: "pro-monthly-plan",
+        unit_amount: 2000,
+        recurring: { interval: "month", interval_count: 1 },
+        product: { id: "prod_pro", name: "HackerAI Pro", metadata: {} },
+      };
+      mockConstructEvent.mockReturnValue({
+        id: eventId,
+        type: "invoice.paid",
+        created: eventCreated,
+        data: {
+          object: {
+            id: "in_start",
+            customer: "cus_start",
+            amount_paid: amountPaid,
+            currency: "usd",
+            billing_reason: "subscription_create",
+            parent: { subscription_details: { subscription: "sub_start" } },
+            lines: {
+              data: [
+                {
+                  ...subscriptionInvoiceLine(
+                    "sub_start",
+                    "price_pro",
+                    amountPaid,
+                    1,
+                  ),
+                  period: { start: 1_782_000_000, end: 1_784_592_000 },
+                },
+              ],
+            },
+            status_transitions: { paid_at: paidAt },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_start",
+        metadata: { workOSOrganizationId: "org_start" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest.fn().mockResolvedValue([{ userId: "user_start" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_start",
+        status: "active",
+        latest_invoice: "in_start",
+        metadata: subscriptionMetadata,
+        items: {
+          data: [{ quantity: 1, current_period_end: 1_785_000_000, price }],
+        },
+      } as never);
+    }
+
+    const startedEvents = () =>
+      mockPostHogEvent.mock.calls
+        .filter(([name]) => name === "subscription_started")
+        .map(([, fields]) => fields as Record<string, any>);
+
+    it("emits one trusted, stably identified start timed at payment across redeliveries", async () => {
+      const { POST } = await import("../route");
+      arrangeSubscriptionCreate({
+        eventId: "evt_start_first",
+        eventCreated: PAID_AT + ONE_DAY,
+      });
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      arrangeSubscriptionCreate({
+        eventId: "evt_start_redelivery",
+        eventCreated: PAID_AT + 2 * ONE_DAY,
+      });
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      const [first, redelivered] = startedEvents();
+      expect(startedEvents()).toHaveLength(2);
+      expect(first).toMatchObject({
+        userId: "user_start",
+        stripe_invoice_id: "in_start",
+        conversion_type: "free_to_paid",
+        resumed_from_pause: false,
+        charged_amount_dollars: 20,
+        invoice_amount_paid_dollars: 20,
+        paid_user_start_count: 1,
+        stripe_event_id: "evt_start_first",
+        invoice_paid_at: PAID_AT * 1000,
+        paid_start_timestamp_source: "paid_at",
+        paid_start_analytics_version: 2,
+      });
+      // Same invoice and user: one identity, one economic time, even though
+      // the deliveries arrived a day apart under different Stripe event IDs.
+      expect(redelivered.eventUuid).toBe(first.eventUuid);
+      expect(redelivered.stripe_event_id).toBe("evt_start_redelivery");
+      for (const event of [first, redelivered]) {
+        expect((event.eventTimestamp as Date).getTime()).toBe(PAID_AT * 1000);
+        expect(event.$set.last_subscription_started_at).toBe(
+          new Date(PAID_AT * 1000).toISOString(),
+        );
+        expect(event.$set_once.first_subscription_started_at).toBe(
+          new Date(PAID_AT * 1000).toISOString(),
+        );
+      }
+    });
+
+    it("falls back to the Stripe event time when the invoice has no paid_at", async () => {
+      const eventCreated = PAID_AT + ONE_DAY;
+      arrangeSubscriptionCreate({
+        eventId: "evt_start_no_paid_at",
+        eventCreated,
+        paidAt: null,
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      const [event] = startedEvents();
+      expect((event.eventTimestamp as Date).getTime()).toBe(
+        eventCreated * 1000,
+      );
+      expect(event).toMatchObject({
+        invoice_paid_at: null,
+        paid_start_timestamp_source: "event_created",
+      });
+    });
+
+    it("emits no paid start for a zero-dollar first invoice", async () => {
+      arrangeSubscriptionCreate({
+        eventId: "evt_start_zero",
+        eventCreated: PAID_AT,
+        amountPaid: 0,
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(startedEvents()).toEqual([]);
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
+    it("classifies a pause resume as a zero-count reactivation, not a new paid start", async () => {
+      arrangeSubscriptionCreate({
+        eventId: "evt_start_resume",
+        eventCreated: PAID_AT,
+        subscriptionMetadata: { checkoutType: "pause_resume" },
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      const [event] = startedEvents();
+      expect(event).toMatchObject({
+        conversion_type: "pause_resume",
+        resumed_from_pause: true,
+        paid_account_start_count: 0,
+        paid_user_start_count: 0,
+        paid_start_analytics_version: 2,
+      });
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "unitEconomics.recordPaidStartMix",
+        expect.anything(),
+      );
+    });
   });
 
   describe("paused plan resumed from Stripe's hosted invoice", () => {
@@ -3545,6 +4329,55 @@ describe("POST /api/subscription/webhook", () => {
     expect(mockFreezeRateLimitBucketForDelinquency).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["delayed first attempt", 1, 1_782_000_100, 1_782_000_100_000],
+    ["automatic retry", 2, 1_782_000_200, 1_782_000_100_000],
+    ["retry without a recorded first attempt", 2, 1_782_000_200, undefined],
+    ["invalid Stripe event time", 1, 0, undefined],
+  ] as const)(
+    "uses Stripe time and invoice history for %s",
+    async (_label, eventAttempt, eventCreated, firstFailureAt) => {
+      mockInvoicePaymentFailedAnalytics({
+        billingReason: "subscription_cycle",
+        eventAttempt,
+        eventCreated,
+      });
+      mockConvexMutation.mockImplementation((mutation) =>
+        Promise.resolve(
+          mutation === "involuntaryChurn.recordEvent"
+            ? { inserted: true, priorFailureSeen: false, firstFailureAt }
+            : { alreadyProcessed: false },
+        ),
+      );
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      const fields = mockPostHogEvent.mock.calls.find(
+        ([name]) => name === "billing_payment_failed",
+      )?.[1] as Record<string, unknown>;
+      expect(fields.stripe_invoice_id).toBe("in_payment_failed");
+      if (eventCreated) {
+        expect(fields.attempt_count).toBe(eventAttempt);
+        expect(fields.occurred_at).toBe(
+          new Date(eventCreated * 1000).toISOString(),
+        );
+        expect(mockConvexMutation).toHaveBeenCalledWith(
+          "involuntaryChurn.recordEvent",
+          expect.objectContaining({
+            attemptCount: eventAttempt,
+            occurredAt: eventCreated * 1000,
+          }),
+        );
+      } else {
+        expect(fields).not.toHaveProperty("occurred_at");
+      }
+      if (firstFailureAt)
+        expect(fields.first_failure_at).toBe(
+          new Date(firstFailureAt).toISOString(),
+        );
+      else expect(fields).not.toHaveProperty("first_failure_at");
+    },
+  );
+
   it("freezes remaining credits when a renewal enters past_due", async () => {
     const eventCreated = 1_782_000_100;
     mockInvoicePaymentFailedAnalytics({
@@ -4364,6 +5197,11 @@ describe("POST /api/subscription/webhook", () => {
           "billing_payment_failed:evt_subscription_deleted_payment_failed:user_deleted_payment_failed",
       }),
     );
+    expect(
+      mockPostHogEvent.mock.calls.find(
+        ([name]) => name === "billing_payment_failed",
+      )?.[1],
+    ).not.toHaveProperty("first_failure_at");
     expect(mockConvexMutation).toHaveBeenCalledWith(
       "involuntaryChurn.recordEvent",
       expect.objectContaining({
@@ -5743,5 +6581,238 @@ describe("POST /api/subscription/webhook", () => {
         completedAt: 1_800_000_000_000,
       }),
     );
+  });
+
+  describe("Pro $29-only included usage allowance", () => {
+    const periodEnd = 1_803_000_000;
+
+    it.each([
+      {
+        label: "live $29/month Pro price ID",
+        price: {
+          id: HACKERAI_PRO_29_MONTHLY_PRICE_ID,
+          lookup_key: "pro-monthly-plan",
+          currency: "usd",
+          unit_amount: 2900,
+          type: "recurring",
+          recurring: {
+            interval: "month",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+        },
+        amountPaid: 2900,
+        expectedAllocation: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+      },
+      {
+        label: "test-mode $29/month Pro price object",
+        price: {
+          id: "price_test_pro_29",
+          lookup_key: "pro-monthly-plan",
+          currency: "usd",
+          unit_amount: 2900,
+          type: "recurring",
+          recurring: {
+            interval: "month",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+        },
+        amountPaid: 2900,
+        expectedAllocation: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+      },
+      {
+        label: "grandfathered $25/month Pro price",
+        price: {
+          id: "price_1S0pbLFAn4ulhcn18Ld9qiRm",
+          lookup_key: null,
+          currency: "usd",
+          unit_amount: 2500,
+          type: "recurring",
+          recurring: {
+            interval: "month",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+          product: {
+            id: "prod_hackerai_pro",
+            name: "HackerAI Pro",
+            metadata: {},
+          },
+        },
+        amountPaid: 2500,
+        expectedAllocation: undefined,
+      },
+      {
+        label: "$288/year ($24/mo) annual Pro price",
+        price: {
+          id: "price_1UNkGkFAn4ulhcn1f5MAsSQJ",
+          lookup_key: "pro-yearly-plan",
+          currency: "usd",
+          unit_amount: 28800,
+          type: "recurring",
+          recurring: {
+            interval: "year",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+        },
+        amountPaid: 28800,
+        expectedAllocation: undefined,
+      },
+    ])(
+      "resets included usage for $label with allocation=$expectedAllocation",
+      async ({ price, amountPaid, expectedAllocation }) => {
+        mockConstructEvent.mockReturnValue({
+          id: `evt_pro_${price.id}`,
+          type: "invoice.paid",
+          data: {
+            object: {
+              id: `in_${price.id}`,
+              customer: "cus_pro_variant",
+              amount_paid: amountPaid,
+              currency: "usd",
+              billing_reason: "subscription_cycle",
+              parent: {
+                subscription_details: { subscription: "sub_pro_variant" },
+              },
+              lines: {
+                data: [
+                  subscriptionInvoiceLine(
+                    "sub_pro_variant",
+                    price.id,
+                    amountPaid,
+                  ),
+                ],
+              },
+              status_transitions: { paid_at: 1_800_000_000 },
+            },
+          },
+        });
+        mockRetrieveCustomer.mockResolvedValue({
+          deleted: false,
+          id: "cus_pro_variant",
+          metadata: { workOSOrganizationId: "org_pro_variant" },
+        });
+        mockListMemberships.mockResolvedValue({
+          autoPagination: jest
+            .fn()
+            .mockResolvedValue([{ userId: "user_pro_variant" }]),
+        });
+        mockRetrieveSubscription.mockResolvedValue({
+          id: "sub_pro_variant",
+          status: "active",
+          latest_invoice: `in_${price.id}`,
+          metadata: {},
+          items: {
+            data: [
+              {
+                quantity: 1,
+                current_period_end: periodEnd,
+                price,
+              },
+            ],
+          },
+        });
+        mockResetRateLimitBucketAfterPayment.mockResolvedValue({
+          outcome: "applied",
+          recoveredFromPaymentFailure: false,
+        });
+
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+        expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+          "user_pro_variant",
+          "pro",
+          expect.objectContaining({
+            subscriptionId: "sub_pro_variant",
+            invoiceId: `in_${price.id}`,
+          }),
+          price.recurring.interval === "month" ? periodEnd : undefined,
+          expectedAllocation,
+        );
+      },
+    );
+
+    it("stashes $29 oldCycleAllocationPoints when upgrading from $29/mo Pro to Pro+", async () => {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_upgrade_from_pro_29",
+        type: "customer.subscription.updated",
+        created: 1_800_000_050,
+        data: {
+          previous_attributes: {
+            items: {
+              data: [
+                {
+                  price: {
+                    id: "price_test_pro_29",
+                    lookup_key: "pro-monthly-plan",
+                    currency: "usd",
+                    unit_amount: 2900,
+                    type: "recurring",
+                    recurring: {
+                      interval: "month",
+                      interval_count: 1,
+                      usage_type: "licensed",
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          object: {
+            id: "sub_upgrade_29",
+            customer: "cus_upgrade_29",
+            status: "active",
+            latest_invoice: "in_upgrade_29",
+            metadata: {},
+            items: {
+              data: [
+                {
+                  quantity: 1,
+                  current_period_end: periodEnd,
+                  price: {
+                    id: "price_pro_plus_60",
+                    lookup_key: "pro-plus-monthly-plan",
+                    currency: "usd",
+                    unit_amount: 6000,
+                    type: "recurring",
+                    recurring: {
+                      interval: "month",
+                      interval_count: 1,
+                      usage_type: "licensed",
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_upgrade_29",
+        metadata: { workOSOrganizationId: "org_upgrade_29" },
+      });
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_upgrade_29" }]),
+      });
+      mockRetrieveInvoice.mockResolvedValue({
+        id: "in_upgrade_29",
+        status: "open",
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(mockStashTierChangeBucketState).toHaveBeenCalledWith(
+        "user_upgrade_29",
+        "pro",
+        expect.objectContaining({
+          oldCycleAllocationPoints: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+        }),
+      );
+    });
   });
 });

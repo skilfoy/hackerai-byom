@@ -812,3 +812,101 @@ it("shows a dedicated edit in the sidebar without an action argument", () => {
     isExecuting: false,
   });
 });
+
+it("renders full sessionSnapshot (not partial streamed rawBytes) when completed PTY result omits rawSnapshot", () => {
+  const streamingMessage = {
+    role: "assistant",
+    parts: [
+      {
+        type: "data-terminal",
+        data: { toolCallId: "wait-1", terminal: "NEW\n" },
+      },
+      {
+        type: "tool-interact_terminal_session",
+        toolCallId: "wait-1",
+        state: "input-available",
+        input: { action: "wait", session: "s1" },
+      },
+    ],
+  };
+
+  // While executing, live delta streams through rawBytes for xterm.
+  const [executing] = extractSidebarContentFromMessage(streamingMessage);
+  expect(executing).toMatchObject({
+    output: "NEW\n",
+    rawBytes: "NEW\n",
+    isExecuting: true,
+  });
+
+  // Once completed without rawSnapshot (plain ANSI-free PTY), drop rawBytes so
+  // TerminalCodeBlock renders the complete cleaned sessionSnapshot ("OLD\nNEW").
+  const completedMessage = {
+    role: "assistant",
+    parts: [
+      {
+        type: "data-terminal",
+        data: { toolCallId: "wait-1", terminal: "NEW\n" },
+      },
+      {
+        type: "tool-interact_terminal_session",
+        toolCallId: "wait-1",
+        state: "output-available",
+        input: { action: "wait", session: "s1" },
+        output: {
+          result: {
+            output: "NEW\n",
+            sessionSnapshot: "OLD\nNEW",
+          },
+        },
+      },
+    ],
+  };
+
+  const [completed] = extractSidebarContentFromMessage(completedMessage);
+  expect(completed).toMatchObject({
+    output: "OLD\nNEW",
+    rawBytes: undefined,
+    isExecuting: false,
+  });
+});
+
+it("does not return stale sidebar content when the live trailing message mutates in place", () => {
+  const earlierSettled = {
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-shell",
+        toolCallId: "settled-1",
+        state: "output-available",
+        input: { command: "echo hi" },
+        output: { output: "hi\n" },
+      },
+    ],
+  };
+  const livePart: Record<string, unknown> = {
+    type: "tool-shell",
+    toolCallId: "live-1",
+    state: "input-available",
+    input: { command: "uname -a" },
+  };
+  const liveMessage = {
+    role: "assistant",
+    parts: [livePart],
+  };
+
+  const first = extractAllSidebarContent([earlierSettled, liveMessage]);
+  expect(first).toHaveLength(2);
+  expect(first[1]).toMatchObject({ toolCallId: "live-1", isExecuting: true });
+
+  // Mutate the live trailing message's part in place (mirroring @ai-sdk/react pushMessage).
+  livePart.state = "output-available";
+  livePart.output = { output: "Linux\n" };
+
+  const second = extractAllSidebarContent([earlierSettled, liveMessage]);
+  expect(second[0]).toBe(first[0]);
+  expect(second[1]).toMatchObject({
+    toolCallId: "live-1",
+    isExecuting: false,
+    output: "Linux\n",
+  });
+});

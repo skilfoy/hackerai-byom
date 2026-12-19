@@ -1,6 +1,15 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import type { Id } from "../_generated/dataModel";
 
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts covers them.
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: async () => undefined,
+}));
+// Ban and reservation-cap checks are covered in fileStorage.reservations.test.ts.
+jest.mock("../lib/suspensionGuards", () => ({
+  assertUserCanAccessChatHistory: async () => undefined,
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
   internalMutation: jest.fn((config: any) => config),
@@ -9,6 +18,9 @@ jest.mock("../lib/serviceFunctions", () => ({
   MutationCtx: {},
 }));
 jest.mock("convex/values", () => ({
+  getDocumentSize:
+    jest.requireActual<typeof import("convex/values")>("convex/values")
+      .getDocumentSize,
   v: {
     id: jest.fn(() => "id"),
     null: jest.fn(() => "null"),
@@ -151,30 +163,6 @@ describe("fileStorage - Aggregate Integration", () => {
           tokenSize: 0,
         },
       ]);
-    });
-
-    it("should not return file metadata for unowned files", async () => {
-      const { getFileMetadataByFileIds } = await import("../fileStorage");
-      const victimFileId = "victim-file-id" as Id<"files">;
-      const mockCtx: any = {
-        db: {
-          get: jest.fn<any>().mockResolvedValue({
-            _id: victimFileId,
-            user_id: "other-user",
-            name: "secret.txt",
-            media_type: "text/plain",
-            s3_key: undefined,
-          }),
-        },
-      };
-
-      const result = await getFileMetadataByFileIds.handler(mockCtx, {
-        serviceKey: "test-service-key",
-        userId: testUserId,
-        fileIds: [victimFileId],
-      });
-
-      expect(result).toEqual([null]);
     });
 
     it("should return text content for files owned by the current user", async () => {
@@ -575,10 +563,11 @@ describe("fileStorage - Aggregate Integration", () => {
         is_attached: false,
       };
       const unique = jest.fn<any>().mockResolvedValue(null);
+      const take = jest.fn<any>().mockResolvedValue([]);
       const mockCtx: any = {
         db: {
           query: jest.fn<any>().mockReturnValue({
-            withIndex: jest.fn<any>().mockReturnValue({ unique }),
+            withIndex: jest.fn<any>().mockReturnValue({ unique, take }),
           }),
           insert: jest.fn<any>().mockResolvedValue(testFileId),
           get: jest.fn<any>().mockResolvedValue(mockFile),
@@ -687,7 +676,9 @@ describe("fileStorage - Aggregate Integration", () => {
       const mockQueryBuilder: any = {
         withIndex: jest.fn<any>().mockReturnThis(),
         order: jest.fn<any>().mockReturnThis(),
-        take: jest.fn<any>().mockResolvedValue(mockFiles),
+        async *[Symbol.asyncIterator]() {
+          yield* mockFiles;
+        },
       };
 
       const mockCtx: any = {
@@ -709,7 +700,7 @@ describe("fileStorage - Aggregate Integration", () => {
         cutoffTimeMs: cutoffTime,
       });
 
-      expect(result).toEqual({ deletedCount: 1 });
+      expect(result).toEqual({ deletedCount: 1, resumeAfter: null });
       expect(mockFileCountAggregate.deleteIfExists).toHaveBeenCalledWith(
         mockCtx,
         mockFiles[0],

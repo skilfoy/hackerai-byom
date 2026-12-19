@@ -8,7 +8,12 @@ import {
   useRef,
   useState,
 } from "react";
-import { useMutation, useQueries, useQuery } from "convex/react";
+import {
+  useMutation,
+  usePaginatedQuery,
+  useQueries,
+  useQuery,
+} from "convex/react";
 import { ConvexError } from "convex/values";
 import {
   ArrowLeft,
@@ -49,6 +54,7 @@ import {
 import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
 import { extractMessageText } from "@/lib/utils/message-utils";
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 import {
   projectAgentWorkParts,
   projectAgentWorkTimelineItems,
@@ -103,20 +109,22 @@ const formatElapsed = (start: number, end: number): string => {
 
 // Keep clock ticks in the label so they do not rerender the sidebar, rows,
 // or the selected child's transcript and subscriptions.
-const ElapsedTime = ({ child }: { child: ChildSummary }) => {
-  const [now, setNow] = useState(() => Date.now());
+const ElapsedTime = ({
+  child,
+  shown = true,
+}: {
+  child: ChildSummary;
+  shown?: boolean;
+}) => {
+  const [fallbackNow] = useState(Date.now);
   const active = isActive(child.status);
   const completedAt = child.completed_at;
-
-  useEffect(() => {
-    if (!active || completedAt !== undefined) return;
-    const interval = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(interval);
-  }, [active, completedAt]);
+  const shouldTick = shown && active && completedAt === undefined;
+  const now = useVisibleSecondTick(shouldTick);
 
   return formatElapsed(
     child.started_at ?? child.created_at,
-    completedAt ?? now,
+    completedAt ?? (shouldTick ? now : fallbackNow),
   );
 };
 
@@ -178,11 +186,17 @@ const childDescription = (child: ChildSummary): string =>
   child.objective ??
   "No task summary yet";
 
-const StatusIcon = ({ child }: { child: ChildSummary }) => {
+const StatusIcon = ({
+  child,
+  shown = true,
+}: {
+  child: ChildSummary;
+  shown?: boolean;
+}) => {
   if (isActive(child.status)) {
     return (
       <LoaderCircle
-        className="h-5 w-5 animate-spin text-foreground motion-reduce:animate-none"
+        className={`h-5 w-5 text-foreground ${shown ? "animate-spin motion-reduce:animate-none" : ""}`}
         aria-hidden
       />
     );
@@ -198,9 +212,11 @@ const StatusIcon = ({ child }: { child: ChildSummary }) => {
 
 const ChildRow = ({
   child,
+  shown = true,
   onOpen,
 }: {
   child: ChildSummary;
+  shown?: boolean;
   onOpen: () => void;
 }) => (
   <button
@@ -210,10 +226,11 @@ const ChildRow = ({
     aria-label={`Open ${childTitle(child)}, ${childRowStatusLabel(child)}`}
   >
     <div className="flex h-9 w-9 shrink-0 items-center justify-center">
-      <StatusIcon child={child} />
+      <StatusIcon child={child} shown={shown} />
     </div>
     <div className="min-w-0 flex-1">
       <div
+        dir="auto"
         className="truncate text-[15px] font-medium text-foreground"
         title={childTitle(child)}
       >
@@ -229,7 +246,7 @@ const ChildRow = ({
     <div className="ml-2 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
       <div>{childRowStatusLabel(child)}</div>
       <div className="mt-1">
-        <ElapsedTime child={child} />
+        <ElapsedTime child={child} shown={shown} />
       </div>
     </div>
   </button>
@@ -493,26 +510,141 @@ const SubagentTranscriptParts = memo(function SubagentTranscriptParts({
   });
 });
 
+const SUBAGENT_TRANSCRIPT_PAGE_SIZE = 20;
+
+const sameChildSummary = (a: ChildSummary, b: ChildSummary): boolean =>
+  a === b ||
+  (a.subagent_id === b.subagent_id &&
+    a.status === b.status &&
+    a.title === b.title &&
+    a.name === b.name &&
+    a.subtitle === b.subtitle &&
+    a.summary === b.summary &&
+    a.failure_reason === b.failure_reason &&
+    a.cancel_reason === b.cancel_reason &&
+    a.completed_at === b.completed_at &&
+    a.step_count === b.step_count &&
+    a.trigger_run_id === b.trigger_run_id &&
+    a.parent_message_id === b.parent_message_id);
+
+const samePersistedMessages = <
+  T extends {
+    message_id: Id<"subagent_messages">;
+    sequence: number;
+    updated_at: number;
+    feedback_type?: "positive" | "negative";
+    parts: unknown[];
+  },
+>(
+  a: T[],
+  b: T[],
+): boolean =>
+  a === b ||
+  (a.length === b.length &&
+    a.every(
+      (msg, index) =>
+        msg.message_id === b[index].message_id &&
+        msg.sequence === b[index].sequence &&
+        msg.updated_at === b[index].updated_at &&
+        msg.feedback_type === b[index].feedback_type &&
+        msg.parts.length === b[index].parts.length,
+    ));
+
+const mergePersistedMessages = <
+  T extends {
+    message_id: Id<"subagent_messages">;
+    sequence: number;
+    created_at: number;
+  },
+>(
+  retained: T[] | undefined,
+  live: T[],
+  isExhausted: boolean,
+): T[] => {
+  if (!retained?.length || isExhausted || live.length === 0) {
+    return live;
+  }
+  const liveIds = new Set(live.map((message) => message.message_id));
+  const oldestLive = live[0];
+  const earlierRetained = retained.filter(
+    (message) =>
+      !liveIds.has(message.message_id) &&
+      (message.created_at < oldestLive.created_at ||
+        (message.created_at === oldestLive.created_at &&
+          message.sequence < oldestLive.sequence)),
+  );
+  if (earlierRetained.length === 0) {
+    return live;
+  }
+  return [...earlierRetained, ...live];
+};
+
 const Transcript = memo(function Transcript({
   child,
   sidebarContent,
+  shown = true,
 }: {
   child: ChildSummary;
   sidebarContent: SidebarSubagents;
+  shown?: boolean;
 }) {
   const transcriptOpenedAt = useRef(0);
   const resolvedTelemetrySent = useRef(false);
   const failureTelemetryCategories = useRef(new Set<string>());
-  const persisted = useQuery(api.subagents.getMessagesOwned, {
-    subagentId: child.subagent_id,
-  });
+  const persistedQuery = usePaginatedQuery(
+    api.subagents.getMessagesOwnedPaginated,
+    shown ? { subagentId: child.subagent_id } : "skip",
+    { initialNumItems: SUBAGENT_TRANSCRIPT_PAGE_SIZE },
+  );
+  const livePersisted = useMemo(
+    () =>
+      !shown || persistedQuery.status === "LoadingFirstPage"
+        ? undefined
+        : [...persistedQuery.results].sort(
+            (a, b) => a.created_at - b.created_at || a.sequence - b.sequence,
+          ),
+    [persistedQuery.results, persistedQuery.status, shown],
+  );
+  const [retainedPersisted, setRetainedPersisted] = useState<{
+    subagentId: string;
+    messages: NonNullable<typeof livePersisted>;
+  } | null>(null);
+  const cachedPersisted =
+    retainedPersisted?.subagentId === child.subagent_id
+      ? retainedPersisted.messages
+      : undefined;
+  const mergedLivePersisted = useMemo(
+    () =>
+      livePersisted === undefined
+        ? undefined
+        : mergePersistedMessages(
+            cachedPersisted,
+            livePersisted,
+            persistedQuery.status === "Exhausted",
+          ),
+    [cachedPersisted, livePersisted, persistedQuery.status],
+  );
+  if (
+    mergedLivePersisted !== undefined &&
+    (retainedPersisted?.subagentId !== child.subagent_id ||
+      !samePersistedMessages(retainedPersisted.messages, mergedLivePersisted))
+  ) {
+    setRetainedPersisted({
+      subagentId: child.subagent_id,
+      messages: mergedLivePersisted,
+    });
+  }
+  // Retain the last loaded transcript (and earlier pages older than a reloaded
+  // page 1) while hidden or re-subscribing so mounted feedback drafts survive
+  // tab switches with zero active WS subscriptions while hidden.
+  const persisted = mergedLivePersisted ?? cachedPersisted;
   const active = isActive(child.status);
   const hasPersistedAssistant = persisted?.some(
     (message) => message.role === "assistant",
   );
   const shouldReplayTerminalStream =
     child.status !== "canceled" &&
-    persisted !== undefined &&
+    livePersisted !== undefined &&
     !hasPersistedAssistant;
   const {
     message: liveMessage,
@@ -520,7 +652,8 @@ const Transcript = memo(function Transcript({
     retry,
   } = useSubagentRealtime({
     subagentId: child.subagent_id,
-    enabled: !!child.trigger_run_id && (active || shouldReplayTerminalStream),
+    enabled:
+      shown && !!child.trigger_run_id && (active || shouldReplayTerminalStream),
   });
 
   const messages = useMemo(() => {
@@ -539,7 +672,7 @@ const Transcript = memo(function Transcript({
       isEvidenceWarning:
         message.role === "assistant" &&
         message.sequence % 10_000 === 9_999 &&
-        message.parts.some(
+        (message.parts as UIMessage["parts"]).some(
           (part) =>
             part.type === "text" &&
             part.text.startsWith("Evidence verification warning:"),
@@ -596,7 +729,13 @@ const Transcript = memo(function Transcript({
   }, [child.subagent_id]);
 
   useEffect(() => {
-    if (persisted !== undefined) return;
+    if (shown && !resolvedTelemetrySent.current) {
+      transcriptOpenedAt.current = Date.now();
+    }
+  }, [shown]);
+
+  useEffect(() => {
+    if (!shown || persisted !== undefined) return;
     const timeout = window.setTimeout(() => {
       if (failureTelemetryCategories.current.has("persisted_load_timeout")) {
         return;
@@ -620,6 +759,7 @@ const Transcript = memo(function Transcript({
     child.status,
     child.subagent_id,
     persisted,
+    shown,
   ]);
 
   useEffect(() => {
@@ -649,7 +789,8 @@ const Transcript = memo(function Transcript({
   ]);
 
   useEffect(() => {
-    if (persisted === undefined || resolvedTelemetrySent.current) return;
+    if (!shown || livePersisted === undefined || resolvedTelemetrySent.current)
+      return;
     const hasActivity = visibleMessages.length > 0;
     const source = hasActivity
       ? hasPersistedAssistant
@@ -696,7 +837,8 @@ const Transcript = memo(function Transcript({
     child.subagent_id,
     hasPersistedAssistant,
     liveMessage,
-    persisted,
+    livePersisted,
+    shown,
     state,
     visibleMessages.length,
   ]);
@@ -769,6 +911,31 @@ const Transcript = memo(function Transcript({
                 authoritative.
               </p>
             </section>
+          )}
+          {(persistedQuery.status === "CanLoadMore" ||
+            persistedQuery.status === "LoadingMore") && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={() =>
+                  persistedQuery.loadMore(SUBAGENT_TRANSCRIPT_PAGE_SIZE)
+                }
+                disabled={persistedQuery.status === "LoadingMore"}
+                className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {persistedQuery.status === "LoadingMore" ? (
+                  <>
+                    <LoaderCircle
+                      className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none"
+                      aria-hidden
+                    />
+                    Loading earlier messages…
+                  </>
+                ) : (
+                  "Load earlier messages"
+                )}
+              </button>
+            </div>
           )}
           {visibleMessages.map((message) => {
             if (message.isEvidenceWarning) {
@@ -884,8 +1051,10 @@ const useSubagentDetailTelemetry = (
   const wasShown = useRef(shown);
 
   useEffect(() => {
-    selectedForCleanup.current = selected;
-  }, [selected]);
+    if (shown) {
+      selectedForCleanup.current = selected;
+    }
+  }, [selected, shown]);
 
   const recordAbandonment = useRef(() => {
     if (viewEnded.current) return;
@@ -941,8 +1110,10 @@ const useSubagentDetailTelemetry = (
 };
 
 const useListOpenedTelemetry = (parentMessageId: string, resolved = true) => {
+  const recordedParentIds = useRef(new Set<string>());
   useEffect(() => {
-    if (!resolved) return;
+    if (!resolved || recordedParentIds.current.has(parentMessageId)) return;
+    recordedParentIds.current.add(parentMessageId);
     captureAuthenticatedEvent("subagent_sidebar_opened", {
       parent_message_id: parentMessageId,
       view: "list",
@@ -952,16 +1123,18 @@ const useListOpenedTelemetry = (parentMessageId: string, resolved = true) => {
 
 const RunSections = ({
   runs,
+  shown = true,
   onOpen,
 }: {
   runs: ChildSummary[] | undefined;
+  shown?: boolean;
   onOpen: (child: ChildSummary) => void;
 }) => {
   if (runs === undefined) {
     return (
       <div className="flex h-32 items-center justify-center gap-2 text-sm text-muted-foreground">
         <LoaderCircle
-          className="h-4 w-4 animate-spin motion-reduce:animate-none"
+          className={`h-4 w-4 ${shown ? "animate-spin motion-reduce:animate-none" : ""}`}
           aria-hidden
         />
         Loading subagents…
@@ -987,6 +1160,7 @@ const RunSections = ({
               <ChildRow
                 key={child.subagent_id}
                 child={child}
+                shown={shown}
                 onOpen={() => onOpen(child)}
               />
             ))
@@ -1012,6 +1186,7 @@ const RunSections = ({
               <ChildRow
                 key={child.subagent_id}
                 child={child}
+                shown={shown}
                 onOpen={() => onOpen(child)}
               />
             ))
@@ -1026,7 +1201,13 @@ const RunSections = ({
   );
 };
 
-const RunStatus = ({ child }: { child: ChildSummary }) => {
+const RunStatus = ({
+  child,
+  shown = true,
+}: {
+  child: ChildSummary;
+  shown?: boolean;
+}) => {
   const [canceling, setCanceling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
@@ -1054,11 +1235,11 @@ const RunStatus = ({ child }: { child: ChildSummary }) => {
     <div className="border-b border-border/30 px-1 py-3">
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2 text-sm">
-          <StatusIcon child={child} />
+          <StatusIcon child={child} shown={shown} />
           <span className="font-medium">{statusLabel(child)}</span>
           <span className="text-muted-foreground">·</span>
           <span className="tabular-nums text-muted-foreground">
-            <ElapsedTime key={child.subagent_id} child={child} />
+            <ElapsedTime key={child.subagent_id} child={child} shown={shown} />
           </span>
           {outcomeLabel(child) && (
             <>
@@ -1100,40 +1281,61 @@ export type SubagentTabSummary = {
   status?: SubagentStatus;
 };
 
-/** Live labels for Computer tabs: one subscription per open child tab. */
+type TabSummaryRow = {
+  subagent_id: string;
+  title: string;
+  status: SubagentStatus;
+};
+
+/** Live labels for Computer tabs: reuse the active turn list and fetch lightweight tab summaries only for other turns. */
 export const useSubagentTabSummaries = (
   listParentMessageId: string | undefined,
   subagentIds: string[],
+  enabled = true,
 ): { activeCount: number; summaries: Map<string, SubagentTabSummary> } => {
   const runs = useQuery(
     api.subagents.listForParentMessage,
-    listParentMessageId ? { parentMessageId: listParentMessageId } : "skip",
+    enabled && listParentMessageId
+      ? { parentMessageId: listParentMessageId }
+      : "skip",
   ) as ChildSummary[] | undefined;
+  const fallbackIds = useMemo(() => {
+    if (!enabled) return [];
+    if (listParentMessageId && runs === undefined) return [];
+    return subagentIds.filter((subagentId) => !matchRun(runs, subagentId));
+  }, [enabled, listParentMessageId, runs, subagentIds]);
   const requests = useMemo(
     () =>
       Object.fromEntries(
-        subagentIds.map((subagentId) => [
+        fallbackIds.map((subagentId) => [
           subagentId,
-          { query: api.subagents.getOwned, args: { subagentId } },
+          { query: api.subagents.getTabSummaryOwned, args: { subagentId } },
         ]),
       ),
-    [subagentIds],
+    [fallbackIds],
   );
   const owned = useQueries(requests) as Record<
     string,
-    ChildSummary | null | undefined | Error
+    TabSummaryRow | null | undefined | Error
   >;
   return useMemo(() => {
     const summaries = new Map<string, SubagentTabSummary>();
     for (const id of subagentIds) {
+      const fromRuns = matchRun(runs, id);
+      if (fromRuns) {
+        summaries.set(id, {
+          title: childTitle(fromRuns),
+          status: fromRuns.status,
+        });
+        continue;
+      }
       const persisted = owned[id];
-      const child =
-        matchRun(runs, id) ??
-        (persisted && !(persisted instanceof Error) ? persisted : null);
+      const summary =
+        persisted && !(persisted instanceof Error) ? persisted : null;
       summaries.set(
         id,
-        child
-          ? { title: childTitle(child), status: child.status }
+        summary
+          ? { title: summary.title, status: summary.status }
           : { title: "Subagent" },
       );
     }
@@ -1169,21 +1371,29 @@ export const SubagentTabIcon = ({ status }: { status?: SubagentStatus }) => {
 /** The Subagents tab in Computer: active and finished children of one turn. */
 export const SubagentListPanel = ({
   content,
+  shown = true,
   onOpen,
 }: {
   content: SidebarSubagents;
+  shown?: boolean;
   onOpen: (subagentId: string) => void;
 }) => {
-  const runs = useQuery(api.subagents.listForParentMessage, {
-    parentMessageId: content.parentMessageId,
-  }) as ChildSummary[] | undefined;
-  useListOpenedTelemetry(content.parentMessageId);
+  const runs = useQuery(
+    api.subagents.listForParentMessage,
+    shown ? { parentMessageId: content.parentMessageId } : "skip",
+  ) as ChildSummary[] | undefined;
+  useListOpenedTelemetry(content.parentMessageId, shown);
+  if (!shown) return null;
   return (
     <div
       className="h-full min-h-0 overflow-y-auto px-1 py-2"
       aria-live="polite"
     >
-      <RunSections runs={runs} onOpen={(child) => onOpen(child.subagent_id)} />
+      <RunSections
+        runs={runs}
+        shown={shown}
+        onOpen={(child) => onOpen(child.subagent_id)}
+      />
     </div>
   );
 };
@@ -1213,12 +1423,36 @@ export const SubagentTabPanel = ({
   /** Phones hide child tabs from the strip, so the panel offers the close action. */
   onClose?: () => void;
 }) => {
-  const owned = useQuery(api.subagents.getOwned, { subagentId }) as
-    ChildSummary | null | undefined;
-  const runs = useQuery(api.subagents.listForParentMessage, {
-    parentMessageId: owned?.parent_message_id ?? content.parentMessageId,
-  }) as ChildSummary[] | undefined;
-  const selected = matchRun(runs, subagentId) ?? owned ?? null;
+  const owned = useQuery(
+    api.subagents.getOwned,
+    shown ? { subagentId } : "skip",
+  ) as ChildSummary | null | undefined;
+  // Avoid subscribing every tab panel to the full parent turn list; only fall
+  // back when `getOwned` misses (e.g., a short handle before `onResolve`).
+  const runs = useQuery(
+    api.subagents.listForParentMessage,
+    shown && owned === null
+      ? { parentMessageId: content.parentMessageId }
+      : "skip",
+  ) as ChildSummary[] | undefined;
+  const liveSelected = owned ?? matchRun(runs, subagentId) ?? null;
+  const [retainedChild, setRetainedChild] = useState<{
+    subagentId: string;
+    child: ChildSummary;
+  } | null>(null);
+  if (
+    liveSelected &&
+    (retainedChild?.subagentId !== subagentId ||
+      !sameChildSummary(retainedChild.child, liveSelected))
+  ) {
+    setRetainedChild({ subagentId, child: liveSelected });
+  }
+  const cachedSelected =
+    retainedChild?.subagentId === subagentId ? retainedChild.child : null;
+  // Keep an already-viewed tab mounted while hidden or re-subscribing so
+  // unsent FeedbackInput drafts survive tab switches with zero WS traffic.
+  const selected =
+    liveSelected ?? (owned === undefined ? cachedSelected : null);
   useSubagentDetailTelemetry(selected, shown, computerOpen);
   const resolvedId = selected?.subagent_id;
   const resolvedParentId = selected?.parent_message_id;
@@ -1250,11 +1484,14 @@ export const SubagentTabPanel = ({
       Close tab
     </button>
   );
+  if (!shown && !cachedSelected) {
+    return null;
+  }
   if (!selected) {
     return (
       <div className="flex items-start gap-2 p-1">
         <p role="status" className="flex-1 p-3 text-sm text-muted-foreground">
-          {owned === undefined || runs === undefined
+          {owned === undefined || (owned === null && runs === undefined)
             ? "Loading subagent…"
             : "This subagent is no longer available."}
         </p>
@@ -1266,7 +1503,7 @@ export const SubagentTabPanel = ({
     <div className="flex h-full min-h-0 flex-col overflow-hidden px-1">
       <div className="flex items-start gap-2 px-1 pt-1">
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-lg font-semibold">
+          <h2 dir="auto" className="truncate text-lg font-semibold">
             {childTitle(selected)}
           </h2>
           {childSubtitle(selected) && (
@@ -1277,8 +1514,12 @@ export const SubagentTabPanel = ({
         </div>
         {closeButton}
       </div>
-      <RunStatus key={selected.subagent_id} child={selected} />
-      <Transcript child={selected} sidebarContent={transcriptContent} />
+      <RunStatus key={selected.subagent_id} child={selected} shown={shown} />
+      <Transcript
+        child={selected}
+        sidebarContent={transcriptContent}
+        shown={shown}
+      />
     </div>
   );
 };
@@ -1383,7 +1624,10 @@ export const SubagentsSidebar = ({
                   </div>
                 )}
                 <div className="min-w-0">
-                  <h2 className="truncate text-lg font-semibold">
+                  <h2
+                    dir={selected ? "auto" : undefined}
+                    className="truncate text-lg font-semibold"
+                  >
                     {selected ? childTitle(selected) : "Subagents"}
                   </h2>
                   {(selected ? childSubtitle(selected) : "Delegated tasks") && (

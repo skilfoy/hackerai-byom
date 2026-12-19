@@ -43,6 +43,7 @@ import {
 import { defaultGoalCriterion, type GoalState } from "@/lib/goals/contracts";
 import { toast } from "sonner";
 import { GoalSubmissionUnconfirmedError } from "@/lib/chat/goal-submission";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 
 const stateLabels: Record<GoalState, string> = {
   queued: "Queued",
@@ -102,7 +103,9 @@ export function AgentGoalPanel({
   };
 }) {
   const goal = useQuery(api.agentGoals.get, exists ? { chatId } : "skip");
-  const [enabled, setEnabled] = useState(false);
+  const activeRunId = goal?.activeRunId;
+  const [serverDisabled, setServerDisabled] = useState(false);
+  const enabled = eligible && !serverDisabled;
   const [expanded, setExpanded] = useState(false);
   const isMobile = useIsMobile();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -116,19 +119,25 @@ export function AgentGoalPanel({
   const busy = submitting || controlling;
   const exposure = useRef(false);
   useEffect(() => {
-    if (!eligible) return;
+    setServerDisabled(false);
+  }, [chatId, eligible]);
+  useEffect(() => {
+    // Only reconcile with the server when an active goal run needs status checks.
+    if (!eligible || !exists || !activeRunId) return;
     const abort = new AbortController();
-    fetch(
-      exists
-        ? `/api/agent-goal?chatId=${encodeURIComponent(chatId)}`
-        : "/api/agent-goal",
-      { signal: abort.signal, cache: "no-store" },
-    )
+    fetch(`/api/agent-goal?chatId=${encodeURIComponent(chatId)}`, {
+      signal: abort.signal,
+      cache: "no-store",
+    })
       .then((r) => (r.ok ? r.json() : null))
-      .then((r) => setEnabled(r?.enabled === true))
+      .then((r) => {
+        if (!abort.signal.aborted && r && r.enabled === false) {
+          setServerDisabled(true);
+        }
+      })
       .catch(() => undefined);
     return () => abort.abort();
-  }, [eligible, exists, chatId]);
+  }, [eligible, exists, chatId, activeRunId]);
   useEffect(() => {
     if (goal && enabled && eligible && !exposure.current) {
       exposure.current = true;
@@ -384,8 +393,8 @@ export function AgentGoalPanel({
         goal.state === "achieved"
           ? "space-y-3 text-sm"
           : isMobile
-            ? "space-y-3 border-t pt-3 text-sm"
-            : "mb-2 max-h-[35dvh] space-y-3 overflow-y-auto overscroll-contain rounded-xl border bg-background p-3 break-words [overflow-wrap:anywhere]"
+            ? "space-y-3 border-t pt-3 text-sm animate-in fade-in-0 slide-in-from-top-1 duration-150 motion-reduce:animate-none"
+            : "mb-2 max-h-[35dvh] space-y-3 overflow-y-auto overscroll-contain rounded-xl border bg-background p-3 break-words [overflow-wrap:anywhere] animate-in fade-in-0 slide-in-from-bottom-1 duration-150 motion-reduce:animate-none"
       }
     >
       {resumable && !needsInput && (
@@ -494,7 +503,7 @@ export function AgentGoalPanel({
                 aria-label={
                   expanded ? "Hide goal details" : "Show goal details"
                 }
-                className={`flex min-h-8 min-w-0 items-center gap-1.5 px-2 text-left hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${isMobile ? "max-w-full rounded-full border bg-background/95 shadow-sm backdrop-blur-md" : "flex-1 rounded-lg"}`}
+                className={`flex min-h-8 min-w-0 items-center gap-1.5 px-2 text-left hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${isMobile ? "max-w-full rounded-full border bg-background/95 shadow-sm" : "flex-1 rounded-lg"}`}
               >
                 <CircleCheck className="size-3.5 shrink-0" aria-hidden="true" />
                 <span role="status" aria-live="polite" className="shrink-0">
@@ -510,7 +519,7 @@ export function AgentGoalPanel({
                   </>
                 )}
                 <ChevronDown
-                  className={`size-3 shrink-0 transition-transform ${expanded ? "rotate-180" : ""}`}
+                  className={`size-3 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`}
                   aria-hidden="true"
                 />
               </button>
@@ -554,7 +563,7 @@ export function AgentGoalPanel({
                 aria-label={
                   mobileOpen ? "Hide goal controls" : "Show goal controls"
                 }
-                className="flex min-h-8 max-w-full items-center gap-1.5 rounded-full border bg-background/95 px-3 py-1 text-xs text-muted-foreground shadow-sm backdrop-blur-md transition-colors data-[state=open]:bg-foreground data-[state=open]:text-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex min-h-8 max-w-full items-center gap-1.5 rounded-full border bg-background/95 px-3 py-1 text-xs text-muted-foreground shadow-sm transition-colors data-[state=open]:bg-foreground data-[state=open]:text-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <StatusIcon
                   className={`size-3.5 shrink-0 ${mobileOpen ? "" : statusColor}`}
@@ -582,7 +591,7 @@ export function AgentGoalPanel({
               if (openingEditor.current) event.preventDefault();
               openingEditor.current = false;
             }}
-            className="w-[calc(100vw-2rem)] max-w-sm max-h-[min(60dvh,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain rounded-2xl bg-popover/95 p-3 shadow-xl backdrop-blur-xl break-words [overflow-wrap:anywhere]"
+            className="w-[calc(100vw-2rem)] max-w-sm max-h-[min(60dvh,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain rounded-2xl bg-popover p-3 shadow-xl break-words [overflow-wrap:anywhere]"
           >
             <p className="max-h-24 overflow-y-auto whitespace-pre-wrap text-sm">
               {goal.objective}
@@ -597,7 +606,7 @@ export function AgentGoalPanel({
               >
                 Details{" "}
                 <ChevronDown
-                  className={`size-3 transition-transform ${expanded ? "rotate-180" : ""}`}
+                  className={`size-3 transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`}
                   aria-hidden="true"
                 />
               </button>
@@ -647,7 +656,7 @@ export function AgentGoalPanel({
             )}
             {needsInput && (
               <ChevronDown
-                className={`mr-2 size-3.5 shrink-0 text-muted-foreground ${expanded ? "rotate-180" : ""}`}
+                className={`mr-2 size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`}
                 aria-hidden="true"
               />
             )}
@@ -662,13 +671,8 @@ export function AgentGoalPanel({
 }
 
 function GoalElapsedTime({ goal }: { goal: GoalTiming }) {
-  const [now, setNow] = useState(Date.now);
   const running = isGoalTimerRunning(goal.state);
-  useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [running]);
+  const now = useVisibleSecondTick(running);
   const elapsedSeconds = goalElapsedMs(goal, now) / 1000;
   // Completed durations use the same rounding as the saved message receipt.
   const seconds =

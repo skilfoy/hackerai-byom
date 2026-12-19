@@ -1,5 +1,5 @@
 /**
- * Runs the shared Agent stream runner for paid Auto/Standard runs and checks
+ * Runs the shared Agent stream runner for paid Auto/Fast runs and checks
  * that the initial request, prepareStep, compaction and retries all use the
  * default 480K policy, bounded by the actual route.
  */
@@ -33,7 +33,6 @@ jest.mock("@/lib/db/model-history", () => ({
 }));
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: () => mockFlag(),
-  getPostHogFeatureFlagForUser: () => mockFlag(),
   phLogger: { event: jest.fn(), warn: jest.fn(), info: jest.fn() },
 }));
 jest.mock("ai", () => ({
@@ -134,7 +133,7 @@ const {
 }: typeof import("@/lib/api/agent-stream-runner") = require("@/lib/api/agent-stream-runner");
 
 const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
-// The real paid Auto/Standard text route: 1017 plus its transparent fallbacks.
+// The real paid Auto/Fast text route: 1017 plus its transparent fallbacks.
 const FULL_ROUTE = [
   "z-ai/glm-5.3-flash",
   "deepseek/deepseek-v4-pro-0813",
@@ -145,7 +144,7 @@ const PAID = ["pro", "pro-plus", "ultra", "team"] as const;
 const SELECTIONS = [
   undefined,
   "auto",
-  "hackerai-standard",
+  "hackerai-fast",
   "hackerai-pro",
   "hackerai-max",
 ] as const;
@@ -286,7 +285,7 @@ describe("paid 480K context through the shared Agent runner", () => {
     );
     expect(await state.compactionPolicy!.resolve()).toMatchObject({
       expandedAgentContext: true,
-      policy: "paid_480k_large_v2_context_v1",
+      policy: "paid_480k_deepseek_morph_cache_v1",
     });
     first.experimental_onStepStart({ model: { modelId: DEEPSEEK } });
 
@@ -301,7 +300,7 @@ describe("paid 480K context through the shared Agent runner", () => {
 
   it.each(
     PAID.flatMap((subscription) =>
-      ([undefined, "auto", "hackerai-standard"] as const).map((selected) => ({
+      ([undefined, "auto", "hackerai-fast"] as const).map((selected) => ({
         subscription,
         selected,
       })),
@@ -324,13 +323,14 @@ describe("paid 480K context through the shared Agent runner", () => {
         expect.objectContaining({ ctxMaxTokens: 500_000 }),
       );
       expect((await state.compactionPolicy!.resolve()).policy).toBe(
-        "paid_480k_large_v2_context_v1",
+        "paid_480k_deepseek_morph_cache_v1",
       );
     },
   );
 
   it.each([
-    ["a smaller transparent fallback", ["x-ai/grok-4.6"], 468_000],
+    ["a smaller transparent fallback", ["x-ai/grok-4.5"], 468_000],
+    ["a price-cliff transparent fallback", ["x-ai/grok-4.6"], 195_000],
     ["an unverified fallback", ["vendor/unknown-model"], 276_000],
   ])("bounds the budget by %s", async (_label, fallbacks, budget) => {
     mockFallbackSlugs.mockReturnValue(fallbacks);
@@ -355,7 +355,7 @@ describe("paid 480K context through the shared Agent runner", () => {
       fits.prepareStep({ steps: [], stepNumber: 0, messages }),
     ).resolves.toBeDefined();
 
-    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.6"]);
+    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.5"]);
     const overflow = await start(createContext(), newState());
     await expect(
       overflow.prepareStep({ steps: [], stepNumber: 0, messages }),
@@ -388,7 +388,7 @@ describe("paid 480K context through the shared Agent runner", () => {
       fits.prepareStep({ steps: [], stepNumber: 0, messages }),
     ).resolves.toBeDefined();
 
-    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.6"]);
+    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.5"]);
     const state = newState();
     const overflow = await start(createContext({ tools }), state);
     expect(state.ctxUsage.maxTokens).toBe(468_000);
@@ -487,13 +487,13 @@ describe("paid 480K context through the shared Agent runner", () => {
       "explicit Pro",
       { selectedModelOverride: "hackerai-pro", agentModelContextEnabled: true },
       496_000,
-      "pro_large_v2_context_v1",
+      "pro_deepseek_morph_cache_v1",
     ],
     [
       "explicit Max",
       { selectedModelOverride: "hackerai-max", agentModelContextEnabled: true },
       496_000,
-      "max_large_v2_context_v1",
+      "max_deepseek_morph_cache_v1",
     ],
     // A selector without the caller's expanded snapshot stays at baseline.
     ["unentitled Max", { selectedModelOverride: "hackerai-max" }, 276_000, ""],

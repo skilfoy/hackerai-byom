@@ -6,9 +6,13 @@ import {
 import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
-  DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  FLASH_PRIMARY_HEADER,
+  isDeepSeek1017RouteServedModelId,
+  DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
 } from "@/lib/experiments/paid-deepseek-1017";
 import {
+  ERGO_1_CANONICAL_SLUG,
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "@/lib/experiments/max-ergo-keys";
@@ -35,6 +39,10 @@ import {
   type OpenRouterBodyFailurePhase,
 } from "@/lib/utils/openrouter-stream-error-context";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import {
+  OPENROUTER_CALL_TAG_HEADERS,
+  withProviderCallTag,
+} from "./provider-call-tag";
 import type { SelectedModel } from "@/types/chat";
 import { getActiveByomRoute } from "@/lib/ai/byom-context";
 import {
@@ -57,167 +65,16 @@ const isXaiModelSlug = (value: unknown): boolean =>
 const isGrok46ModelSlug = (value: unknown): boolean =>
   typeof value === "string" && value.toLowerCase().startsWith("x-ai/grok-4.6");
 
-const isKimiModelSlug = (value: unknown): boolean =>
-  typeof value === "string" &&
-  value.toLowerCase().startsWith("moonshotai/kimi-");
-
 const requestCanRouteToXai = (body: unknown): boolean => {
   if (!isRecord(body)) return false;
   if (isXaiModelSlug(body.model)) return true;
   return Array.isArray(body.models) && body.models.some(isXaiModelSlug);
 };
 
-const requestCanRouteToKimi = (body: unknown): boolean => {
-  if (!isRecord(body)) return false;
-  if (isKimiModelSlug(body.model)) return true;
-  return Array.isArray(body.models) && body.models.some(isKimiModelSlug);
-};
-
 const nonEmptyString = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim().length > 0
     ? value.trim()
     : undefined;
-
-const takePendingToolCallId = (
-  pendingToolCallIds: string[],
-  requestedId: unknown,
-): string | undefined => {
-  const toolCallId = nonEmptyString(requestedId);
-  if (toolCallId) {
-    const matchingIndex = pendingToolCallIds.indexOf(toolCallId);
-    if (matchingIndex >= 0) {
-      pendingToolCallIds.splice(matchingIndex, 1);
-      return toolCallId;
-    }
-    return undefined;
-  }
-  return pendingToolCallIds.shift();
-};
-
-const normalizeKimiChatToolResults = (
-  messages: unknown[],
-): { messages: unknown[]; changed: boolean } => {
-  const pendingToolCallIds: string[] = [];
-  let changed = false;
-  const normalized: unknown[] = [];
-
-  messages.forEach((message, messageIndex) => {
-    if (!isRecord(message)) {
-      normalized.push(message);
-      return;
-    }
-
-    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
-      let messageChanged = false;
-      const toolCalls = message.tool_calls.map((toolCall, toolCallIndex) => {
-        if (!isRecord(toolCall)) return toolCall;
-        const existingId = nonEmptyString(toolCall.id);
-        const id =
-          existingId ?? `hackerai_recovered_${messageIndex}_${toolCallIndex}`;
-        const idChanged = id !== toolCall.id;
-        if (idChanged) {
-          changed = true;
-          messageChanged = true;
-        }
-        pendingToolCallIds.push(id);
-        return idChanged ? { ...toolCall, id } : toolCall;
-      });
-      normalized.push(
-        messageChanged ? { ...message, tool_calls: toolCalls } : message,
-      );
-      return;
-    }
-
-    if (message.role === "tool") {
-      const toolCallId = takePendingToolCallId(
-        pendingToolCallIds,
-        message.tool_call_id,
-      );
-      if (!toolCallId) {
-        changed = true;
-        return;
-      }
-      if (toolCallId !== message.tool_call_id) {
-        changed = true;
-        normalized.push({ ...message, tool_call_id: toolCallId });
-        return;
-      }
-    }
-
-    normalized.push(message);
-  });
-
-  return { messages: changed ? normalized : messages, changed };
-};
-
-const normalizeKimiResponsesToolResults = (
-  input: unknown[],
-): { input: unknown[]; changed: boolean } => {
-  const pendingToolCallIds: string[] = [];
-  let changed = false;
-  const normalized: unknown[] = [];
-
-  input.forEach((item, itemIndex) => {
-    if (!isRecord(item)) {
-      normalized.push(item);
-      return;
-    }
-
-    if (item.type === "function_call") {
-      const existingId = nonEmptyString(item.call_id);
-      const callId = existingId ?? `hackerai_recovered_${itemIndex}`;
-      const idChanged = callId !== item.call_id;
-      if (idChanged) changed = true;
-      pendingToolCallIds.push(callId);
-      normalized.push(idChanged ? { ...item, call_id: callId } : item);
-      return;
-    }
-
-    if (item.type === "function_call_output") {
-      const callId = takePendingToolCallId(pendingToolCallIds, item.call_id);
-      if (!callId) {
-        changed = true;
-        return;
-      }
-      if (callId !== item.call_id) {
-        changed = true;
-        normalized.push({ ...item, call_id: callId });
-        return;
-      }
-    }
-
-    normalized.push(item);
-  });
-
-  return { input: changed ? normalized : input, changed };
-};
-
-export const normalizeOpenRouterRequestForKimi = (
-  body: unknown,
-): { body: unknown; changed: boolean } => {
-  if (!isRecord(body) || !requestCanRouteToKimi(body)) {
-    return { body, changed: false };
-  }
-
-  const chatResult = Array.isArray(body.messages)
-    ? normalizeKimiChatToolResults(body.messages)
-    : undefined;
-  const responsesResult = Array.isArray(body.input)
-    ? normalizeKimiResponsesToolResults(body.input)
-    : undefined;
-  if (!chatResult?.changed && !responsesResult?.changed) {
-    return { body, changed: false };
-  }
-
-  return {
-    body: {
-      ...body,
-      ...(chatResult?.changed ? { messages: chatResult.messages } : {}),
-      ...(responsesResult?.changed ? { input: responsesResult.input } : {}),
-    },
-    changed: true,
-  };
-};
 
 const hasOwnEncryptedContent = (value: unknown): boolean =>
   isRecord(value) && Object.hasOwn(value, "encrypted_content");
@@ -385,38 +242,6 @@ export const makeOpenRouterToolChoiceCompatibleWithXaiReasoning = (
     },
     changed: true,
   };
-};
-
-const patchKimiReasoningToolCalls = (
-  body: unknown,
-): { body: unknown; changed: boolean } => {
-  if (!isRecord(body)) return { body, changed: false };
-  if (
-    !Array.isArray(body.messages) ||
-    !isRecord(body.reasoning) ||
-    body.reasoning.enabled !== true
-  ) {
-    return { body, changed: false };
-  }
-
-  let changed = false;
-  const messages = body.messages.map((message) => {
-    if (
-      isRecord(message) &&
-      message.role === "assistant" &&
-      Array.isArray(message.tool_calls) &&
-      message.tool_calls.length > 0 &&
-      !message.reasoning
-    ) {
-      changed = true;
-      return { ...message, reasoning: "." };
-    }
-    return message;
-  });
-
-  return changed
-    ? { body: { ...body, messages }, changed: true }
-    : { body, changed: false };
 };
 
 const OPENROUTER_METADATA_HEADER = "X-OpenRouter-Metadata";
@@ -1239,12 +1064,35 @@ export const attachOpenRouterStreamErrorMetadata = (
   });
 };
 
+// Keep existing registry keys and persisted histories compatible. Expand
+// Flash only after plan, media and recovery rules select the eligible models.
+function routeFlashSnapshot(
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const isFlash = (slug: unknown) =>
+    typeof slug === "string" && isDeepSeek1017RouteServedModelId(slug);
+  const primary = isFlash(body.model);
+  const models = Array.isArray(body.models) ? body.models : [];
+  const index = models.findIndex(isFlash);
+  if (!primary && index < 0) return body;
+
+  // OpenRouter allows three fallback slots. Reserve adjacent slots for
+  // 1214 and 1017, keeping the remaining alternatives in their original order.
+  const others = models.filter((slug) => !isFlash(slug));
+  if (primary) {
+    return {
+      ...body,
+      model: DEEPSEEK_1214_SLUG,
+      models: [DEEPSEEK_1017_SLUG, ...others.slice(0, 2)],
+    };
+  }
+  const chain = others.slice(0, 1);
+  chain.splice(index, 0, DEEPSEEK_1214_SLUG, DEEPSEEK_1017_SLUG);
+  return { ...body, models: chain };
+}
+
 // Custom fetch for OpenRouter provider-specific request-body repairs.
 //
-// - Kimi rejects missing or orphaned tool-result IDs. Repair IDs when the
-//   transcript order makes the match deterministic and omit unmatchable output.
-// - Kimi requires a `reasoning` field on assistant tool-call messages when
-//   reasoning mode is enabled, but the AI SDK does not always include one.
 // - OpenRouter pins encrypted reasoning blobs to the endpoint that created
 //   them. HackerAI routes across providers between steps, so the visible
 //   assistant text remains in the prompt while provider-private blobs are
@@ -1256,6 +1104,11 @@ export const attachOpenRouterStreamErrorMetadata = (
 export const createOpenRouterPatchFetch =
   (fetchImplementation: typeof fetch = globalThis.fetch): typeof fetch =>
   async (url, init) => {
+    // Each actual request, including a PDF parser recovery, is tagged apart.
+    const sendTagged = withProviderCallTag(
+      OPENROUTER_CALL_TAG_HEADERS,
+      fetchImplementation,
+    );
     // Bind before any await: only the opted-in SDK call's own scope is visible.
     const wireAttempt = claimGrokBedrockWireAttempt();
     let nextInit: RequestInit = {
@@ -1268,11 +1121,8 @@ export const createOpenRouterPatchFetch =
     if (nextInit.body && typeof nextInit.body === "string") {
       try {
         const parsedBody = JSON.parse(nextInit.body) as unknown;
-        const kimiNormalized = normalizeOpenRouterRequestForKimi(parsedBody);
-        const kimiPatched = patchKimiReasoningToolCalls(kimiNormalized.body);
-        const reasoningPatched = sanitizeOpenRouterEncryptedReasoning(
-          kimiPatched.body,
-        );
+        const reasoningPatched =
+          sanitizeOpenRouterEncryptedReasoning(parsedBody);
         const xaiCompatible =
           makeOpenRouterToolChoiceCompatibleWithXaiReasoning(
             reasoningPatched.body,
@@ -1281,17 +1131,18 @@ export const createOpenRouterPatchFetch =
         const zdrRequired = requireOpenRouterZeroDataRetention(
           xaiCompatible.body,
         );
-        parsedRequestBody = zdrRequired.body;
+        parsedRequestBody = isRecord(zdrRequired.body)
+          ? routeFlashSnapshot(zdrRequired.body)
+          : zdrRequired.body;
         if (
-          kimiNormalized.changed ||
-          kimiPatched.changed ||
           reasoningPatched.changed ||
           xaiCompatible.changed ||
-          zdrRequired.changed
+          zdrRequired.changed ||
+          parsedRequestBody !== zdrRequired.body
         ) {
           nextInit = {
             ...nextInit,
-            body: JSON.stringify(zdrRequired.body),
+            body: JSON.stringify(parsedRequestBody),
           };
         }
       } catch {
@@ -1326,7 +1177,7 @@ export const createOpenRouterPatchFetch =
         guarded.bodyBytes,
       );
       return {
-        response: await fetchImplementation(url, guarded.init),
+        response: await sendTagged(url, guarded.init),
         shape,
         request: shape
           ? "described"
@@ -1348,14 +1199,24 @@ export const createOpenRouterPatchFetch =
 
     /** Only the selected attempt is observed and bound to the claimed call. */
     const wrapResponse = ({ response, request, shape }: Attempt) =>
-      attachOpenRouterStreamErrorMetadata(response, {
-        expectChatCompletion:
-          requestUrl.pathname.endsWith("/chat/completions") &&
-          isRecord(parsedRequestBody) &&
-          parsedRequestBody.stream === true,
-        signal: nextInit.signal,
-        ...grokBedrockWireHooks(wireAttempt, request, shape),
-      });
+      attachOpenRouterStreamErrorMetadata(
+        isRecord(parsedRequestBody) &&
+          parsedRequestBody.model === DEEPSEEK_1214_SLUG
+          ? withPrivateResponseHeader(
+              response,
+              FLASH_PRIMARY_HEADER,
+              DEEPSEEK_1214_SLUG,
+            )
+          : response,
+        {
+          expectChatCompletion:
+            requestUrl.pathname.endsWith("/chat/completions") &&
+            isRecord(parsedRequestBody) &&
+            parsedRequestBody.stream === true,
+          signal: nextInit.signal,
+          ...grokBedrockWireHooks(wireAttempt, request, shape),
+        },
+      );
 
     const initialResponse = await fetchWithinRequestLimit(
       nextInit,
@@ -1496,7 +1357,6 @@ const openrouterUs = createOpenRouter({
 
 type OpenRouterInstance = typeof openrouter;
 
-export const KIMI_K3_SLUG = "moonshotai/kimi-k3";
 export const GLM_5_3_SLUG = "z-ai/glm-5.3";
 export const GLM_5_3_FLASH_SLUG = "z-ai/glm-5.3-flash";
 export const GROK_4_5_SLUG = "x-ai/grok-4.5";
@@ -1513,19 +1373,48 @@ export const DEEPSEEK_V4_PRO_0813_SLUG = "deepseek/deepseek-v4-pro-0813";
 export const AMAZON_ERGO_1_SLUG = "amazon/ergo-1.0";
 export const ABUSE_REVIEW_MODEL_KEY = "abuse-review-model";
 
+export { DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING };
+
+/**
+ * Preferred OpenRouter endpoint order for Amazon Ergo 1.0 within the account's
+ * Allowed Providers. Prefers lower-cost, lower-TTFT ZDR endpoints first,
+ * Bedrock global over Bedrock US, and places Reka last due to higher cache-read
+ * pricing, while keeping `allow_fallbacks: true`.
+ */
+export const ERGO_1_PROVIDER_ROUTING: {
+  order: string[];
+  allow_fallbacks: true;
+} = {
+  order: [
+    "inference-net/mxfp4",
+    "morph/fp4",
+    "amazon-bedrock/global",
+    "amazon-bedrock/us",
+    "reka",
+  ],
+  allow_fallbacks: true,
+};
+
 export const getOpenRouterProviderRoutingForModel = (
   modelSlug: string,
   modelName?: string,
 ):
   | { sort: "latency"; data_collection: "deny" }
   | typeof AMAZON_BEDROCK_ONLY_ROUTING
+  | typeof DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING
+  | typeof ERGO_1_PROVIDER_ROUTING
   | undefined => {
-  // Max pins both Grok and Ergo to Amazon Bedrock.
-  if (
-    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
-    modelName === MAX_ERGO_MODEL_KEY
-  ) {
+  // Max pins Grok 4.6 to Amazon Bedrock. DeepSeek V4.1 Flash and Ergo 1.0
+  // prefer cheaper, fast ZDR endpoints in order with fallbacks enabled; the
+  // shared transport keeps every request zero-data-retention.
+  if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) {
     return AMAZON_BEDROCK_ONLY_ROUTING;
+  }
+  if (isDeepSeek1017RouteServedModelId(modelSlug)) {
+    return DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING;
+  }
+  if (modelSlug === ERGO_1_SLUG || modelSlug === ERGO_1_CANONICAL_SLUG) {
+    return ERGO_1_PROVIDER_ROUTING;
   }
   if (modelSlug === GLM_5_3_FLASH_SLUG) {
     return { sort: "latency", data_collection: "deny" };
@@ -1546,7 +1435,7 @@ const buildProviderMap = (
     [DEEPSEEK_1017_MODEL_KEY]: or(DEEPSEEK_1017_SLUG),
     "ask-model-free": or(freeAskModelSlug),
     "ask-model-free-glm": or(GLM_5_3_FLASH_SLUG),
-    "ask-model-free-deepseek-v41": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
+    "ask-model-free-deepseek-v41": or(DEEPSEEK_1214_SLUG),
     "agent-model-free": or(freeAgentModelSlug),
     "model-grok-4.6": or(GROK_4_6_SLUG),
     // Separate internal keys use the same Grok 4.5 provider model while
@@ -1560,8 +1449,7 @@ const buildProviderMap = (
     "model-glm-5.3-flash-agent": or(GLM_5_3_FLASH_SLUG),
     "model-deepseek-v4-flash-vision": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-deepseek-v4-flash-vision-pro": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
-    "model-kimi-k3": or(KIMI_K3_SLUG),
-    // Text-only Max experiment arm; Bedrock routing is keyed by this name.
+    // Text-only Max model and paid recovery; any ZDR provider serves it.
     [MAX_ERGO_MODEL_KEY]: or(ERGO_1_SLUG),
     "fallback-agent-model": or(GROK_4_6_SLUG),
     "fallback-ask-model": or(GROK_4_6_SLUG),
@@ -1599,6 +1487,7 @@ export const modelCutoffDates: Partial<Record<ModelName, string>> &
   "model-glm-5.3-flash": "August 2026",
   "model-glm-5.3-flash-pro": "August 2026",
   "model-glm-5.3-flash-agent": "August 2026",
+  [DEEPSEEK_1017_MODEL_KEY]: "August 2026",
   "model-deepseek-v4-flash-vision": "August 2026",
   "model-deepseek-v4-flash-vision-pro": "August 2026",
   "fallback-agent-model": "August 2026",
@@ -1609,7 +1498,7 @@ export const modelCutoffDates: Partial<Record<ModelName, string>> &
 
 export const modelDisplayNames: Record<ModelName, string> &
   Record<string, string> = {
-  [INFERENCE_CYBER_MODEL_KEY]: "Inference DeepSeek V4.1 Flash 1017 Cyber",
+  [INFERENCE_CYBER_MODEL_KEY]: "Inference DeepSeek V4.1 Flash 1214 Cyber",
   "ask-model-free": "Auto, an intelligent model router built by HackerAI",
   "ask-model-free-glm": "Auto, an intelligent model router built by HackerAI",
   "ask-model-free-deepseek-v41":
@@ -1626,9 +1515,8 @@ export const modelDisplayNames: Record<ModelName, string> &
   "model-glm-5.3-flash-agent": "Z.ai GLM 5.3 Flash",
   "model-deepseek-v4-flash-vision": "DeepSeek V4.1 Flash",
   "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash",
-  [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash 1017",
+  [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash",
   [MAX_ERGO_MODEL_KEY]: "Amazon Ergo",
-  "model-kimi-k3": "Moonshot Kimi K3",
   "fallback-agent-model": "Auto, an intelligent model router built by HackerAI",
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",
   "title-generator-model": "GLM 5.3 Flash",
@@ -1671,13 +1559,6 @@ export function isDeepSeekModel(modelName: string): boolean {
   );
 }
 
-export function isKimiModel(modelName: string): boolean {
-  const normalized = modelName.toLowerCase();
-  return (
-    normalized === "model-kimi-k3" || normalized.includes("moonshotai/kimi")
-  );
-}
-
 function isGrokModel(modelName: string): boolean {
   const normalized = modelName.toLowerCase();
   return (
@@ -1701,12 +1582,12 @@ export function supportsMultimodalToolResults(modelName?: string): boolean {
   return (
     isByomBillingModel(normalized) ||
     normalized === DEEPSEEK_1017_MODEL_KEY ||
-    normalized === DEEPSEEK_1017_SLUG ||
-    normalized === DEEPSEEK_1017_CANONICAL_SLUG ||
+    isDeepSeek1017RouteServedModelId(normalized) ||
     normalized === "model-glm-5.3-flash" ||
     normalized === "ask-model-free-glm" ||
     normalized === "ask-model-free" ||
     normalized === "ask-model-free-deepseek-v41" ||
+    normalized === "agent-model-free" ||
     normalized === "model-glm-5.3-flash-pro" ||
     normalized === "model-glm-5.3-flash-agent" ||
     normalized === "model-deepseek-v4-flash-vision" ||
@@ -1715,7 +1596,6 @@ export function supportsMultimodalToolResults(modelName?: string): boolean {
     normalized.includes("deepseek-v4-flash-vision") ||
     normalized === "deepseek/deepseek-v4.1-flash" ||
     normalized === "deepseek/deepseek-v4.1-flash-20260910" ||
-    isKimiModel(normalized) ||
     isGrokModel(normalized) ||
     isAnthropicModel(normalized) ||
     normalized.includes("anthropic/") ||
@@ -1742,7 +1622,7 @@ export function resolveAgentTierToProviderKey(
   switch (tier) {
     case "auto":
       return null;
-    case "hackerai-standard":
+    case "hackerai-fast":
       return DEEPSEEK_1017_MODEL_KEY;
     case "hackerai-pro":
       return DEEPSEEK_1017_MODEL_KEY;

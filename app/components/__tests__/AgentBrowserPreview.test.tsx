@@ -3,11 +3,33 @@ import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { AgentBrowserPreview } from "../AgentBrowserPreview";
 import { normalizeBrowserInputBatch } from "@/lib/ai/browser-handoff/input";
+import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+  startSavedLoginReauth,
+  type SavedLoginSummary,
+} from "@/app/hooks/useSavedLogins";
+import {
+  __resetVisualActivityForTests,
+  __setDesktopWindowVisibleForTests,
+} from "@/lib/utils/visual-activity";
 
 let mockSession: Record<string, unknown> | null;
 jest.mock("convex/react", () => ({ useQuery: () => mockSession }));
 jest.mock("@/convex/_generated/api", () => ({
-  api: { browserHandoffs: { getForUser: "getForUser" } },
+  api: {
+    browserHandoffs: { getForUser: "getForUser" },
+    chats: { getChatByIdFromClient: "getChatByIdFromClient" },
+  },
+}));
+let mockSavedLoginsEnabled = false;
+jest.mock("@/app/hooks/useSavedLogins", () => ({
+  ...jest.requireActual("@/app/hooks/useSavedLogins"),
+  useSavedLoginsEnabled: () => mockSavedLoginsEnabled,
+  useSavedLoginsList: () => undefined,
+}));
+jest.mock("@/lib/analytics/client", () => ({
+  captureAuthenticatedEvent: jest.fn(),
 }));
 
 const frame = {
@@ -50,6 +72,7 @@ async function takeControl() {
 
 beforeEach(() => {
   jest.useFakeTimers();
+  mockSavedLoginsEnabled = false;
   sessionStorage.clear();
   mockSession = { sessionId: "session-a", state: "agent" };
   actions = [];
@@ -1230,7 +1253,9 @@ it.each(["changed", "unchanged", "failed", "transient"])(
         key: "x",
       });
     });
-    // The stream stays connected but never produces an image after the action.
+    // The stream stays connected but never produces an image after the action
+    // (e.g. a quiet page or stalled CDP screencast). Watchdog ?fresh=1 probes
+    // must still verify freshness instead of trusting heartbeats alone.
     for (let second = 0; second < 30; second++) {
       await act(async () => {
         stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
@@ -1291,6 +1316,84 @@ it.each(["changed", "unchanged", "failed", "transient"])(
     }
   },
 );
+
+it("uses conditional If-None-Match/ifFrameHash 304 probes on a quiet heartbeat-only relay", async () => {
+  const hash = "b".repeat(64);
+  const etag = '"aaaa1111bbbb2222cccc3333dddd4444"';
+  handleAction = async (body) =>
+    response(
+      body.action === "take"
+        ? { grant: "grant-a", frame, relayUrl: "https://relay.example" }
+        : { frame },
+    );
+  const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const freshProbes: Array<{
+    ifFrameHash: string | null;
+    ifNoneMatch: string | null;
+  }> = [];
+  global.fetch = jest.fn(async (url, options) => {
+    if (url === "https://relay.example/frames")
+      return {
+        ok: true,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            options.signal.addEventListener("abort", () => controller.close());
+          },
+        }),
+      };
+    if (url === "https://relay.example/input") return response({ ok: true });
+    if (isFreshCapture(url)) {
+      const parsed = captureUrl(url);
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      freshProbes.push({
+        ifFrameHash: parsed.searchParams.get("ifFrameHash"),
+        ifNoneMatch: headers.get("if-none-match"),
+      });
+      if (freshProbes.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etag }),
+          json: async () => ({
+            state: "human",
+            frame,
+            frameHash: hash,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      return {
+        ok: false,
+        status: 304,
+        headers: new Headers({ ETag: etag }),
+        json: async () => {
+          throw new Error("304 has no body");
+        },
+      } as Response;
+    }
+    return defaultFetch(url, options);
+  });
+  await mount();
+  await takeControl();
+  for (let second = 0; second < 15; second++) {
+    await act(async () => {
+      stream.enqueue(new TextEncoder().encode('data: {"type":"ready"}\n\n'));
+      await jest.advanceTimersByTimeAsync(1000);
+    });
+  }
+  expect(freshProbes.length).toBeGreaterThanOrEqual(3);
+  expect(freshProbes[1]).toEqual({ ifFrameHash: hash, ifNoneMatch: etag });
+  expect(freshProbes[2]).toEqual({ ifFrameHash: hash, ifNoneMatch: etag });
+  expect(
+    screen.queryByText(/Browser preview disconnected/),
+  ).not.toBeInTheDocument();
+  expect(screen.getByAltText("Current Agent browser viewport")).toHaveAttribute(
+    "src",
+    frame.image,
+  );
+});
 
 it("does not overwrite a newer streamed image with a delayed refresh", async () => {
   handleAction = async (body) =>
@@ -3373,5 +3476,958 @@ describe("capture GET activation diagnostics", () => {
       await jest.advanceTimersByTimeAsync(1600);
     });
     expect(urls.map(activation)).toEqual(["1", "64"]);
+  });
+});
+
+describe("saving the login on exit", () => {
+  async function exitWithSave(fields: Record<string, string>) {
+    mockSavedLoginsEnabled = true;
+    render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    for (const [label, value] of Object.entries(fields))
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+  }
+
+  it("sends the login details with the resume", async () => {
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test/dashboard",
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-a",
+      saveLogin: {
+        name: "Staging admin",
+        accountRole: "admin",
+        origins: ["https://staging.example.test"],
+        scope: "personal",
+      },
+    });
+  });
+
+  it("asks for missing details before leaving the browser", async () => {
+    await exitWithSave({ "Account role": "admin", Sites: "staging.test" });
+    expect(actions.some((body) => body.action === "resume")).toBe(false);
+    expect(screen.getByRole("alert")).toHaveTextContent("Name the login");
+    expect(
+      screen.getByRole("button", { name: "Send and continue" }),
+    ).toBeEnabled();
+  });
+
+  it("keeps control when the server refuses only the save", async () => {
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response(
+            {
+              error: "Saved logins are not available",
+              saveLoginRejected: true,
+            },
+            false,
+            403,
+          )
+        : response(
+            body.action === "take" ? { grant: "grant-a", frame } : { frame },
+          );
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Saved logins are not available",
+    );
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    handleAction = async () => response({ state: "agent", frame });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-a",
+    });
+    expect(actions.at(-1)).not.toHaveProperty("saveLogin");
+  });
+
+  it("shows the outcome of the last save", async () => {
+    mockSession = {
+      sessionId: "session-a",
+      state: "agent",
+      loginSave: { status: "failed", code: "duplicate_name" },
+    };
+    await mount();
+    expect(screen.getByText(/already uses that name/)).toBeVisible();
+  });
+
+  it("sends replaceSavedLoginId and clears reauth only on save success, keeping it retryable after failed saves", async () => {
+    mockSavedLoginsEnabled = true;
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+        identity_marker: "Welcome",
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
+    try {
+      const view = render(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      await act(async () => {});
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).toBeChecked();
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-a",
+        saveLogin: {
+          name: "Staging admin",
+          accountRole: "admin",
+          origins: ["https://staging.example.test"],
+          checkPath: "/secure",
+          identityMarker: "Welcome",
+          scope: "personal",
+          replaceSavedLoginId: "saved_logins:1",
+        },
+      });
+      // Resume only enqueued the save; reauth stays set until the worker saves.
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      // A transient save failure keeps reauth alive so the user can retry.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "unavailable" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      // Once the worker reports saved, reauth clears.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("clears reauth and explains when the target login was deleted before the worker wrote", async () => {
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
+    try {
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "not_found" },
+      };
+      await mount();
+      expect(screen.getByText(/that saved login was deleted/)).toBeVisible();
+      expect(screen.queryByText(/Please try again/)).toBeNull();
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("does not clear a pending or other-chat Sign in again target from an unrelated chat preview", async () => {
+    const target: SavedLoginSummary = {
+      _id: "saved_logins:1" as SavedLoginSummary["_id"],
+      scope: "personal",
+      name: "Staging admin",
+      account_role: "admin",
+      origins: ["https://staging.example.test"],
+      status: "logged_out",
+      cookie_count: 1,
+      storage_origin_count: 0,
+      state_bytes: 100,
+      created_at: 1,
+      updated_at: 1,
+    };
+    try {
+      // Unbound pending target must survive another chat's old saved and not_found previews.
+      startSavedLoginReauth(target);
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      const view = render(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "failed", code: "not_found" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+      view.unmount();
+
+      // Bound target must also survive another chat's saved preview.
+      startSavedLoginReauth(target, "chat-reauth");
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      render(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.chatId).toBe("chat-reauth");
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("keeps control on mid-run flag flip 409 not_taken and lets the user continue without saving", async () => {
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response(
+            {
+              error:
+                "This Agent run cannot save logins. Save it during a new run.",
+              saveLoginRejected: true,
+            },
+            false,
+            409,
+          )
+        : response(
+            body.action === "take" ? { grant: "grant-a", frame } : { frame },
+          );
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This Agent run cannot save logins. Save it during a new run.",
+    );
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    // Explicit save rejection clears the persisted :request retry key while
+    // keeping the user's note, so reopening the sidebar does not restore retry
+    // and the subsequent resume uses a fresh requestId.
+    const rejectedRequestId = actions.at(-1)?.requestId;
+    expect(rejectedRequestId).toEqual(expect.any(String));
+    expect(
+      sessionStorage.getItem(
+        "hackerai:browser-handoff-note:chat:parent:session-a:request",
+      ),
+    ).toBeNull();
+    handleAction = async () => response({ state: "agent", frame });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).not.toHaveProperty("saveLogin");
+    expect(actions.at(-1)?.requestId).not.toBe(rejectedRequestId);
+  });
+
+  it("keeps a Sign in again prefill with the browser session that first used it, across retries and remounts", async () => {
+    mockSavedLoginsEnabled = true;
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+        identity_marker: "Welcome",
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
+    const viewer = () => (
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />
+    );
+    const openExit = async () => {
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      await act(async () => {});
+    };
+    const saveBox = () =>
+      screen.getByRole("checkbox", { name: /Save this login/ });
+    try {
+      const first = render(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).toBeChecked();
+      expect(screen.getByLabelText("Name")).toHaveValue("Staging admin");
+      expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+      expect(actions.at(-1)?.saveLogin).toMatchObject({
+        replaceSavedLoginId: "saved_logins:1",
+      });
+
+      // Same-session retry after a failed save, from a remounted viewer.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "unavailable" },
+      };
+      first.unmount();
+      const retry = render(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).toBeChecked();
+      expect(screen.getByLabelText("Name")).toHaveValue("Staging admin");
+
+      // A later browser session in the same chat starts fresh without anyone
+      // clearing the shared Sign in again target first.
+      mockSession = { sessionId: "session-b", state: "agent" };
+      retry.rerender(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).not.toBeChecked();
+
+      // Remounting the viewer in session B must not bring the old target back.
+      retry.unmount();
+      const later = render(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).not.toBeChecked();
+
+      fireEvent.click(saveBox());
+      expect(screen.getByLabelText("Name")).toHaveValue("");
+      expect(screen.getByLabelText("Account role")).toHaveValue("");
+      expect(screen.getByLabelText("Sites")).toHaveValue("");
+
+      fireEvent.change(screen.getByLabelText("Name"), {
+        target: { value: "Fresh login" },
+      });
+      fireEvent.change(screen.getByLabelText("Account role"), {
+        target: { value: "member" },
+      });
+      fireEvent.change(screen.getByLabelText("Sites"), {
+        target: { value: "https://fresh.example.test" },
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-a",
+        saveLogin: {
+          name: "Fresh login",
+          accountRole: "member",
+          origins: ["https://fresh.example.test"],
+          scope: "personal",
+        },
+      });
+      expect(actions.at(-1)?.saveLogin).not.toHaveProperty(
+        "replaceSavedLoginId",
+      );
+
+      // Session B's own save outcomes cannot clear session A's target.
+      for (const loginSave of [
+        { status: "saved" },
+        { status: "failed", code: "not_found" },
+      ]) {
+        mockSession = { sessionId: "session-b", state: "agent", loginSave };
+        later.rerender(viewer());
+        await act(async () => {});
+        expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+      }
+      later.unmount();
+
+      // Session A's completed save still clears it.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      render(viewer());
+      await act(async () => {});
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+});
+
+describe("wire-byte polling optimizations", () => {
+  let hiddenValue = false;
+  const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+
+  beforeEach(() => {
+    hiddenValue = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => hiddenValue,
+    });
+  });
+
+  afterEach(() => {
+    if (originalHidden) {
+      Object.defineProperty(document, "hidden", originalHidden);
+    } else {
+      delete (document as unknown as Record<string, unknown>).hidden;
+    }
+  });
+
+  it("pauses polling while document.hidden is true and immediately refreshes once when visible again", async () => {
+    const updated = { ...frame, image: "data:image/png;base64,after-return" };
+    let pollCount = 0;
+    global.fetch = jest.fn(async (_url, options) => {
+      if (options?.body) return response({ ok: true });
+      pollCount++;
+      return response({ frame: pollCount === 1 ? frame : updated });
+    });
+
+    await mount();
+    expect(pollCount).toBe(1);
+
+    // Hide the tab: polling must completely stop across 30 seconds.
+    hiddenValue = true;
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(30_000);
+    });
+    expect(pollCount).toBe(1);
+
+    // Return to the tab: immediately triggers one refresh without waiting for the interval.
+    hiddenValue = false;
+    await act(async () => {
+      fireEvent(document, new Event("visibilitychange"));
+    });
+    expect(pollCount).toBe(2);
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", updated.image);
+  });
+
+  it("passes ifFrameHash and If-None-Match on polls and retains the frame across 304 and frameUnchanged responses", async () => {
+    const hash = "a".repeat(64);
+    const etag = '"11112222333344445555666677778888"';
+    const nextEtag = '"88887777666655554444333322221111"';
+    const seenRequests: Array<{ url: URL; ifNoneMatch: string | null }> = [];
+    let call = 0;
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const parsed = captureUrl(url);
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      seenRequests.push({
+        url: parsed,
+        ifNoneMatch: headers.get("if-none-match"),
+      });
+      call++;
+      if (call === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etag }),
+          json: async () => ({
+            state: "agent",
+            frame,
+            frameHash: hash,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      if (call === 2) {
+        // Non-fresh poll: 304 Not Modified (empty body, never calls json()).
+        return {
+          ok: false,
+          status: 304,
+          headers: new Headers({ ETag: etag }),
+          json: async () => {
+            throw new Error("304 has no body");
+          },
+        } as Response;
+      }
+      if (call === 3) {
+        // Non-fresh poll: frameUnchanged: true without image (e.g. metadata/state changed).
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: nextEtag }),
+          json: async () => ({
+            state: "waiting",
+            frame: {
+              width: frame.width,
+              height: frame.height,
+              capturedAt: Date.now(),
+              browserSessionName: frame.browserSessionName,
+            },
+            frameHash: hash,
+            frameUnchanged: true,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      // Fresh authoritative polls return 304 Not Modified and must renew image freshness past 10s.
+      return {
+        ok: false,
+        status: 304,
+        headers: new Headers({ ETag: nextEtag }),
+        json: async () => {
+          throw new Error("304 has no body");
+        },
+      } as Response;
+    });
+
+    await mount();
+    expect(seenRequests[0].url.searchParams.get("ifFrameHash")).toBeNull();
+    expect(seenRequests[0].ifNoneMatch).toBeNull();
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", frame.image);
+
+    // Advance past FRAME_STALE_MS (10s) with 304 + frameUnchanged responses:
+    // the rendered image stays intact and authoritative fresh=1 304s keep the preview live.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(12_000);
+    });
+
+    expect(seenRequests.length).toBeGreaterThanOrEqual(4);
+    expect(seenRequests[1].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[1].ifNoneMatch).toBe(etag);
+    expect(seenRequests[2].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[2].ifNoneMatch).toBe(etag);
+    expect(seenRequests[3].url.searchParams.get("ifFrameHash")).toBe(hash);
+    expect(seenRequests[3].ifNoneMatch).toBe(nextEtag);
+    expect(
+      screen.getByAltText("Current Agent browser viewport"),
+    ).toHaveAttribute("src", frame.image);
+    expect(
+      screen.queryByText(/Browser preview disconnected/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps separate validators for cached ordinary GETs and authoritative fresh GETs across sessions with identical pixels", async () => {
+    const blankImage = "data:image/png;base64,identical-blank";
+    const sessionAFrame = {
+      ...frame,
+      image: blankImage,
+      browserSessionName: "session-a",
+    };
+    const sessionBFrame = {
+      ...frame,
+      image: blankImage,
+      browserSessionName: "session-b",
+    };
+    const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
+    const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
+    const hashA = "a".repeat(64);
+    const hashB = "b".repeat(64);
+    const seenOrdinaryIfNoneMatch: Array<string | null> = [];
+    const seenFreshIfNoneMatch: Array<string | null> = [];
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      const ifNoneMatch = headers.get("if-none-match");
+      if (isFreshCapture(url)) {
+        seenFreshIfNoneMatch.push(ifNoneMatch);
+        // Authoritative fresh screenshot returns session-b (etagB).
+        if (ifNoneMatch === etagB) {
+          return {
+            ok: false,
+            status: 304,
+            headers: new Headers({ ETag: etagB }),
+            json: async () => {
+              throw new Error("304 has no body");
+            },
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ ETag: etagB }),
+          json: async () => ({
+            state: "agent",
+            frame: sessionBFrame,
+            frameHash: hashB,
+            now: Date.now(),
+          }),
+        } as Response;
+      }
+      seenOrdinaryIfNoneMatch.push(ifNoneMatch);
+      // Ordinary cached GETs replay session-a (etagA). Once ordinary GET sends
+      // etagA, the server returns 304 (0 B) instead of re-sending cached bytes.
+      if (ifNoneMatch === etagA) {
+        return {
+          ok: false,
+          status: 304,
+          headers: new Headers({ ETag: etagA }),
+          json: async () => {
+            throw new Error("304 has no body");
+          },
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: etagA }),
+        json: async () => ({
+          state: "agent",
+          frame: sessionAFrame,
+          frameHash: hashA,
+          now: Date.now(),
+        }),
+      } as Response;
+    });
+
+    await mount();
+    // Advance past two 4s fresh polls (t=4s sets session-b + etagB, t=8s revalidates
+    // with etagB) with ordinary cached polls in between revalidating with etagA.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(9_500);
+    });
+
+    expect(seenFreshIfNoneMatch.length).toBeGreaterThanOrEqual(2);
+    expect(seenOrdinaryIfNoneMatch.length).toBeGreaterThanOrEqual(4);
+    // Subsequent authoritative fresh polls must send etagB (never clobbered by etagA).
+    expect(seenFreshIfNoneMatch.at(-1)).toBe(etagB);
+    // Ordinary cached polls after fresh takeover keep sending etagA so cached replays hit 304.
+    expect(seenOrdinaryIfNoneMatch.slice(-2)).toEqual([etagA, etagA]);
+  });
+
+  it("does not clobber fresh validators from a metadata-only frameUnchanged replay of the previous session, and resets fresh validators when a new ordinary frame arrives", async () => {
+    const blankImage = "data:image/png;base64,identical-blank";
+    const updatedImage = "data:image/png;base64,new-ordinary-frame";
+    const etagA = '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"';
+    const etagB = '"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"';
+    const etagC = '"cccccccccccccccccccccccccccccccc"';
+    const hashA = "a".repeat(64);
+    const hashB = "b".repeat(64);
+    const hashC = "c".repeat(64);
+    const seenOrdinary: Array<{
+      ifFrameHash: string | null;
+      ifNoneMatch: string | null;
+    }> = [];
+    const seenFresh: Array<{
+      ifFrameHash: string | null;
+      ifNoneMatch: string | null;
+    }> = [];
+    let nonFreshCalls = 0;
+    let switchOrdinaryToC = false;
+    const ok = (etag: string, body: Record<string, unknown>) =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: etag }),
+        json: async () => ({ state: "agent", now: Date.now(), ...body }),
+      }) as Response;
+
+    global.fetch = jest.fn(async (url, options) => {
+      if (options?.body) return response({ ok: true });
+      const headers = new Headers(options?.headers as HeadersInit | undefined);
+      const entry = {
+        ifFrameHash: captureUrl(url).searchParams.get("ifFrameHash"),
+        ifNoneMatch: headers.get("if-none-match"),
+      };
+      if (isFreshCapture(url)) {
+        seenFresh.push(entry);
+        return ok(etagB, {
+          frame: {
+            ...frame,
+            image: blankImage,
+            browserSessionName: "session-b",
+          },
+          frameHash: hashB,
+        });
+      }
+      seenOrdinary.push(entry);
+      nonFreshCalls++;
+      if (switchOrdinaryToC) {
+        return ok(etagC, {
+          frame: {
+            ...frame,
+            image: updatedImage,
+            browserSessionName: "session-b",
+          },
+          frameHash: hashC,
+        });
+      }
+      // Ordinary GET A displays session-a once; later ordinary GETs replay it
+      // as metadata-only frameUnchanged responses carrying A's validators.
+      if (nonFreshCalls === 1)
+        return ok(etagA, {
+          frame: {
+            ...frame,
+            image: blankImage,
+            browserSessionName: "session-a",
+          },
+          frameHash: hashA,
+        });
+      return ok(etagA, {
+        frame: {
+          width: frame.width,
+          height: frame.height,
+          capturedAt: Date.now(),
+          browserSessionName: "session-a",
+        },
+        frameHash: hashA,
+        frameUnchanged: true,
+      });
+    });
+
+    await mount();
+    // Fresh GET B at 4s displays session-b, ordinary GET A replays as frameUnchanged,
+    // and the next Fresh GET at 8s must still send B's validators.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(9_000);
+    });
+
+    expect(seenFresh.length).toBeGreaterThanOrEqual(2);
+    expect(seenFresh.at(-1)).toEqual({
+      ifFrameHash: hashB,
+      ifNoneMatch: etagB,
+    });
+    expect(seenOrdinary.at(-1)).toEqual({
+      ifFrameHash: hashA,
+      ifNoneMatch: etagA,
+    });
+
+    // Now a genuinely new ordinary frame C arrives: displayed frame updates to C
+    // and fresh validators must reset (using C, never stale B).
+    switchOrdinaryToC = true;
+    const freshCountBeforeC = seenFresh.length;
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(6_000);
+    });
+    expect(seenFresh.length).toBeGreaterThan(freshCountBeforeC);
+    expect(seenFresh.at(-1)).toEqual({
+      ifFrameHash: hashC,
+      ifNoneMatch: etagC,
+    });
+  });
+
+  it("arms zero timers when mounted without an active session", () => {
+    mockSession = null;
+    render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested={false}
+      />,
+    );
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("pauses passive polling when the native Desktop window is occluded and resumes when visible", async () => {
+    const updated = { ...frame, image: "data:image/png;base64,after-desktop" };
+    let pollCount = 0;
+    global.fetch = jest.fn(async (_url, options) => {
+      if (options?.body) return response({ ok: true });
+      pollCount++;
+      return response({ frame: pollCount === 1 ? frame : updated });
+    });
+
+    try {
+      await mount();
+      expect(pollCount).toBe(1);
+
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(20_000);
+      });
+      expect(pollCount).toBe(1);
+
+      await act(async () => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+      expect(pollCount).toBe(2);
+      expect(
+        screen.getByAltText("Current Agent browser viewport"),
+      ).toHaveAttribute("src", updated.image);
+    } finally {
+      __resetVisualActivityForTests();
+    }
+  });
+
+  it("pauses readBrowserRelay while hidden without losing the takeover grant and reconnects when visible", async () => {
+    handleAction = async (body) =>
+      response(
+        body.action === "take"
+          ? { grant: "grant-a", frame, relayUrl: "https://relay.example" }
+          : { state: "human", leaseValidForMs: 20_000, frame },
+      );
+    const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
+    const relaySignals: AbortSignal[] = [];
+    global.fetch = jest.fn(async (url, options) => {
+      if (url === "https://relay.example/frames") {
+        relaySignals.push(options?.signal as AbortSignal);
+        return {
+          ok: true,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              options?.signal?.addEventListener("abort", () =>
+                controller.close(),
+              );
+            },
+          }),
+        } as Response;
+      }
+      return defaultFetch(url, options);
+    });
+
+    try {
+      await mount();
+      await takeControl();
+      expect(relaySignals).toHaveLength(1);
+      expect(relaySignals[0].aborted).toBe(false);
+
+      // Hide window: SSE relay stream aborts cleanly without dropping takeover control.
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      expect(relaySignals[0].aborted).toBe(true);
+      expect(
+        screen.queryByText(/Browser preview disconnected/),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Exit takeover" }),
+      ).toBeEnabled();
+
+      // Takeover lease heartbeat stays active while hidden so user control is preserved.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(2_000);
+      });
+      expect(actions.some((body) => body.action === "heartbeat")).toBe(true);
+      expect(actions.some((body) => body.action === "release")).toBe(false);
+
+      // Returning visible reconnects the relay SSE stream cleanly.
+      await act(async () => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+      expect(relaySignals).toHaveLength(2);
+      expect(relaySignals[1].aborted).toBe(false);
+    } finally {
+      __resetVisualActivityForTests();
+    }
   });
 });

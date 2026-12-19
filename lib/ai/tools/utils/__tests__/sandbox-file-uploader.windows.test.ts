@@ -186,6 +186,10 @@ windowsDescribe("Windows generated-file metadata command", () => {
       expect(adapter.commands.run).toHaveBeenCalledWith(
         "echo $BASH_VERSION",
         expect.anything(),
+        undefined,
+        "sandbox_setup",
+        "shell_detection",
+        "shell_context",
       );
     },
   );

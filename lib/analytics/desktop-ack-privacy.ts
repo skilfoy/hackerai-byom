@@ -33,6 +33,7 @@ import {
   readDesktopInvocationSpawnHintDiagnostic,
   readDesktopInvocationUnknownDiagnostic,
   readDesktopStreamFenceDiagnostic,
+  readDesktopStreamFenceProcessErrorSourceDiagnostic,
   readDesktopStreamFenceRendererCancelDiagnostic,
   readDesktopStreamFenceWindowsLeaderWaitDiagnostic,
 } from "./desktop-invocation-rejection-diagnostics";
@@ -140,6 +141,7 @@ const SUMMARY_PROPERTIES = new Set([
   "incompleteCount",
   "terminalErrorCount",
   "nonzeroExitCount",
+  "slowCount",
   "retryEvidenceCount",
   "retryEvidenceAcknowledgedCount",
   "bufferLimitCount",
@@ -329,7 +331,7 @@ export function sanitizeDesktopAckEvent<
     const nativeAuthorizationConnector = nativeAuthorizationDiagnostic
       ? readNativeAuthorizationConnector(
           event.properties,
-          nativeAuthorizationDiagnostic.native_platform,
+          nativeAuthorizationDiagnostic,
         )
       : null;
     // The response group is validated on its own, as the same kind of data
@@ -416,6 +418,12 @@ export function sanitizeDesktopAckEvent<
       event.properties,
       streamFence,
     );
+    const processErrorSource =
+      readDesktopStreamFenceProcessErrorSourceDiagnostic(
+        event.properties,
+        streamFence,
+        acknowledgement?.value === true,
+      );
     const properties = event.properties;
     event.properties = Object.fromEntries(
       Object.keys(properties)
@@ -505,6 +513,7 @@ export function sanitizeDesktopAckEvent<
     if (streamFenceRendererCancel)
       Object.assign(event.properties, streamFenceRendererCancel);
     if (windowsLeaderWait) Object.assign(event.properties, windowsLeaderWait);
+    if (processErrorSource) Object.assign(event.properties, processErrorSource);
   }
   delete event.$set;
   delete event.$set_once;

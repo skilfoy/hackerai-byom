@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState, type FC } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useState, type FC, type MouseEvent } from "react";
+import { usePathname } from "next/navigation";
 import { useFindingReports } from "@/app/hooks/useFindingReports";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,9 +21,8 @@ import {
 } from "@/components/ui/tooltip";
 import { HackerAISVG } from "@/components/icons/hackerai-svg";
 import { useGlobalState } from "../contexts/GlobalState";
-import { useIsMobile } from "@/hooks/use-mobile";
-import { useChats } from "../hooks/useChats";
 import { useStartNewChat } from "../hooks/useStartNewChat";
+import { NEW_CHAT_OPTIMISTIC_ID } from "./chat-route";
 import { MessageSearchDialog } from "./MessageSearchDialog";
 import { useShortcutPlatform } from "@/hooks/use-shortcut-platform";
 import {
@@ -91,10 +90,8 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
   toggleSidebar,
 }) => {
   const startNewChat = useStartNewChat();
-  const isMobile = useIsMobile();
-  const router = useRouter();
   const pathname = usePathname();
-  const { setChatSidebarOpen, closeSidebar, subscription, isCheckingProPlan } =
+  const { closeSidebar, setOptimisticChatId, subscription, isCheckingProPlan } =
     useGlobalState();
 
   const { data: reportSchedules } = useFindingReports();
@@ -102,10 +99,6 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
 
   // Search dialog state
   const [isSearchOpen, setIsSearchOpen] = useState(false);
-
-  // Fetch chats when search dialog is opened to ensure data is available
-  // This handles the case where user opens search without opening sidebar first
-  useChats(isSearchOpen);
 
   const isMac = useShortcutPlatform();
   const searchShortcutLabel = formatShortcut("search", isMac);
@@ -144,10 +137,18 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
     setIsSearchOpen(true);
   };
 
-  const handleFindingsOpen = () => {
-    closeSidebar();
-    if (isMobile) setChatSidebarOpen(false);
-    router.push("/findings");
+  const handleSectionNavigate = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    closeSidebar({ preserveForChat: true });
+    if (isMobileOverlay) handleCloseSidebar();
   };
 
   const handleSearchClose = () => {
@@ -220,46 +221,59 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
               </Tooltip>
             </div>
 
-            <div className="p-1">
-              <Button
-                variant="ghost"
-                size="sm"
-                className={`h-8 w-8 p-0 hover:bg-sidebar-accent/50 ${
-                  pathname === "/findings" ? "bg-sidebar-accent" : ""
-                }`}
-                onClick={handleFindingsOpen}
-                aria-label="Open findings"
-                aria-current={pathname === "/findings" ? "page" : undefined}
-              >
-                <ShieldAlert className="w-4 h-4" />
-              </Button>
-            </div>
-            {showSchedules && (
+            <div>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
                     asChild
                     variant="ghost"
-                    size="icon"
-                    className={
-                      pathname === "/schedules"
-                        ? "bg-sidebar-accent"
-                        : undefined
-                    }
+                    size="sm"
+                    className={`size-9 p-0 hover:bg-sidebar-accent/50 ${
+                      pathname === "/findings" ? "bg-sidebar-accent" : ""
+                    }`}
                   >
                     <Link
-                      href="/schedules"
-                      aria-label="Schedules"
+                      href="/findings"
+                      onClick={handleSectionNavigate}
+                      aria-label="Open findings"
                       aria-current={
-                        pathname === "/schedules" ? "page" : undefined
+                        pathname === "/findings" ? "page" : undefined
                       }
                     >
-                      <CalendarClock />
+                      <ShieldAlert className="size-[18px]" />
                     </Link>
                   </Button>
                 </TooltipTrigger>
-                <SidebarActionTooltip label="Schedules" side="right" />
+                <SidebarActionTooltip label="Findings" side="right" />
               </Tooltip>
+            </div>
+            {showSchedules && (
+              <div>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      asChild
+                      variant="ghost"
+                      size="sm"
+                      className={`size-9 p-0 hover:bg-sidebar-accent/50 ${
+                        pathname === "/schedules" ? "bg-sidebar-accent" : ""
+                      }`}
+                    >
+                      <Link
+                        href="/schedules"
+                        onClick={handleSectionNavigate}
+                        aria-label="Schedules"
+                        aria-current={
+                          pathname === "/schedules" ? "page" : undefined
+                        }
+                      >
+                        <CalendarClock className="size-[18px]" />
+                      </Link>
+                    </Button>
+                  </TooltipTrigger>
+                  <SidebarActionTooltip label="Schedules" side="right" />
+                </Tooltip>
+              </div>
             )}
           </div>
         </div>
@@ -284,7 +298,14 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
         <Link
           href="/"
           data-testid="sidebar-home"
-          onClick={isMobileOverlay ? handleCloseSidebar : undefined}
+          onClick={() => {
+            if (pathname !== "/") {
+              setOptimisticChatId?.(NEW_CHAT_OPTIMISTIC_ID);
+            }
+            if (isMobileOverlay) {
+              handleCloseSidebar();
+            }
+          }}
           aria-label={
             planLabel ? `HackerAI ${planLabel} home` : "HackerAI home"
           }
@@ -363,18 +384,23 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
 
         <div className="py-1">
           <Button
+            asChild
             variant="ghost"
             className={`relative flex w-full justify-start items-center rounded-lg p-2 h-auto hover:bg-sidebar-accent/50 text-left ${
               pathname === "/findings" ? "bg-sidebar-accent" : ""
             }`}
-            onClick={handleFindingsOpen}
-            aria-label="Open findings"
-            aria-current={pathname === "/findings" ? "page" : undefined}
           >
-            <ShieldAlert className="w-4 h-4" />
-            <div className="mr-2 flex-1 overflow-hidden text-clip whitespace-nowrap text-sm font-medium text-left">
-              Findings
-            </div>
+            <Link
+              href="/findings"
+              onClick={handleSectionNavigate}
+              aria-label="Open findings"
+              aria-current={pathname === "/findings" ? "page" : undefined}
+            >
+              <ShieldAlert className="w-4 h-4" />
+              <div className="mr-2 flex-1 overflow-hidden text-clip whitespace-nowrap text-sm font-medium text-left">
+                Findings
+              </div>
+            </Link>
           </Button>
         </div>
         {showSchedules && (
@@ -386,7 +412,7 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
             >
               <Link
                 href="/schedules"
-                onClick={isMobileOverlay ? handleCloseSidebar : undefined}
+                onClick={handleSectionNavigate}
                 aria-current={pathname === "/schedules" ? "page" : undefined}
               >
                 <CalendarClock />

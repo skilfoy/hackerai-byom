@@ -5,7 +5,7 @@ import React from "react";
 import Image from "next/image";
 import dynamic from "next/dynamic";
 import { createPortal } from "react-dom";
-import { useAction, useQuery } from "convex/react";
+import { useAction, useConvexAuth, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
   ArrowLeft,
@@ -57,6 +57,16 @@ import { FilePartRenderer } from "./FilePartRenderer";
 import { ImageViewer } from "./ImageViewer";
 import { TodoPanel } from "./TodoPanel";
 import { useFileUrlCacheContext } from "../contexts/FileUrlCacheContext";
+import {
+  getCachedComputerWorkspaceFileTabs,
+  setCachedComputerWorkspaceFileTabs,
+  type CachedWorkspaceFileTab,
+} from "@/lib/utils/computer-sidebar-tab-cache";
+import {
+  readChatComputerSidebarState,
+  writeChatComputerSidebarState,
+  type PersistedChatComputerSidebarState,
+} from "@/lib/utils/client-storage";
 import {
   getCategoryColor,
   getLanguageFromPath,
@@ -150,57 +160,65 @@ const SidebarPreviewImage = ({
   file: FilePart & { page?: number };
   label: string;
 }) => {
+  const { fileId, url: directUrl } = file;
   const getFileUrlAction = useS3ActionDiagnostics(
     "computer_sidebar",
     useAction(api.s3Actions.getFileUrlAction),
   );
+  const { isLoading: isAuthLoading } = useConvexAuth();
   const fileUrlCache = useFileUrlCacheContext();
   const [fileUrl, setFileUrl] = useState<string | null>(() => {
-    if (file.fileId && fileUrlCache) {
-      return fileUrlCache.getCachedUrl(file.fileId) || null;
+    if (fileId && fileUrlCache) {
+      return fileUrlCache.getCachedUrl(fileId) || null;
     }
-    return file.url || null;
+    return directUrl || null;
   });
   const [error, setError] = useState<string | null>(null);
   const [viewerOpen, setViewerOpen] = useState(false);
+  const settledFileId = useRef<FilePart["fileId"]>(undefined);
 
   useEffect(() => {
     let cancelled = false;
 
     async function fetchUrl() {
-      if (file.url) {
-        setFileUrl(file.url);
+      if (directUrl) {
+        settledFileId.current = undefined;
+        setError(null);
+        setFileUrl(directUrl);
         return;
       }
 
-      if (file.fileId && fileUrlCache) {
-        const cachedUrl = fileUrlCache.getCachedUrl(file.fileId);
+      if (fileId && fileUrlCache) {
+        const cachedUrl = fileUrlCache.getCachedUrl(fileId);
         if (cachedUrl) {
+          setError(null);
           setFileUrl(cachedUrl);
           return;
         }
       }
 
+      if (!fileId) {
+        setError("Preview URL unavailable");
+        return;
+      }
+      // Wait for the identity before signing. Auth reloads do not retry
+      // a request that has already supplied a result for this preview.
+      if (isAuthLoading || settledFileId.current === fileId) return;
+
       try {
         setError(null);
-        let url: string | null = null;
-
-        if (file.fileId) {
-          url = await getFileUrlAction({ fileId: file.fileId });
-          if (url && fileUrlCache) {
-            fileUrlCache.setCachedUrl(file.fileId, url);
-          }
-        }
-
-        if (!cancelled) {
-          if (url) {
-            setFileUrl(url);
-          } else {
-            setError("Preview URL unavailable");
-          }
+        const url = await getFileUrlAction({ fileId });
+        if (cancelled) return;
+        settledFileId.current = fileId;
+        if (url) {
+          fileUrlCache?.setCachedUrl(fileId, url);
+          setFileUrl(url);
+        } else {
+          setError("Preview URL unavailable");
         }
       } catch (fetchError) {
         if (!cancelled) {
+          settledFileId.current = fileId;
           setError(
             fetchError instanceof Error
               ? fetchError.message
@@ -215,7 +233,7 @@ const SidebarPreviewImage = ({
     return () => {
       cancelled = true;
     };
-  }, [file.fileId, file.url, fileUrlCache, getFileUrlAction]);
+  }, [directUrl, fileId, fileUrlCache, getFileUrlAction, isAuthLoading]);
 
   if (error) {
     return (
@@ -648,7 +666,11 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
         e.currentTarget.querySelectorAll<HTMLElement>(
           'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
         ),
-      ).filter((element) => element.getClientRects().length > 0);
+      ).filter(
+        // Roving tabs keep unselected tabs at tabIndex -1; they are not stops.
+        (element) =>
+          element.tabIndex >= 0 && element.getClientRects().length > 0,
+      );
       const firstElement = focusableElements[0];
       const lastElement = focusableElements.at(-1);
       if (e.shiftKey && document.activeElement === firstElement) {
@@ -1646,11 +1668,15 @@ export const ComputerSidebar: React.FC<{
   stopGoalRunBeforeControl?: (runId: string) => Promise<boolean>;
   continueGoal?: React.ComponentProps<typeof AgentGoalEditor>["continueGoal"];
   chatId?: string;
+  userId?: string;
+  initialWorkspaceState?: PersistedChatComputerSidebarState;
   messages?: any[];
   status?: ChatStatus;
   onBrowserContinue?: (message: { id: string; text: string }) => Promise<void>;
 }> = ({
   chatId,
+  userId,
+  initialWorkspaceState,
   messages,
   status,
   onBrowserContinue,
@@ -1666,6 +1692,25 @@ export const ComputerSidebar: React.FC<{
     openSidebar,
     consumeBrowserTakeoverRequest,
   } = useGlobalState();
+  const [initialWorkspaceFileTabs] = useState<
+    readonly CachedWorkspaceFileTab[] | undefined
+  >(() =>
+    chatId ? getCachedComputerWorkspaceFileTabs(chatId, userId) : undefined,
+  );
+  const handleWorkspaceStateChange = useCallback(
+    (state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">) => {
+      if (!chatId) return;
+      writeChatComputerSidebarState(chatId, state, userId);
+    },
+    [chatId, userId],
+  );
+  const handleWorkspaceFileTabsChange = useCallback(
+    (tabs: readonly CachedWorkspaceFileTab[]) => {
+      if (!chatId) return;
+      setCachedComputerWorkspaceFileTabs(chatId, tabs, userId);
+    },
+    [chatId, userId],
+  );
 
   const tabsEnabled = useWorkspaceFilesEnabled(chatId);
   // The same decision that renders ComputerWorkspace gates captured-file views.
@@ -1698,6 +1743,19 @@ export const ComputerSidebar: React.FC<{
     api.agentGoals.get,
     editorChatId ? { chatId: editorChatId } : "skip",
   );
+  const dismissFinishedGoal = useCallback(() => {
+    if (chatId && editorChatId === chatId) {
+      const saved = readChatComputerSidebarState(chatId, userId);
+      if (saved?.nestedView?.kind === "goal") {
+        writeChatComputerSidebarState(
+          chatId,
+          { ...saved, nestedView: undefined },
+          userId,
+        );
+      }
+    }
+    closeSidebar({ preserveForChat: true });
+  }, [chatId, editorChatId, userId, closeSidebar]);
   const lastEditorGoal = useRef<
     | {
         chatId: string;
@@ -1725,7 +1783,7 @@ export const ComputerSidebar: React.FC<{
             goalDraft.original._id === previous.id &&
             goalDraft.original.startedAt === previous.startedAt))
       )
-        closeSidebar();
+        dismissFinishedGoal();
       return;
     }
     lastEditorGoal.current = {
@@ -1745,8 +1803,21 @@ export const ComputerSidebar: React.FC<{
           goalDraft.original._id === editorGoal._id &&
           goalDraft.original.startedAt === editorGoal.startedAt))
     )
-      closeSidebar();
-  }, [editorChatId, editorGoal, goalDraft, closeSidebar]);
+      dismissFinishedGoal();
+  }, [editorChatId, editorGoal, goalDraft, dismissFinishedGoal]);
+
+  useEffect(() => {
+    if (!chatId || editorChatId !== chatId) return;
+    writeChatComputerSidebarState(
+      chatId,
+      {
+        activeTab: "activity",
+        ...readChatComputerSidebarState(chatId, userId),
+        nestedView: { kind: "goal" },
+      },
+      userId,
+    );
+  }, [chatId, editorChatId, userId]);
 
   const subagents =
     sidebarOpen && sidebarContent && isSidebarSubagents(sidebarContent)
@@ -1788,6 +1859,10 @@ export const ComputerSidebar: React.FC<{
           open={sidebarOpen && !hasNestedView}
           selection={hasNestedView ? null : sidebarContent}
           openRequest={openRequests.workspace}
+          initialWorkspaceState={initialWorkspaceState}
+          initialWorkspaceFileTabs={initialWorkspaceFileTabs}
+          onWorkspaceStateChange={handleWorkspaceStateChange}
+          onWorkspaceFileTabsChange={handleWorkspaceFileTabsChange}
           onClose={closeSidebar}
           renderActivity={(content, visible) => (
             <ComputerSidebarBase

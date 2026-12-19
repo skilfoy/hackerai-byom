@@ -3,12 +3,14 @@ import type { UIMessage } from "ai";
 import {
   pruneToolOutputs,
   pruneModelMessages,
+  pruneBulkyToolCallInput,
   filterEmptyAssistantMessages,
   repairAnthropicModelMessages,
   compactMessageForStorage,
   estimateSerializedSizeBytes,
   ELIDED_IMAGE_TOOL_RESULT_MESSAGE,
   limitModelImageToolResults,
+  createModelPruneCheckpointState,
   MODEL_IMAGE_TOOL_RESULT_LIMIT,
 } from "../prune-tool-outputs";
 import { resolveSandboxAttachments } from "@/lib/chat/sandbox-attachment-links";
@@ -922,6 +924,55 @@ describe("compactMessageForStorage", () => {
     });
   });
 
+  it("strips nested output.result.rawSnapshot from PTY terminal tool outputs before storage", () => {
+    const rawAnsi = `\x1b[32m${"line\n".repeat(4000)}\x1b[0m`;
+    const message = makeAssistantMessage([
+      makeToolPart(
+        "run_terminal_cmd",
+        {
+          result: {
+            output: "cmd output",
+            sessionSnapshot: "cleaned screen",
+            rawSnapshot: rawAnsi,
+          },
+        },
+        { command: "top", interactive: true },
+      ),
+      makeToolPart(
+        "interact_terminal_session",
+        {
+          result: {
+            output: "delta",
+            sessionSnapshot: "cleaned screen 2",
+            rawSnapshot: rawAnsi,
+          },
+        },
+        { action: "wait", session: "s1" },
+      ),
+    ]);
+
+    const result = compactMessageForStorage(message, {
+      softLimitBytes: 1000,
+      toolOutputTokenBudget: 50_000,
+    });
+
+    expect(result.compacted).toBe(true);
+    expect(result.strippedUiOnlyFields).toBe(true);
+    expect((result.message.parts[0] as any).output).toEqual({
+      result: {
+        output: "cmd output",
+        sessionSnapshot: "cleaned screen",
+      },
+    });
+    expect((result.message.parts[1] as any).output).toEqual({
+      result: {
+        output: "delta",
+        sessionSnapshot: "cleaned screen 2",
+      },
+    });
+    expect(result.afterSizeBytes).toBeLessThan(result.beforeSizeBytes);
+  });
+
   it("prunes old tool outputs when stripped parts are still too large", () => {
     const message = makeAssistantMessage([
       makeToolPart(
@@ -1189,6 +1240,53 @@ describe("compactMessageForStorage", () => {
     expect(result.compacted).toBe(false);
     expect(result.message).toBe(message);
   });
+
+  it("uses exact safeCountTokens by default so server compaction retains more recent outputs than the byte estimate", () => {
+    const { compactMessageForStorage: compactWithByteEstimate } =
+      require("../storage-compaction") as typeof import("../storage-compaction");
+
+    // Repeated ASCII compresses far better under BPE (~760 tokens/output) than
+    // the client UTF-8 bytes/4 estimate (~1,510 tokens/output).
+    const message = makeAssistantMessage([
+      ...Array.from({ length: 180 }, (_, index) =>
+        makeToolPart(
+          "run_terminal_cmd",
+          { output: `result-${index}-` + "x".repeat(6000), exitCode: 0 },
+          { command: `scan-target-${index}` },
+        ),
+      ),
+      { type: "text", text: "Final summary preserved." },
+    ]);
+
+    const exactResult = compactMessageForStorage(message);
+    const estimateResult = compactWithByteEstimate(message);
+
+    const countKeptCompleteOutputs = (parts: UIMessage["parts"]) =>
+      parts.filter(
+        (part) =>
+          part.type === "tool-run_terminal_cmd" &&
+          typeof (part as { output?: unknown }).output === "object",
+      ).length;
+
+    const exactKept = countKeptCompleteOutputs(exactResult.message.parts);
+    const estimateKept = countKeptCompleteOutputs(estimateResult.message.parts);
+
+    expect(exactResult.afterSizeBytes).toBeLessThanOrEqual(850 * 1024);
+    expect(estimateResult.afterSizeBytes).toBeLessThanOrEqual(850 * 1024);
+    expect(exactKept).toBeGreaterThan(estimateKept);
+    expect(exactKept).toBe(27);
+    // The newest 27 tool outputs are preserved intact in order.
+    for (let index = 180 - exactKept; index < 180; index++) {
+      expect(
+        typeof (exactResult.message.parts[index] as { output?: unknown })
+          .output,
+      ).toBe("object");
+    }
+    expect(
+      (exactResult.message.parts[180 - exactKept - 1] as { output?: unknown })
+        .output,
+    ).toBe(`[Terminal: ran 'scan-target-${180 - exactKept - 1}', exit code 0]`);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1320,9 +1418,326 @@ describe("limitModelImageToolResults", () => {
     expect(result.totalImageCount).toBe(1);
     expect(result.elidedImageCount).toBe(0);
   });
+
+  it("freezes the elided image prefix across steps until a new batch buffer fills", () => {
+    const makeImageMsg = (id: number) => ({
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: `img-${id}`,
+          toolName: "file",
+          output: {
+            type: "content",
+            value: [
+              {
+                type: "image-data",
+                data: `img-${id}`,
+                mediaType: "image/png",
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const checkpoint = createModelPruneCheckpointState();
+    const base = [0, 1, 2, 3].map(makeImageMsg);
+    // Initial elision at 4 images elides img-0 and keeps img-1..3 active.
+    const step1 = limitModelImageToolResults(base, 3, checkpoint, 3);
+    expect(step1.elidedImageCount).toBe(1);
+    expect(checkpoint.elidedImageKeys.has("img-0:0")).toBe(true);
+
+    // Adding img-4 and img-5 keeps the prefix byte-identical (still only img-0 elided).
+    const step2 = limitModelImageToolResults(
+      [...base, makeImageMsg(4)],
+      3,
+      checkpoint,
+      3,
+    );
+    expect(step2.elidedImageCount).toBe(1);
+    expect(step2.messages.slice(0, base.length)).toEqual(step1.messages);
+
+    const step3 = limitModelImageToolResults(
+      [...base, makeImageMsg(4), makeImageMsg(5)],
+      3,
+      checkpoint,
+      3,
+    );
+    expect(step3.elidedImageCount).toBe(1);
+    expect(step3.messages.slice(0, base.length)).toEqual(step1.messages);
+
+    // Adding img-6 reaches 6 active images (3 + 3 buffer) -> one batch elides img-1..3.
+    const step4 = limitModelImageToolResults(
+      [...base, makeImageMsg(4), makeImageMsg(5), makeImageMsg(6)],
+      3,
+      checkpoint,
+      3,
+    );
+    expect(step4.elidedImageCount).toBe(4);
+    expect(checkpoint.elidedImageKeys.has("img-3:0")).toBe(true);
+    expect(checkpoint.elidedImageKeys.has("img-4:0")).toBe(false);
+  });
 });
 
 describe("pruneModelMessages", () => {
+  it("freezes the pruned tool-output prefix across steps until the next batch threshold is met", () => {
+    const makeToolPair = (id: string, words: number) => [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: id,
+            toolName: "run_terminal_cmd",
+            input: { command: `cmd-${id}` },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: id,
+            toolName: "run_terminal_cmd",
+            output: {
+              type: "text",
+              value: `output-${id} ` + "token ".repeat(words),
+            },
+          },
+        ],
+      },
+    ];
+
+    const checkpoint = createModelPruneCheckpointState();
+    // Budget 200 tokens, batch minimum savings 300 tokens.
+    const step1Input = [...makeToolPair("c1", 400), ...makeToolPair("c2", 250)];
+    const step1 = pruneModelMessages(step1Input, 200, 300, checkpoint);
+    expect(step1.prunedCount).toBe(1);
+    expect(checkpoint.prunedToolCallIds.has("c1")).toBe(true);
+
+    // Step 2 adds c3 (150 tokens): c2 now falls outside the 200-token window,
+    // but its savings (< 300) stay below the batch threshold -> c1 stays pruned
+    // identically and c2 is NOT mutated mid-prefix!
+    const step2Input = [...step1Input, ...makeToolPair("c3", 150)];
+    const step2 = pruneModelMessages(step2Input, 200, 300, checkpoint);
+    expect(step2.prunedCount).toBe(1);
+    expect(step2.messages.slice(0, step1Input.length)).toEqual(step1.messages);
+
+    // Step 3 adds c4 (300 tokens): c2 + c3 now exceed the 300-token batch savings,
+    // advancing the checkpoint in one batch.
+    const step3Input = [...step2Input, ...makeToolPair("c4", 300)];
+    const step3 = pruneModelMessages(step3Input, 200, 300, checkpoint);
+    expect(step3.prunedCount).toBe(3);
+    expect(checkpoint.prunedToolCallIds.has("c2")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("c3")).toBe(true);
+  });
+
+  it("compacts bulky historical tool-call inputs in the same checkpointed batch while preserving metadata and schema types", () => {
+    const bigFileBody = "const line = 1;\n".repeat(400);
+    const bigReportBody = "Evidence detail and reproduction steps. ".repeat(
+      150,
+    );
+    const bigHeredoc = `python3 - <<'PY'\n${"x".repeat(2_400)}\nPY`;
+    const makePair = (
+      id: string,
+      toolName: string,
+      input: Record<string, unknown>,
+      outputValue: string,
+    ) => [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: id,
+            toolName,
+            input,
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: id,
+            toolName,
+            output: { type: "text", value: outputValue },
+          },
+        ],
+      },
+    ];
+
+    const checkpoint = createModelPruneCheckpointState();
+    const step1Input = [
+      ...makePair(
+        "write-1",
+        "file",
+        {
+          action: "write",
+          path: "/workspace/exploit.py",
+          content: bigFileBody,
+        },
+        "Successfully wrote /workspace/exploit.py",
+      ),
+      ...makePair(
+        "report-1",
+        "create_vulnerability_report",
+        {
+          title: "Auth bypass on /api/admin",
+          severity: "high",
+          description: bigReportBody,
+          impact: bigReportBody,
+        },
+        JSON.stringify({ saved: true }),
+      ),
+      ...makePair("cmd-1", "run_terminal_cmd", { command: bigHeredoc }, "ok"),
+      ...makePair(
+        "recent-1",
+        "file",
+        {
+          action: "write",
+          path: "/workspace/current.py",
+          content: bigFileBody,
+        },
+        "Successfully wrote /workspace/current.py",
+      ),
+    ];
+
+    // Budget keeps recent-1 protected while older pairs exceed the 300-token batch.
+    const step1 = pruneModelMessages(step1Input, 500, 300, checkpoint);
+    expect(step1.prunedCount).toBe(3);
+    expect(checkpoint.prunedToolCallIds.has("write-1")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("report-1")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("cmd-1")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("recent-1")).toBe(false);
+
+    const prunedWrite = (step1.messages[0].content as any[])[0].input;
+    expect(prunedWrite.action).toBe("write");
+    expect(prunedWrite.path).toBe("/workspace/exploit.py");
+    expect(prunedWrite.content).toContain("[Pruned");
+    expect(prunedWrite.content).toContain("/workspace/exploit.py");
+
+    const prunedReport = (step1.messages[2].content as any[])[0].input;
+    expect(prunedReport.title).toBe("Auth bypass on /api/admin");
+    expect(prunedReport.severity).toBe("high");
+    expect(prunedReport.description).toContain("[Pruned");
+    expect(prunedReport.impact).toContain("[Pruned");
+    // Protected report tool output stays verbatim even when bulky input is pruned.
+    expect((step1.messages[3].content as any[])[0].output).toEqual({
+      type: "text",
+      value: JSON.stringify({ saved: true }),
+    });
+
+    const prunedCmd = (step1.messages[4].content as any[])[0].input;
+    expect(prunedCmd.command).toContain("python3 - <<'PY'");
+    expect(prunedCmd.command).toContain("[Pruned");
+
+    // Recent protected tool call stays completely intact.
+    expect((step1.messages[6].content as any[])[0].input.content).toBe(
+      bigFileBody,
+    );
+
+    // Step 2 adds a small tool call: frozen pruned inputs + outputs stay
+    // byte-for-byte identical, and re-pruning already-pruned messages is a no-op.
+    const step2Input = [
+      ...step1Input,
+      ...makePair("small-2", "run_terminal_cmd", { command: "ls" }, "a.txt"),
+    ];
+    const step2 = pruneModelMessages(step2Input, 500, 5_000, checkpoint);
+    expect(step2.messages.slice(0, step1Input.length)).toEqual(step1.messages);
+
+    const idempotent = pruneModelMessages(step1.messages, 500, 0);
+    expect(idempotent.prunedCount).toBe(0);
+    expect(idempotent.messages).toEqual(step1.messages);
+  });
+
+  it("prunes bulky inputs even when their tool output is already a compact placeholder and never splits surrogates", () => {
+    const bigContent = "a".repeat(2_000);
+    const messages = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "edit-1",
+            toolName: "file_edit",
+            input: {
+              path: "/workspace/app.ts",
+              edits: [{ old_text: bigContent, new_text: bigContent }],
+            },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "edit-1",
+            toolName: "file_edit",
+            output: {
+              type: "text",
+              value: "[File: edited /workspace/app.ts, outcome success]",
+            },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "recent-2",
+            toolName: "run_terminal_cmd",
+            input: { command: "echo ok" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "recent-2",
+            toolName: "run_terminal_cmd",
+            output: { type: "text", value: "token ".repeat(100) },
+          },
+        ],
+      },
+    ];
+
+    const result = pruneModelMessages(messages, 50, 0);
+    expect(result.prunedCount).toBe(1);
+    const edits = (result.messages[0].content as any[])[0].input.edits;
+    expect(edits[0].old_text).toContain(
+      "[Pruned 2000 chars for /workspace/app.ts",
+    );
+    expect(edits[0].new_text).toContain(
+      "[Pruned 2000 chars for /workspace/app.ts",
+    );
+    // Already-compact output stays untouched.
+    expect((result.messages[1].content as any[])[0].output).toEqual(
+      (messages[1].content as any[])[0].output,
+    );
+
+    // Surrogate boundary test at index 200 in run_terminal_cmd command.
+    const emojiCmd = `${"a".repeat(199)}😀${"b".repeat(2_100)}`;
+    const compacted = pruneBulkyToolCallInput("run_terminal_cmd", {
+      command: emojiCmd,
+    });
+    expect(compacted.changed).toBe(true);
+    const cmd = (compacted.input as { command: string }).command;
+    expect(cmd).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(cmd).toContain("[Pruned");
+
+    // Protected tools (e.g. update_note) are never pruned.
+    const note = pruneBulkyToolCallInput("update_note", {
+      content: "n".repeat(4_000),
+    });
+    expect(note.changed).toBe(false);
+  });
   it.each(["run_terminal_cmd", "interact_terminal_session"])(
     "preserves recovery references from serialized %s model output",
     (toolName) => {

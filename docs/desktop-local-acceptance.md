@@ -11,8 +11,8 @@ below; starting the runner alone is not acceptance evidence.
 
 ## Prepare an isolated checkout
 
-1. Verify the host and graphical access. On the Mac mini, use the native macOS
-   app. Preserve the installed app, existing changes, and unrelated services.
+1. Verify the host and graphical access, and use the native app. Preserve the
+   installed app, existing changes, and unrelated services.
 2. Read the checkout's AGENTS.md, root README/package scripts, and Desktop
    README/package scripts/Tauri configuration. Scripts and configuration in the
    tested commit are authoritative if documentation disagrees.
@@ -133,7 +133,11 @@ frontend origin before building with
 ([origin doctor](desktop-qa-tooling.md#check-the-frontend-origin-before-building)).
 Choose another port or correct the Development callback and upload
 registrations if it reports BLOCKED; resolve UNVERIFIED items before relying
-on sign-in or uploads.
+on sign-in or uploads. Store the plan and each list's source and readback time
+with this worktree's QA evidence, and reuse them only under the conditions in
+the [origin doctor](desktop-qa-tooling.md#check-the-frontend-origin-before-building)
+section. Record a source you cannot verify as a BLOCKED step, and keep the
+native sign-in and upload checks below.
 
 From the repository root, run either the native development process or build:
 
@@ -256,10 +260,40 @@ guest `localhost` refers to Windows, not the host. Do not broaden host service
 bindings or substitute Production to make the guest connect.
 
 Before calling the VM reusable, verify a normal shutdown and restart preserve
-the tools and test results. Create backups only with the VM fully shut down,
-keeping disk, TPM and UEFI state together. If the graphics device does not
-support suspend snapshots, use a powered-off backup. Retain task-owned test
-logs and report any installer, service or acceptance step left unfinished.
+the tools and test results. Do not create backups, clones or snapshots of a QA
+VM. If it becomes unusable, rebuild it from official media using this section.
+Retain task-owned test logs and report any installer, service or acceptance
+step left unfinished.
+
+### Windows output diagnostic
+
+For a dedicated Windows QA installation, the frontend server can opt in one
+authenticated account and one Desktop environment. Set the server-only
+`DESKTOP_OUTPUT_DIAGNOSTIC` to a JSON object with `userId` (the authenticated
+user ID), `environmentId` (the stable Desktop UUID, not the relay connection
+ID) and `root` (an existing private local folder such as `C:\\QA\\Output`).
+Use a fresh folder on a local drive with no links. Keep identifiers and
+configuration out of source control. Use the environment's existing Redis,
+Convex and native file relay. Omit the setting to disable access.
+
+1. In the signed-in Windows app, wait for This computer to connect. Open
+   Settings → Agents → Output check. Choose **Run check** or **Run again**
+   once. Expect **Saved and read back**, a new run ID, a relative path under
+   `.hackerai/terminal_full_output`, 3,000 lines, 132,000 bytes and SHA-256.
+2. Reload, reopen the same settings and match the **Previous run** ID.
+   Choose **Verify saved file**. Require **Verified** and the same ID, path,
+   size and digest. A previous receipt alone proves no fresh read. For an
+   independent check, compare the exact new file with 3,000 UTF-8 rows
+   `QA-00001 blue sky <run ID>` through `QA-03000 blue sky <run ID>` with
+   CRLF after every row, including the last.
+3. If delivery is uncertain, reopen settings before retrying. A new write
+   is rate limited for 150 seconds. A read never regenerates the file. The
+   latest receipt expires after 24 hours. Synthetic files remain in the
+   dedicated folder for review.
+
+This exercises stream truncation, automatic saving, the live relay and native
+file handling. It does not invoke a shell or Agent, or establish terminal
+execution or chat persistence. Report those outcomes separately.
 
 ## Record results and leave a reviewable state
 
@@ -278,5 +312,5 @@ merging, publishing, or releasing.
 Restore temporary source/configuration changes and verify the original
 selections. Stop only task-owned services that are no longer needed; report any
 intentionally retained processes, containers, credentials, test files, or local
-state. Keep this runbook outside `packages/desktop/`: that directory's workflow
-path filter triggers a signed native build on main even for README changes.
+state. Keep this runbook in `docs/` to avoid triggering Desktop packaging on
+changes to this document.

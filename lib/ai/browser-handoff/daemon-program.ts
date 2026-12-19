@@ -147,6 +147,39 @@ export const BROWSER_CLOSE_PROOF_FAILURES = [
   "selection_invalid",
 ] as const;
 
+// Wire code c1 is the index. Recorded by the wrapper only in an executed CLOSE's own
+// exit-0 completion: which existing close-proof decision ended it, from the same
+// pre-close checks and the single selected-socket lstat taken before that CLOSE ran
+// (arguments, namespace, managed routing, then that socket unmeasured, missing,
+// invalid or unreadable), else whether the existing proof replacement returned.
+// Exported only beside an opted-in status's missing selected socket and absent
+// proof, when the latest wrapper is that same completed exit-0 selected CLOSE.
+// Not a cause, the CLI's effect, or any argument, path, name or error.
+export const BROWSER_CLOSE_PROOF_PUBLICATIONS = [
+  "arguments_rejected",
+  "namespace_declared",
+  "routing_changed",
+  "socket_unmeasured",
+  "socket_missing",
+  "socket_invalid",
+  "socket_unreadable",
+  "publication_failed",
+  "published",
+] as const;
+
+// Wire code fq1 is the index (bit1 pending, bit2 held), each at least one. Only an
+// opted-in fresh status's awaiting_response deadline beside the selected session's
+// recent sticky OPEN that completed with exit 1 and its recent live STARTED other
+// wrapper, both matched again on one reread after a single sample of the selected
+// daemon's own listener. The counts may include this helper's own connection. Not
+// which client, command or lock owner, request acceptance or a cause; never a count.
+export const BROWSER_FAILED_OPEN_LISTENER_QUEUES = [
+  "empty",
+  "pending_only",
+  "held_only",
+  "mixed",
+] as const;
+
 export const BROWSER_DAEMON_DEADLINE_PHASES = [
   "connecting",
   "awaiting_response",
@@ -172,6 +205,13 @@ export const BROWSER_DAEMON_SCREENSHOT_REFUSALS = [
   "decode_failed",
   "save_failed",
   "other_or_unavailable",
+  // Append only. Older readers ignore unknown codes. One digit keeps the
+  // optional tuple the same size within the 544-byte diagnostic budget.
+  "cdp_capture_error",
+  "cdp_connection_closed",
+  "cdp_channel_closed",
+  "cdp_send_failed",
+  "cdp_decode_failed",
 ] as const;
 
 /**
@@ -228,6 +268,14 @@ let deferOpen = false;
 // Only that opted-in status beside the selected still-running plain OPEN: one bounded
 // sample taken before this helper connects, compared once at its own deadline. Local only.
 let preconnect;
+// Whether the started-OPEN sample ran, so no second sample can run.
+let preconnectSampled = false;
+// Only the Browser GET's opted-in fresh status (observe_progress, no owned_port).
+let observedStatus = false;
+// One pre-connect sample beside a selected successful sticky OPEN and either an
+// older completed exit-1 other wrapper or a recent live STARTED other wrapper.
+// PID, start ticks and wrapper identity stay local.
+let otherPreconnect;
 // Only a recognize_closed screenshot: this guest's wall-clock ms just before its
 // one local write attempt (not daemon receipt). Compared locally, never exported.
 let screenshotWriteAt;
@@ -358,11 +406,35 @@ function daemonVersionFile() {
   } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
 }
 const uint64 = text => /^(0|[1-9][0-9]{0,19})$/.test(text) && (text.length < 20 || text <= '18446744073709551615');
+/** One bounded read of this UID's own /proc/<pid>/stat: the fields after the command
+ * name (state first, start ticks at index 19), or undefined for a foreign, oversized or
+ * malformed view. Opening errors throw to the caller. Never scans or signals processes.
+ */
+function ownProcessStat(pid) {
+  let fd;
+  try {
+    fd = fs.openSync('/proc/' + pid + '/stat',
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const info = fs.fstatSync(fd);
+    // Only this UID's own regular stat file is read; another user's bytes never are.
+    if (!info.isFile() || info.uid !== process.getuid()) return;
+    const bytes = Buffer.alloc(4097);
+    const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (size > 4096) return;
+    // The command name can contain spaces and parentheses; fields follow the last ')'.
+    const text = bytes.subarray(0, size).toString('latin1');
+    const head = text.indexOf(' (');
+    const close = text.lastIndexOf(')');
+    const fields = close > head ? text.slice(close + 1).trim().split(' ') : [];
+    if (head < 1 || text.slice(0, head) !== String(pid) || fields.length < 20 ||
+        !/^[A-Za-z]$/.test(fields[0]) || !uint64(fields[19])) return;
+    return fields;
+  } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
+}
 /** Compare the started wrapper's private [1, PID, start ticks] with one bounded
  * procfs stat read; never scan or signal processes or export the PID, ticks or name.
  */
 function wrapperProcess(identity) {
-  let fd;
   if (!Array.isArray(identity) || identity.length !== 3 || identity[0] !== 1 ||
       !Number.isSafeInteger(identity[1]) || identity[1] < 1 || identity[1] > 2147483647 ||
       typeof identity[2] !== 'string' || !uint64(identity[2])) return 0;
@@ -372,27 +444,14 @@ function wrapperProcess(identity) {
         fs.statfsSync('/proc').type !== 0x9fa0) return 0;
   } catch { return 0; }
   try {
-    fd = fs.openSync('/proc/' + identity[1] + '/stat',
-      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    const info = fs.fstatSync(fd);
-    // Only this UID's own regular stat file is read; another user's bytes never are.
-    if (!info.isFile() || info.uid !== process.getuid()) return 6;
-    const bytes = Buffer.alloc(4097);
-    const size = fs.readSync(fd, bytes, 0, bytes.length, 0);
-    if (size > 4096) return 6;
-    // The command name can contain spaces and parentheses; fields follow the last ')'.
-    const text = bytes.subarray(0, size).toString('latin1');
-    const head = text.indexOf(' (');
-    const close = text.lastIndexOf(')');
-    const fields = close > head ? text.slice(close + 1).trim().split(' ') : [];
-    if (head < 1 || text.slice(0, head) !== String(identity[1]) || fields.length < 20 ||
-        !/^[A-Za-z]$/.test(fields[0]) || !uint64(fields[19])) return 6;
+    const fields = ownProcessStat(identity[1]);
+    if (!fields) return 6;
     if (fields[19] !== identity[2]) return 2;
     return fields[0] === 'Z' ? 4 : 3;
   } catch (error) {
     return error?.code === 'ENOENT' || error?.code === 'ESRCH' ? 1 :
       error?.code === 'EACCES' || error?.code === 'EPERM' ? 5 : 6;
-  } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch {} } }
+  }
 }
 /** After a queue sample beside a STARTED plain OPEN, reread each bounded receipt once.
  * True only when both still show that same selected STARTED invocation (action, timestamp,
@@ -414,6 +473,80 @@ function openStillStarted(before, sessionKey) {
       sticky.session_key === sessionKey && sticky.at === before.at && sticky.o1 === 0 &&
       wrapperProcess(identity) === 3;
   } catch { return false; }
+}
+const recent = at => ['lt10s', 'lt60s'].includes(receiptAge(at));
+/** After the fq1 sample, reread each bounded receipt once. True only when both still show
+ * the same selected STARTED other wrapper (timestamp and PID/start identity) and the same
+ * sticky OPEN completed with exit 1, both still recent, with that exact wrapper incarnation
+ * still visible. Consistent observations, not a cause. Any doubt is false.
+ */
+function failedOpenStillBeside(before, open, sessionKey) {
+  try {
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    const identity = latest?.process;
+    return validReceipt(latest) && latest.action === 'other' && latest.phase === 'started' &&
+      latest.session_key === sessionKey && latest.at === before.at && recent(latest.at) &&
+      Array.isArray(identity) && Array.isArray(before.process) && identity.length === 3 &&
+      before.process.length === 3 && identity.every((value, index) => value === before.process[index]) &&
+      validReceipt(sticky) && sticky.action === 'open' && sticky.phase === 'completed' &&
+      sticky.exit === 1 && sticky.session_key === sessionKey && sticky.at === open.at &&
+      recent(sticky.at) && wrapperProcess(identity) === 3;
+  } catch { return false; }
+}
+/** The h scope: the selected session's latest wrapper is an older completed other command
+ * that exited 1, beside its older sticky OPEN that completed with exit 0. Ages are the
+ * existing buckets; 'older' is at least five minutes on this guest's clock.
+ */
+function completedOpenPair(latest, sticky, sessionKey) {
+  return validReceipt(latest) && latest.action === 'other' && latest.phase === 'completed' &&
+    latest.exit === 1 && latest.session_key === sessionKey && latest.open_receipt_support === 1 &&
+    receiptAge(latest.at) === 'older' &&
+    validReceipt(sticky) && sticky.action === 'open' && sticky.phase === 'completed' &&
+    sticky.exit === 0 && sticky.session_key === sessionKey && receiptAge(sticky.at) === 'older';
+}
+/** Reread both bounded receipts once: true only when they still show that same scoped pair
+ * (both timestamps). Consistent observations, not a cause. Any doubt is false.
+ */
+function completedOpenPairStill(latestAt, stickyAt, sessionKey) {
+  try {
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    return completedOpenPair(latest, sticky, sessionKey) && latest.at === latestAt &&
+      sticky.at === stickyAt;
+  } catch { return false; }
+}
+/** The g scope: the selected session's latest wrapper is a recent STARTED other command of
+ * class other (k1 6) whose exact incarnation is visible, beside its sticky OPEN that
+ * completed with exit 0 no later than that wrapper's record. Any doubt is false.
+ */
+function liveOtherPair(latest, sticky, sessionKey) {
+  return validReceipt(latest) && latest.action === 'other' && latest.phase === 'started' &&
+    latest.session_key === sessionKey && latest.open_receipt_support === 1 && latest.k1 === 6 &&
+    recent(latest.at) &&
+    validReceipt(sticky) && sticky.action === 'open' && sticky.phase === 'completed' &&
+    sticky.exit === 0 && sticky.session_key === sessionKey && sticky.at <= latest.at &&
+    wrapperProcess(latest.process) === 3;
+}
+const sameIdentity = (identity, before) => Array.isArray(identity) && Array.isArray(before) &&
+  identity.length === 3 && before.length === 3 && identity.every((value, index) => value === before[index]);
+/** Reread both bounded receipts once: true only when they still show that same scoped pair
+ * (wrapper timestamp and PID/start identity, sticky OPEN timestamp) with that exact wrapper
+ * incarnation still visible. Consistent observations, not a cause. Any doubt is false.
+ */
+function liveOtherPairStill(before, sessionKey) {
+  try {
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    return liveOtherPair(latest, sticky, sessionKey) && latest.at === before.latestAt &&
+      sameIdentity(latest.process, before.process) && sticky.at === before.stickyAt;
+  } catch { return false; }
+}
+/** The sampled daemon PID's start ticks from one bounded owned procfs read; a foreign,
+ * missing or malformed view is undefined. Local only, never exported.
+ */
+function daemonStart(pid) {
+  try { return ownProcessStat(pid)?.[19]; } catch {}
 }
 /** Return finite observations only; session keys and private paths stay local. */
 function wrapperReceipt() {
@@ -471,15 +604,20 @@ function wrapperReceipt() {
     // Compact internal tuple leaves room for the process/CLI failure context.
     // [version, status, phase, exit, scope, age, close/open timestamp order].
     result.close_receipt = [1, 'unavailable'];
+    let close;
+    let closeScope;
+    let closeAge;
     if (receipt.close_receipt_support === 1) {
       try {
-        const close = readReceipt('close-receipt.json');
-        if (!validReceipt(close) || close.action !== 'close' || typeof close.close_all !== 'boolean') throw new Error();
-        const scope = close.close_all ? 'all_sessions' : close.session_key === sessionKey ? 'selected_session' : 'other_session';
-        const order = open?.session_key === sessionKey && scope !== 'other_session' ?
+        const candidate = readReceipt('close-receipt.json');
+        if (!validReceipt(candidate) || candidate.action !== 'close' || typeof candidate.close_all !== 'boolean') throw new Error();
+        close = candidate;
+        closeScope = close.close_all ? 'all_sessions' : close.session_key === sessionKey ? 'selected_session' : 'other_session';
+        const order = open?.session_key === sessionKey && closeScope !== 'other_session' ?
           close.at > open.at ? 'after' : close.at < open.at ? 'before' : 'same_time' : 'unavailable';
+        closeAge = receiptAge(close.at);
         result.close_receipt = [1, 'recorded', close.phase, receiptExit(close),
-          scope, receiptAge(close.at), order];
+          closeScope, closeAge, order];
       } catch (error) {
         result.close_receipt = [1, error?.code === 'ENOENT' ? 'not_observed' : 'unreadable'];
       }
@@ -530,6 +668,46 @@ function wrapperReceipt() {
                   wrapperProcess(identity) === 3) result.e1 = 1;
             } catch {}
           }
+          // h: an opted-in fresh status's sole held connection here, beside at least one
+          // pending, was already held (1) or not (2) at its one pre-connect sample. Both
+          // samples matched the selected socket's start lstat and share the daemon PID, its
+          // start ticks, the listener and this same scoped pair of records, which a reread
+          // after this sample still shows. A timing observation, not which client it is, the
+          // lock owner, request acceptance or a cause; never the inodes. Any doubt omits it.
+          const before = otherPreconnect?.scope === 'completed' ? otherPreconnect : undefined;
+          if (before && queue.held.size === 1 && queue.pending >= 1 &&
+              before.queue.pid === queue.pid && before.queue.listener === queue.listener &&
+              completedOpenPair(receipt, open, sessionKey) && receipt.at === before.latestAt &&
+              open.at === before.stickyAt) {
+            const start = daemonStart(queue.pid);
+            if (start !== undefined && start === before.start &&
+                completedOpenPairStill(before.latestAt, before.stickyAt, sessionKey))
+              result.h = before.queue.held.has([...queue.held][0]) ? 1 : 2;
+          }
+          // g: likewise beside the selected session's recent live STARTED other wrapper
+          // (class other) and its older-or-current successful sticky OPEN. Both samples matched
+          // the selected socket's start lstat and share the daemon PID, its start ticks, the
+          // listener and that same wrapper record, identity and sticky OPEN, which a reread
+          // after this sample still shows live. A timing observation, not which client it is,
+          // the lock owner, the wrapper's command, request acceptance or a cause; never the
+          // inodes. Any doubt omits it.
+          // m: with those same checks, none pending and two to four held, how many of the held
+          // inodes here that one sample also held: none (1), some (2) or all (3). Sampled
+          // private set overlap only, not ownership, which client, the lock owner or a cause.
+          const live = otherPreconnect?.scope === 'started' ? otherPreconnect : undefined;
+          const oneHeld = queue.held.size === 1 && queue.pending >= 1;
+          const multiHeld = queue.pending === 0 && queue.held.size >= 2 && queue.held.size <= 4;
+          if (live && (oneHeld || multiHeld) &&
+              live.queue.pid === queue.pid && live.queue.listener === queue.listener &&
+              liveOtherPair(receipt, open, sessionKey) && receipt.at === live.latestAt &&
+              sameIdentity(receipt.process, live.process) && open.at === live.stickyAt) {
+            const start = daemonStart(queue.pid);
+            if (start !== undefined && start === live.start && liveOtherPairStill(live, sessionKey)) {
+              const kept = [...queue.held].filter(inode => live.queue.held.has(inode)).length;
+              if (oneHeld) result.g = kept === 1 ? 1 : 2;
+              else result.m = kept === 0 ? 1 : kept < queue.held.size ? 2 : 3;
+            }
+          }
         }
       }
     } else if (queueSnapshot && stillOpening) {
@@ -563,6 +741,27 @@ function wrapperReceipt() {
       // it will create or a cause; never the values.
       result.op1 = 1;
     }
+    // fq1: an opted-in status's own deadline beside the selected session's recent sticky
+    // OPEN that completed with exit 1 (so no q1) and its recent live STARTED other wrapper.
+    // One sample with the existing scanner and its 20 ms budget, before this helper closes
+    // its connection, then one reread of both records. A diagnostic only; finish() never
+    // decides with it and appends it last.
+    if (deferOpen && queueSnapshot && open?.session_key === sessionKey && open.phase === 'completed' &&
+        open.exit === 1 && recent(open.at) && receipt.action === 'other' && receipt.phase === 'started' &&
+        receipt.session_key === sessionKey && result.w1 === 3 && recent(receipt.at)) {
+      const queue = listenerQueue(20000000n);
+      if (queue && failedOpenStillBeside(receipt, open, sessionKey))
+        result.fq1 = (queue.pending > 0 ? 1 : 0) + (queue.held.size > 0 ? 2 : 0);
+    }
+    // c1: an opted-in status whose selected socket had no entry and no close proof,
+    // beside the selected session's recent sticky CLOSE that completed with exit 0 and
+    // is the latest wrapper's same completed exit-0 CLOSE (session and timestamp). Its
+    // recorded proof-decision code only; never a value. finish() appends it last.
+    if (statusSocketMissing && closeProofFailure === 0 && closeScope === 'selected_session' &&
+        closeAge === 'lt10s' && close.phase === 'completed' && close.exit === 0 &&
+        receipt.action === 'close' && receipt.phase === 'completed' && receipt.exit === 0 &&
+        receipt.session_key === sessionKey && receipt.at === close.at &&
+        Number.isInteger(close.c1) && close.c1 >= 0 && close.c1 <= 8) result.c1 = close.c1;
     return result;
   } catch { return {}; }
 }
@@ -654,7 +853,8 @@ function ownedStreamPort(root, sockets, address) {
  * lock holder, Chromium state or a cause. Requires the same daemon PID to hold the
  * one selected listener; a bound, other-state, unowned, truncated, slow or drifting
  * view returns undefined. Returns the local PID, listener inode, pending count and held
- * inode set; only queueTuple's counts leave. Paths, PIDs, inodes and rows stay local.
+ * inode set; only queueTuple's counts leave (or fq1's presence bits). Paths, PIDs, inodes
+ * and rows stay local.
  */
 function listenerQueue(budget = 200000000n) {
   try {
@@ -722,9 +922,40 @@ function preconnectQueue() {
     if (!validReceipt(receipt) || receipt.action !== 'open' || receipt.phase !== 'started' ||
         receipt.session_key !== sessionKey || receipt.open_receipt_support !== 1 ||
         !openStillStarted(receipt, sessionKey)) return;
+    preconnectSampled = true;
     const queue = listenerQueue(20000000n);
     if (queue && openStillStarted(receipt, sessionKey) &&
         process.hrtime.bigint() - started <= 20000000n) return { queue, receipt };
+  } catch {}
+}
+/** Read the two private records once to choose a scope. Sample the daemon's accepted
+ * connections before connecting, then verify that the selected records still match.
+ * A late or uncertain observation is undefined. The sample never leaves the helper.
+ */
+function otherPreconnectQueue() {
+  try {
+    const started = process.hrtime.bigint();
+    const budget = 20000000n;
+    if (!argumentsValid || !rootInfo?.isDirectory() || rootInfo.uid !== process.getuid() ||
+        (rootInfo.mode & 0o077) !== 0 || typeof fs.constants?.O_NOFOLLOW !== 'number' ||
+        typeof fs.constants.O_NONBLOCK !== 'number') return;
+    const sessionKey = createHash('sha256').update(name, 'utf8').digest('hex');
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    const completed = completedOpenPair(latest, sticky, sessionKey);
+    if (!completed && !liveOtherPair(latest, sticky, sessionKey)) return;
+    const scanBudget = completed ? budget : budget - (process.hrtime.bigint() - started);
+    if (scanBudget <= 0n) return;
+    const queue = listenerQueue(scanBudget);
+    if (!queue) return;
+    const start = daemonStart(queue.pid);
+    if (start === undefined) return;
+    const before = { latestAt: latest.at, process: latest.process, stickyAt: sticky.at };
+    const stillSelected = completed
+      ? completedOpenPairStill(before.latestAt, before.stickyAt, sessionKey)
+      : liveOtherPairStill(before, sessionKey);
+    if (stillSelected && process.hrtime.bigint() - started <= budget)
+      return { scope: completed ? 'completed' : 'started', queue, start, ...before };
   } catch {}
 }
 /** Only the selected session's still-STARTED WAIT whose exact wrapper incarnation
@@ -813,6 +1044,23 @@ function finish(code, value) {
     if (receipt.wrapper_receipt_version === 1) value = { ...value, ...receipt };
     const cli = cliAtPrepare();
     if (cli) value = { ...value, cv: cli };
+    // c1 is lowest priority: held out of every existing drop below, so that packet is
+    // unchanged, then appended last only when it still fits; it never displaces a field.
+    const closePublication = value?.c1;
+    if (closePublication !== undefined) delete value.c1;
+    // fq1 likewise, appended after it (the two never share an exit).
+    const failedOpenQueue = value?.fq1;
+    if (failedOpenQueue !== undefined) delete value.fq1;
+    // h is a single-character key so its six bytes fit next to the full completed-OPEN
+    // packet. It needs a successful OPEN and never appears beside fq1.
+    const completedPreconnectHeld = value?.h;
+    if (completedPreconnectHeld !== undefined) delete value.h;
+    // g likewise, after it: a started other wrapper, so the two never share a packet.
+    const liveOtherPreconnectHeld = value?.g;
+    if (liveOtherPreconnectHeld !== undefined) delete value.g;
+    // m likewise, after g: none pending, so the two never share a packet.
+    const multiHeldOverlap = value?.m;
+    if (multiHeldOverlap !== undefined) delete value.m;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -835,6 +1083,22 @@ function finish(code, value) {
     if (value?.k1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.k1;
     if (value?.os1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.os1;
     if (value?.w1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.w1;
+    if (closePublication !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, c1: closePublication })) <= 544)
+      value = { ...value, c1: closePublication };
+    if (failedOpenQueue !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, fq1: failedOpenQueue })) <= 544)
+      value = { ...value, fq1: failedOpenQueue };
+    // Only beside the q1 counts that scope it, which the drops above may have removed.
+    if (completedPreconnectHeld !== undefined && value?.q1 !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, h: completedPreconnectHeld })) <= 544)
+      value = { ...value, h: completedPreconnectHeld };
+    if (liveOtherPreconnectHeld !== undefined && value?.q1 !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, g: liveOtherPreconnectHeld })) <= 544)
+      value = { ...value, g: liveOtherPreconnectHeld };
+    if (multiHeldOverlap !== undefined && value?.q1 !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, m: multiHeldOverlap })) <= 544)
+      value = { ...value, m: multiHeldOverlap };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.
@@ -873,10 +1137,13 @@ try {
   precondition = 'request_invalid';
   // The internal opt-ins never reach the daemon.
   const { owned_port: ownedPort, defer_wait: deferWait, defer_open: deferOpenRequested,
-    recognize_closed: recognizeClosed, observe_progress: _progress, ...request } = JSON.parse(payload);
+    recognize_closed: recognizeClosed, observe_progress: observeProgress, ...request } = JSON.parse(payload);
   if (!['stream_status', 'screenshot', 'viewport'].includes(request.action)) throw new Error();
   // A screenshot sent during an OPEN can still write its file later, so only status.
   deferOpen = deferOpenRequested === true && ownedPort === undefined &&
+    request.action === 'stream_status';
+  // The Browser GET's own fresh status only: never owned_port, a screenshot or viewport.
+  observedStatus = observeProgress === true && ownedPort === undefined &&
     request.action === 'stream_status';
   const id = 'hackerai-preview';
   // Upstream runs WAIT under its daemon state lock, so a queued fresh status or
@@ -904,6 +1171,8 @@ try {
     }, 6000);
     // With the unchanged deadline already armed and before any daemon traffic.
     if (deferOpen) preconnect = preconnectQueue();
+    // At most one pre-connect sample per helper.
+    if (observedStatus && !preconnectSampled) otherPreconnect = otherPreconnectQueue();
     socket = net.createConnection(address);
     socket.setEncoding('utf8');
     // The socket path is initialized with the 6s deadline already armed.
@@ -933,7 +1202,12 @@ try {
           return finish(5, { r1: [1, 3], s1: [1, typeof error !== 'string' ? 4 :
             error === 'Browser not launched' ? 0 : error === 'No active page' ? 1 :
             error.startsWith('Failed to decode screenshot:') ? 2 :
-            error.startsWith('Failed to save screenshot to ') ? 3 : 4] });
+            error.startsWith('Failed to save screenshot to ') ? 3 :
+            error.startsWith('CDP error (Page.captureScreenshot): ') ? 5 :
+            error === 'CDP connection closed' ? 6 :
+            error === 'CDP response channel closed' ? 7 :
+            error.startsWith('Failed to send CDP command: ') ? 8 :
+            error.startsWith('Failed to deserialize CDP response for Page.captureScreenshot: ') ? 9 : 4] });
         }
         if (refused >= 0) return finish(5, { r1: [1, refused] });
         finish(0, response);
@@ -1007,8 +1281,10 @@ type BrowserDaemonRequest =
   // the helper strips it and falls back to this same daemon request otherwise.
   // recognize_closed (either status form) only lets an absent socket with a
   // verified close answer; the helper strips it before any daemon traffic.
-  // observe_progress (either status form) only adds stderr progress frames;
-  // the helper strips it before any daemon traffic.
+  // observe_progress (either status form) only adds stderr progress frames and,
+  // on the fresh form below without owned_port, one local pre-connect queue sample
+  // beside a successful OPEN and either an older failed other command or a recent
+  // live other command for an exit3 code; the helper strips it before any daemon traffic.
   | {
       action: "stream_status";
       owned_port?: true;
@@ -1017,7 +1293,8 @@ type BrowserDaemonRequest =
     }
   // defer_wait lets a fresh passive preview yield to a verified active WAIT;
   // defer_open lets its deadline report a verified still-running plain OPEN,
-  // and adds one local pre-connect queue sample beside it for an exit3 code.
+  // and adds one local pre-connect queue sample beside it for an exit3 code,
+  // or one deadline sample beside a recent failed OPEN for fq1.
   // The helper strips both and sends this same strict request otherwise.
   | {
       action: "stream_status";

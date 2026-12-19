@@ -34,6 +34,11 @@ import { PASTED_TEXT_INLINE_RESTORE_MAX_CHARS } from "@/lib/utils/pasted-text-at
 const isBrowserFile = (file: File | LocalDesktopFile): file is File =>
   typeof globalThis.File !== "undefined" && file instanceof globalThis.File;
 
+const canUseObjectUrls = () =>
+  typeof URL !== "undefined" &&
+  typeof URL.createObjectURL === "function" &&
+  typeof URL.revokeObjectURL === "function";
+
 const GENERATED_TEXT_SAVE_DEBOUNCE_MS = 600;
 export const FileUploadPreview = ({
   uploadedFiles,
@@ -70,11 +75,20 @@ export const FileUploadPreview = ({
     localPath?: string;
   } | null>(null);
 
-  // Use ref to store base64 previews to avoid regenerating them
-  const previewCache = useRef<Map<string, string>>(new Map());
+  // Map browser File instances to object URLs (revoked on removal / unmount).
+  const objectUrlCache = useRef<Map<File, string>>(new Map());
+  // Fallback base64 cache for environments without URL.createObjectURL (e.g. jsdom).
+  const fallbackPreviewCache = useRef<Map<File, string>>(new Map());
+  // A replacement URL gets another chance to load.
+  const [failedPreviewUrls, setFailedPreviewUrls] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
 
-  const generateFileKey = useCallback((file: File): string => {
-    return `${file.name}_${file.size}_${file.lastModified}`;
+  const handlePreviewError = useCallback((url: string) => {
+    setFailedPreviewUrls((current) =>
+      current.has(url) ? current : new Set(current).add(url),
+    );
+    setSelectedImage((current) => (current?.src === url ? null : current));
   }, []);
 
   const activeTextFile =
@@ -218,6 +232,91 @@ export const FileUploadPreview = ({
 
   useEffect(() => {
     let cancelled = false;
+    function showPreviews(previews: FilePreview[]) {
+      setFilePreviews(previews);
+      setFailedPreviewUrls((current) => {
+        if (!current.size) return current;
+        const retained = new Set<string>();
+        for (const { preview } of previews) {
+          if (preview && current.has(preview)) retained.add(preview);
+        }
+        return retained.size === current.size ? current : retained;
+      });
+    }
+    const activeImageFiles = new Set<File>();
+
+    if (uploadedFiles && uploadedFiles.length > 0) {
+      for (const uploadedFile of uploadedFiles) {
+        if (
+          canPreviewImageInline(
+            uploadedFile.file.type,
+            uploadedFile.file.name,
+          ) &&
+          isBrowserFile(uploadedFile.file)
+        ) {
+          activeImageFiles.add(uploadedFile.file);
+        }
+      }
+    }
+
+    // Revoke object URLs and evict fallback previews for removed files.
+    const revokedUrls = new Set<string>();
+    for (const [cachedFile, url] of objectUrlCache.current.entries()) {
+      if (!activeImageFiles.has(cachedFile)) {
+        if (
+          typeof URL !== "undefined" &&
+          typeof URL.revokeObjectURL === "function"
+        ) {
+          URL.revokeObjectURL(url);
+        }
+        revokedUrls.add(url);
+        objectUrlCache.current.delete(cachedFile);
+      }
+    }
+    if (revokedUrls.size > 0) {
+      setSelectedImage((current) =>
+        current && revokedUrls.has(current.src) ? null : current,
+      );
+    }
+    for (const cachedFile of fallbackPreviewCache.current.keys()) {
+      if (!activeImageFiles.has(cachedFile)) {
+        fallbackPreviewCache.current.delete(cachedFile);
+      }
+    }
+
+    if (!uploadedFiles || uploadedFiles.length === 0) {
+      showPreviews([]);
+      return;
+    }
+
+    if (canUseObjectUrls()) {
+      const previews: FilePreview[] = uploadedFiles.map((uploadedFile) => {
+        const preview: FilePreview = {
+          file: uploadedFile.file,
+          loading: false,
+          uploading: uploadedFile.uploading,
+          uploaded: uploadedFile.uploaded,
+          error: uploadedFile.error,
+        };
+
+        if (
+          isBrowserFile(uploadedFile.file) &&
+          activeImageFiles.has(uploadedFile.file)
+        ) {
+          let objectUrl = objectUrlCache.current.get(uploadedFile.file);
+          if (!objectUrl) {
+            objectUrl = URL.createObjectURL(uploadedFile.file);
+            objectUrlCache.current.set(uploadedFile.file, objectUrl);
+          }
+          preview.preview = objectUrl;
+        }
+
+        return preview;
+      });
+      showPreviews(previews);
+      return;
+    }
+
     const loadPreviews = async () => {
       const previews: FilePreview[] = [];
 
@@ -230,28 +329,27 @@ export const FileUploadPreview = ({
           error: uploadedFile.error,
         };
 
-        // Generate base64 preview for images - this will show immediately while uploading
         if (
-          canPreviewImageInline(
-            uploadedFile.file.type,
-            uploadedFile.file.name,
-          ) &&
-          isBrowserFile(uploadedFile.file)
+          isBrowserFile(uploadedFile.file) &&
+          activeImageFiles.has(uploadedFile.file)
         ) {
-          const fileKey = generateFileKey(uploadedFile.file);
-          const cachedPreview = previewCache.current.get(fileKey);
+          const cachedPreview = fallbackPreviewCache.current.get(
+            uploadedFile.file,
+          );
 
           if (cachedPreview) {
-            // Use cached preview
             preview.preview = cachedPreview;
           } else {
-            // Generate new base64 preview
             preview.loading = true;
             try {
               const base64Preview = await fileToBase64(uploadedFile.file);
-              preview.preview = base64Preview;
-              // Cache the preview
-              previewCache.current.set(fileKey, base64Preview);
+              if (!cancelled) {
+                preview.preview = base64Preview;
+                fallbackPreviewCache.current.set(
+                  uploadedFile.file,
+                  base64Preview,
+                );
+              }
             } catch (error) {
               console.error("Error converting file to base64:", error);
             }
@@ -262,20 +360,32 @@ export const FileUploadPreview = ({
         previews.push(preview);
       }
 
-      if (!cancelled) setFilePreviews(previews);
+      if (!cancelled) showPreviews(previews);
     };
 
-    if (uploadedFiles && uploadedFiles.length > 0) {
-      loadPreviews();
-    } else {
-      setFilePreviews([]);
-      // Don't clear cache when no files - we might get the same files back
-    }
+    void loadPreviews();
 
     return () => {
       cancelled = true;
     };
-  }, [uploadedFiles, generateFileKey]);
+  }, [uploadedFiles]);
+
+  useEffect(() => {
+    const objectUrls = objectUrlCache.current;
+    const fallbackPreviews = fallbackPreviewCache.current;
+    return () => {
+      for (const url of objectUrls.values()) {
+        if (
+          typeof URL !== "undefined" &&
+          typeof URL.revokeObjectURL === "function"
+        ) {
+          URL.revokeObjectURL(url);
+        }
+      }
+      objectUrls.clear();
+      fallbackPreviews.clear();
+    };
+  }, []);
 
   useEffect(() => {
     onUpdateGeneratedTextFileRef.current = onUpdateGeneratedTextFile;
@@ -347,10 +457,15 @@ export const FileUploadPreview = ({
               const canEditGeneratedText = Boolean(
                 generatedText && onUpdateGeneratedTextFile,
               );
-              const showsInlineImage = canPreviewImageInline(
-                filePreview.file.type,
-                filePreview.file.name,
-              );
+              const previewFailed =
+                filePreview.preview &&
+                failedPreviewUrls.has(filePreview.preview);
+              const showsInlineImage =
+                !previewFailed &&
+                canPreviewImageInline(
+                  filePreview.file.type,
+                  filePreview.file.name,
+                );
               const canShowGeneratedTextInField = Boolean(
                 generatedText &&
                 onShowGeneratedTextInField &&
@@ -419,7 +534,10 @@ export const FileUploadPreview = ({
                               )}
                             </div>
                             <div className="min-w-0 flex-1 overflow-hidden pb-5">
-                              <div className="truncate font-semibold text-sm">
+                              <div
+                                dir="auto"
+                                className="truncate font-semibold text-sm"
+                              >
                                 {filePreview.file.name}
                               </div>
                             </div>
@@ -506,7 +624,10 @@ export const FileUploadPreview = ({
                                 <X className="h-6 w-6 text-white" />
                               </div>
                               <div className="overflow-hidden flex-1">
-                                <div className="truncate font-semibold text-sm">
+                                <div
+                                  dir="auto"
+                                  className="truncate font-semibold text-sm"
+                                >
                                   {filePreview.file.name}
                                 </div>
                                 <div className="text-red-600 dark:text-red-400 font-medium text-xs">
@@ -516,7 +637,7 @@ export const FileUploadPreview = ({
                             </div>
                           </div>
                         )
-                      ) : filePreview.preview ? (
+                      ) : filePreview.preview && !previewFailed ? (
                         <button
                           className="h-full w-full overflow-hidden relative"
                           onClick={() =>
@@ -532,6 +653,9 @@ export const FileUploadPreview = ({
                             className="h-full w-full object-cover"
                             fill
                             unoptimized
+                            onError={() =>
+                              handlePreviewError(filePreview.preview!)
+                            }
                           />
                           {/* Upload overlay - show spinner overlay on top of image while uploading */}
                           {filePreview.uploading && (
@@ -571,7 +695,10 @@ export const FileUploadPreview = ({
                               )}
                             </div>
                             <div className="overflow-hidden flex-1">
-                              <div className="truncate font-semibold text-sm">
+                              <div
+                                dir="auto"
+                                className="truncate font-semibold text-sm"
+                              >
                                 {filePreview.file.name}
                               </div>
                               <div
@@ -664,7 +791,10 @@ export const FileUploadPreview = ({
                 <FileText className="size-5" />
               </div>
               <div className="min-w-0">
-                <DialogTitle className="truncate text-sm font-medium leading-5">
+                <DialogTitle
+                  dir="auto"
+                  className="truncate text-sm font-medium leading-5"
+                >
                   {activeTextFile?.file.name}
                 </DialogTitle>
                 <DialogDescription className="truncate text-xs">

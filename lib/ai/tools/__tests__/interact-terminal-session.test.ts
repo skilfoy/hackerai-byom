@@ -32,9 +32,14 @@ import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { createCommandSessionHandle } from "../utils/command-session-handle";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
 import {
+  DEFAULT_PTY_COLS,
   PtySessionManager,
-  MAX_CONCURRENT_PTYS_PER_CHAT,
 } from "../utils/pty-session-manager";
+import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
+import {
+  SAVED_LOGIN_REDACTION,
+  SavedLoginRedactor,
+} from "@/lib/saved-logins/shared/redactor";
 import type { PtyExitResult } from "../utils/pty-exited-promise";
 import { hasUncertainProviderToolOutcome } from "@/lib/chat/agent-long-provider-retry";
 
@@ -959,6 +964,44 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(handle.sendInputCalls).toHaveLength(callsBeforeSend);
   });
 
+  test("delivers automatically reviewed input in subagent scopes where ptyScopeId differs from chatId", async () => {
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const requestToolApproval = jest.fn(async () => ({
+      approved: true as const,
+      approvalId: "human-setup",
+      sandboxIdentity: "e2b" as const,
+    }));
+    const { context } = makeContext({ sandbox: e2b, requestToolApproval });
+    context.ptyScopeId = "subagent-scope-1";
+    const sessionId = await createSession(context, handle);
+    const callsBeforeSend = handle.sendInputCalls.length;
+    requestToolApproval.mockClear();
+    handle.emit(new TextEncoder().encode("Proceed? [y/N] "));
+    requestToolApproval.mockResolvedValue({
+      approved: true as const,
+      approvalId: "auto-review-subagent",
+      sandboxIdentity: "e2b" as const,
+      approvalSource: "auto_review" as const,
+    });
+
+    const result = (await runTool(createInteractTerminalSession(context), {
+      action: "send",
+      session: sessionId,
+      input: "y\n",
+    })) as { result: { error?: string } };
+
+    expect(requestToolApproval).toHaveBeenCalledTimes(1);
+    expect(requestToolApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "terminal_interact",
+        target: `send to ${sessionId}: y\n`,
+      }),
+    );
+    expect(result.result.error).toBeUndefined();
+    expect(handle.sendInputCalls).toHaveLength(callsBeforeSend + 1);
+  });
+
   test("does not kill an automatically reviewed session if terminal state changes during review", async () => {
     const e2b = makeFakeE2BSandbox();
     const handle = makeFakeHandle();
@@ -1290,7 +1333,7 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     const e2b = makeFakeE2BSandbox();
     const handle = makeFakeHandle();
 
-    const { context, ptySessionManager } = makeContext({ sandbox: e2b });
+    const { context } = makeContext({ sandbox: e2b });
     const sessionId = await createSession(context, handle);
 
     // Resolve the exit — the handle.exited promise settles.
@@ -1531,5 +1574,162 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       expect(output.result).not.toHaveProperty("executionOutcome");
       expect(output.result.error).not.toMatch(/may still be running/);
     }
+  });
+
+  test("omits rawSnapshot when output has no ANSI codes and caps ANSI rawSnapshot to 32 KiB", async () => {
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const { context } = makeContext({ sandbox: e2b });
+    const sessionId = await createSession(context, handle);
+    const tool = createInteractTerminalSession(context);
+
+    // Plain ANSI-free output should omit rawSnapshot entirely (identical to sessionSnapshot).
+    handle.emit(new TextEncoder().encode("plain line 1\nplain line 2\n"));
+    await new Promise((r) => setTimeout(r, 10));
+
+    const plainView = (await runTool(tool, {
+      action: "view",
+      session: sessionId,
+    })) as { result: Record<string, unknown> };
+    expect(plainView.result.sessionSnapshot).toContain("plain line 1");
+    expect(plainView.result).not.toHaveProperty("rawSnapshot");
+
+    const plainWait = (await runTool(tool, {
+      action: "wait",
+      session: sessionId,
+      timeout: 0.05,
+    })) as { result: Record<string, unknown> };
+    expect(plainWait.result).not.toHaveProperty("rawSnapshot");
+
+    // Large ANSI-colored output (> 64 KiB) should retain rawSnapshot capped at <= 32 KiB UTF-8.
+    const ansiChunk =
+      "\x1b[32m✓ scan-result-😀-line-padding-0123456789\x1b[0m\n".repeat(1_500);
+    expect(Buffer.byteLength(ansiChunk, "utf8")).toBeGreaterThan(64 * 1024);
+    handle.emit(new TextEncoder().encode(ansiChunk));
+    await new Promise((r) => setTimeout(r, 10));
+
+    const ansiView = (await runTool(tool, {
+      action: "view",
+      session: sessionId,
+    })) as { result: { rawSnapshot?: string; sessionSnapshot: string } };
+    expect(typeof ansiView.result.rawSnapshot).toBe("string");
+    expect(
+      Buffer.byteLength(ansiView.result.rawSnapshot!, "utf8"),
+    ).toBeLessThanOrEqual(32 * 1024);
+    expect(ansiView.result.rawSnapshot).toContain("\x1b[32m");
+    expect(ansiView.result.rawSnapshot).not.toContain("\uFFFD");
+
+    // Model output must omit rawSnapshot and sessionSnapshot (UI-only xterm replay),
+    // while keeping bounded output for the model and full sessionSnapshot for UI persistence.
+    const modelOutput = await (tool.toModelOutput as any)({ output: ansiView });
+    const parsedModelResult = JSON.parse(modelOutput.value).result;
+    expect(parsedModelResult).not.toHaveProperty("rawSnapshot");
+    expect(parsedModelResult).not.toHaveProperty("sessionSnapshot");
+    expect(parsedModelResult.output).toContain("scan-result");
+  });
+
+  test("does not re-stream full prior ring buffer as data-terminal on repeated send/wait/view calls", async () => {
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const { context, writerWrites } = makeContext({ sandbox: e2b });
+    const sessionId = await createSession(context, handle);
+    const tool = createInteractTerminalSession(context);
+
+    // Fill buffer with 64 KiB and consume via an initial wait.
+    const initialBulk = "initial-output-line-0123456789abcdef\n".repeat(2_000);
+    handle.emit(new TextEncoder().encode(initialBulk));
+    await new Promise((r) => setTimeout(r, 10));
+    await runTool(tool, { action: "wait", session: sessionId, timeout: 0.05 });
+
+    // Clear recorded stream writes; subsequent view/wait/send must NOT replay the 64 KiB buffer.
+    writerWrites.length = 0;
+
+    await runTool(tool, { action: "view", session: sessionId });
+    const viewTerminalWrites = writerWrites.filter(
+      (w: any) => w?.type === "data-terminal",
+    );
+    expect(viewTerminalWrites).toHaveLength(0);
+
+    await runTool(tool, { action: "wait", session: sessionId, timeout: 0.05 });
+    const waitTerminalBytes = writerWrites
+      .filter((w: any) => w?.type === "data-terminal")
+      .reduce((sum, w: any) => sum + String(w.data?.terminal ?? "").length, 0);
+    expect(waitTerminalBytes).toBe(0);
+
+    await runTool(tool, {
+      action: "send",
+      session: sessionId,
+      input: "whoami\n",
+    });
+    const sendTerminalBytes = writerWrites
+      .filter((w: any) => w?.type === "data-terminal")
+      .reduce((sum, w: any) => sum + String(w.data?.terminal ?? "").length, 0);
+    expect(sendTerminalBytes).toBe(0);
+  });
+
+  test("redacts a saved login token longer than DEFAULT_PTY_COLS across sessionSnapshot and wait/view results", async () => {
+    const longToken = `synthetic-long-session-${"K".repeat(DEFAULT_PTY_COLS + 25)}-end88`;
+    const redactor = new SavedLoginRedactor();
+    redactor.add([longToken]);
+
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const { context, writerWrites } = makeContext({ sandbox: e2b });
+    const guarded = guardSavedLoginOutput(context.writer, redactor);
+    context.writer = guarded.writer;
+    context.redactSavedLoginText = (text) => redactor.redact(text);
+
+    const sessionId = await createSession(context, handle);
+    const tools = guarded.guardTools({
+      interact_terminal_session: createInteractTerminalSession(context),
+    });
+    const tool = tools.interact_terminal_session as ReturnType<
+      typeof createInteractTerminalSession
+    >;
+
+    // Prior context is consumed before waitForOutput. Deliver this delta
+    // during the wait so truncating first would leave a partial token.
+    const head = Math.floor(8192 * 0.7);
+    const delta = "x".repeat(head - 40) + longToken + "y".repeat(3000);
+    mockWaitForOutput.mockImplementationOnce(async (...args) => {
+      handle.emit(new TextEncoder().encode(delta));
+      return immediateWaitForOutput(...args);
+    });
+
+    const waitRes = (await runTool(tool, {
+      action: "wait",
+      session: sessionId,
+      timeout: 0.05,
+    })) as { result: { output: string; sessionSnapshot: string } };
+    expect(waitRes.result.output).toContain(SAVED_LOGIN_REDACTION);
+    expect(waitRes.result.output).toContain("[truncated");
+    expect(waitRes.result.output).not.toContain("synthetic-long-session-");
+    expect(waitRes.result.output).not.toContain("-end88");
+    expect(waitRes.result.sessionSnapshot).toContain(SAVED_LOGIN_REDACTION);
+    expect(waitRes.result.sessionSnapshot).not.toContain(
+      "synthetic-long-session-",
+    );
+    expect(waitRes.result.sessionSnapshot).not.toContain("-end88");
+
+    const viewRes = (await runTool(tool, {
+      action: "view",
+      session: sessionId,
+    })) as { result: { output: string; sessionSnapshot: string } };
+    expect(viewRes.result.output).toContain(SAVED_LOGIN_REDACTION);
+    expect(viewRes.result.output).not.toContain("synthetic-long-session-");
+    expect(viewRes.result.output).not.toContain("-end88");
+    expect(viewRes.result.sessionSnapshot).toContain(SAVED_LOGIN_REDACTION);
+    expect(viewRes.result.sessionSnapshot).not.toContain(
+      "synthetic-long-session-",
+    );
+    expect(viewRes.result.sessionSnapshot).not.toContain("-end88");
+
+    const streamed = writerWrites
+      .filter((w: any) => w?.type === "data-terminal")
+      .map((w: any) => String(w.data?.terminal ?? ""))
+      .join("");
+    expect(streamed).toContain(SAVED_LOGIN_REDACTION);
+    expect(streamed).not.toContain("synthetic-long-session-");
+    expect(streamed).not.toContain("-end88");
   });
 });

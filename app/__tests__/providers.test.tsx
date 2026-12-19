@@ -9,7 +9,7 @@ import {
   jest,
 } from "@jest/globals";
 import { render, waitFor } from "@testing-library/react";
-import { useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import {
   createPostHogIdentitySignature,
   POSTHOG_IDENTITY_SIGNATURE_STORAGE_KEY,
@@ -181,6 +181,13 @@ describe("PostHogProvider", () => {
         capture_pageview: false,
         autocapture: false,
         advanced_disable_feature_flags: true,
+        disable_surveys: true,
+        disable_conversations: true,
+        disable_product_tours: true,
+        capture_dead_clicks: false,
+        capture_performance: false,
+        enable_heatmaps: false,
+        disable_external_dependency_loading: false,
       }),
     );
     expect(posthog.set_config).not.toHaveBeenCalled();
@@ -364,6 +371,28 @@ describe("PostHogProvider", () => {
     });
     expect(stopSnapshot?.properties).toEqual(stopSnapshotProperties);
     expect(JSON.stringify(stopSnapshot)).not.toContain("private");
+    const auth = {
+      save_auth_v1_request_convex_auth_state: "authenticated",
+      save_auth_v1_convex_auth_state: "loading",
+      save_auth_v1_request_provider_state: "ready",
+      save_auth_v1_provider_state: "token_recovery",
+    };
+    jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-123");
+    jest.mocked(getIdentifiedAnalyticsUserId).mockReturnValue("user-123");
+    for (const distinct_id of ["user-123", "other"]) {
+      const base = {
+        ...stopSnapshotProperties,
+        distinct_id,
+        save_outcome: "rejected",
+      };
+      const event = config.before_send({
+        event: "chat_stop_snapshot_save_outcome",
+        properties: { ...base, ...auth, $current_url: "private" },
+      });
+      expect(event?.properties).toEqual(
+        distinct_id === "user-123" ? { ...base, ...auth } : base,
+      );
+    }
     const diffProperties = {
       token: "test-ingestion-token",
       distinct_id: "user-123",
@@ -702,6 +731,155 @@ describe("PostHogProvider", () => {
       event: "ordinary_event",
       properties: { retained: "value" },
     });
+    view.unmount();
+  });
+
+  it("exports only the committed owner's strict project create auth diagnostic", async () => {
+    const posthog = {
+      __loaded: false,
+      init: jest.fn(),
+      set_config: jest.fn(),
+      opt_in_capturing: jest.fn(),
+      has_opted_out_capturing: jest.fn(() => false),
+      identify: jest.fn(),
+      sessionRecordingStarted: jest.fn(() => false),
+      startSessionRecording: jest.fn(),
+      stopSessionRecording: jest.fn(),
+      reset: jest.fn(),
+      opt_out_capturing: jest.fn(),
+    };
+    jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-123");
+    jest.mocked(getIdentifiedAnalyticsUserId).mockReturnValue("user-123");
+    mockLoadPostHogClient.mockResolvedValue(posthog);
+    const view = render(
+      <PostHogProvider analyticsAllowed>child</PostHogProvider>,
+    );
+    await waitFor(() => expect(posthog.init).toHaveBeenCalledTimes(1));
+    const { before_send: beforeSend } = posthog.init.mock.calls[0][1] as {
+      before_send: (event: unknown) => Record<string, unknown> | null;
+    };
+
+    const retained = {
+      token: "phc_test",
+      distinct_id: "user-123",
+      project_create_auth_diagnostic_version: 1,
+      request_convex_auth_state: "authenticated",
+      convex_auth_state: "authenticated",
+      request_provider_state: "ready",
+      provider_state: "ready",
+      request_token_mode: "ordinary",
+      request_token_outcome: "token",
+      request_token_result: "token",
+      request_token_age: "lt_1m",
+      request_token_context: "same",
+      token_attempt: "same",
+    };
+    const enriched = (properties: Record<string, unknown>) => ({
+      event: "project_create_auth_diagnostic",
+      properties: {
+        ...properties,
+        $current_url: "https://hackerai.co/c/private",
+        $pathname: "/c/private",
+      },
+    });
+
+    const sanitized = beforeSend(enriched(retained));
+    expect(sanitized).toEqual({
+      event: "project_create_auth_diagnostic",
+      properties: retained,
+    });
+    expect(JSON.stringify(sanitized)).not.toContain("private");
+    expect(
+      beforeSend(enriched({ ...retained, distinct_id: "user-other" })),
+    ).toBeNull();
+    view.unmount();
+  });
+
+  const mutationAuthFields = {
+    request_token_mode: "ordinary",
+    request_token_outcome: "token",
+    request_token_result: "token",
+    request_token_age: "lt_1m",
+    request_token_context: "same",
+    token_attempt: "same",
+  };
+  it.each<[string, Record<string, unknown>]>([
+    [
+      "feedback_create_auth_diagnostic",
+      { feedback_create_auth_diagnostic_version: 1, ...mutationAuthFields },
+    ],
+    [
+      "remote_control_get_token_auth_diagnostic",
+      {
+        remote_control_get_token_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+      },
+    ],
+    [
+      "chat_edit_save_rejected",
+      {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+      },
+    ],
+    [
+      "chat_persistence_check_rejected",
+      {
+        chat_persistence_check_rejected_version: 1,
+        caller: "retry",
+        convex_request_id: "0123456789abcdef",
+      },
+    ],
+  ])("exports only the committed owner's strict %s", async (event, fields) => {
+    const posthog = {
+      __loaded: false,
+      init: jest.fn(),
+      set_config: jest.fn(),
+      opt_in_capturing: jest.fn(),
+      has_opted_out_capturing: jest.fn(() => false),
+      identify: jest.fn(),
+      sessionRecordingStarted: jest.fn(() => false),
+      startSessionRecording: jest.fn(),
+      stopSessionRecording: jest.fn(),
+      reset: jest.fn(),
+      opt_out_capturing: jest.fn(),
+    };
+    jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-123");
+    jest.mocked(getIdentifiedAnalyticsUserId).mockReturnValue("user-123");
+    mockLoadPostHogClient.mockResolvedValue(posthog);
+    const view = render(
+      <PostHogProvider analyticsAllowed>child</PostHogProvider>,
+    );
+    await waitFor(() => expect(posthog.init).toHaveBeenCalledTimes(1));
+    const { before_send: beforeSend } = posthog.init.mock.calls[0][1] as {
+      before_send: (event: unknown) => Record<string, unknown> | null;
+    };
+
+    const retained = {
+      token: "phc_test",
+      distinct_id: "user-123",
+      request_convex_auth_state: "authenticated",
+      convex_auth_state: "authenticated",
+      request_provider_state: "ready",
+      provider_state: "ready",
+      ...fields,
+    };
+    const enriched = (properties: Record<string, unknown>) => ({
+      event,
+      properties: {
+        ...properties,
+        $current_url: "https://hackerai.co/c/private",
+        $pathname: "/c/private",
+        chat_id: "private-chat",
+      },
+    });
+
+    const sanitized = beforeSend(enriched(retained));
+    expect(sanitized).toEqual({ event, properties: retained });
+    expect(JSON.stringify(sanitized)).not.toContain("private");
+    expect(
+      beforeSend(enriched({ ...retained, distinct_id: "user-other" })),
+    ).toBeNull();
     view.unmount();
   });
 
@@ -1649,6 +1827,135 @@ describe("X referral consent and identity continuity", () => {
       posthog.capture.mock.invocationCallOrder[0],
     );
     expect(posthog.identify).not.toHaveBeenCalled();
+  });
+});
+
+describe("checkout recovery email click-through", () => {
+  const { checkoutRecoveryResumeUrl } =
+    require("@/lib/checkout-recovery-mail") as typeof import("@/lib/checkout-recovery-mail");
+  const originalFetch = global.fetch;
+  const fetchMock = jest.fn<typeof fetch>(() =>
+    Promise.resolve({ ok: true } as Response),
+  );
+  const sentProperties = (call = 0) =>
+    JSON.parse(String(fetchMock.mock.calls[call][1]?.body)).batch[0].properties;
+  const landFromEmail = (plan: string) => {
+    const url = new URL(checkoutRecoveryResumeUrl("https://hackerai.co", plan));
+    window.history.replaceState(
+      {},
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
+    );
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({ ok: true } as Response);
+    global.fetch = fetchMock;
+    sessionStorage.clear();
+    mockUseAuth.mockReturnValue({ user: null });
+    mockGetPostHogClient.mockReturnValue(null);
+    // The SDK never finishes loading: the click must not depend on it.
+    mockLoadPostHogClient.mockReturnValue(new Promise(() => {}));
+    jest.spyOn(document, "referrer", "get").mockReturnValue("");
+    jest.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0");
+  });
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("sends a signed-out Team arrival before a child sign-in redirect, without the SDK", () => {
+    landFromEmail("team-yearly-plan");
+    let fetchesAtRedirect = -1;
+    // Like HomePageClient: a passive effect leaves for sign-in immediately.
+    function SignInRedirect() {
+      useEffect(() => {
+        fetchesAtRedirect = fetchMock.mock.calls.length;
+        window.history.replaceState({}, "", "/signup?intent=pricing");
+      }, []);
+      return null;
+    }
+    render(
+      <PostHogProvider analyticsAllowed>
+        <SignInRedirect />
+      </PostHogProvider>,
+    );
+
+    expect(fetchesAtRedirect).toBe(1);
+    expect(mockLoadPostHogClient).not.toHaveBeenCalled();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://us.i.posthog.com/i/v0/e/");
+    expect(init).toMatchObject({
+      method: "POST",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+      keepalive: true,
+    });
+    expect(sentProperties()).toEqual({
+      token: "phc_test",
+      distinct_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      recovery_plan_scope: "team",
+      recovery_click_version: 1,
+      $process_person_profile: false,
+      $geoip_disable: true,
+    });
+  });
+
+  it("sends nothing without consent, touches no click storage, and does not replay after navigating away", () => {
+    landFromEmail("pro-monthly-plan");
+    const getItem = jest.spyOn(Storage.prototype, "getItem");
+    const setItem = jest.spyOn(Storage.prototype, "setItem");
+    const view = render(
+      <PostHogProvider analyticsAllowed={false}>content</PostHogProvider>,
+    );
+    const clickKeys = [...getItem.mock.calls, ...setItem.mock.calls].filter(
+      ([key]) => key.includes("checkout-recovery"),
+    );
+    expect(clickKeys).toEqual([]);
+
+    window.history.replaceState({}, "", "/c/next-chat");
+    view.rerender(<PostHogProvider analyticsAllowed>content</PostHogProvider>);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends a signed-in arrival once with the account id across rerender and same-tab reload", () => {
+    landFromEmail("pro-monthly-plan");
+    mockUseAuth.mockReturnValue({ user: { id: "recovery-member" } });
+    const view = render(
+      <PostHogProvider analyticsAllowed>content</PostHogProvider>,
+    );
+    view.rerender(<PostHogProvider analyticsAllowed>other</PostHogProvider>);
+    view.unmount();
+    render(<PostHogProvider analyticsAllowed>content</PostHogProvider>);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentProperties()).toMatchObject({
+      distinct_id: "recovery-member",
+      recovery_plan_scope: "individual",
+    });
+  });
+
+  it("does not throw or resend after sign-in when storage is blocked and fetch fails", () => {
+    landFromEmail("pro-monthly-plan");
+    for (const method of ["getItem", "setItem", "removeItem"] as const)
+      jest.spyOn(Storage.prototype, method).mockImplementation(() => {
+        throw new Error("SecurityError");
+      });
+    fetchMock.mockImplementation(() => {
+      throw new TypeError("blocked");
+    });
+    const view = render(
+      <PostHogProvider analyticsAllowed>content</PostHogProvider>,
+    );
+    mockUseAuth.mockReturnValue({ user: { id: "recovery-signup" } });
+    view.rerender(<PostHogProvider analyticsAllowed>content</PostHogProvider>);
+
+    expect(view.container.textContent).toBe("content");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -2855,5 +3162,46 @@ describe("React boundary failure context", () => {
       hackerai_react_boundary_recent_catch_state: "unavailable",
       hackerai_react_boundary_chat_content_mounted: false,
     });
+  });
+
+  it("blocks external PostHog script loading when session recording is ineligible", async () => {
+    mockUseGlobalState.mockReturnValue({
+      subscription: "free",
+    });
+    const posthog = {
+      __loaded: false,
+      init: jest.fn(),
+      set_config: jest.fn(),
+      opt_in_capturing: jest.fn(),
+      has_opted_out_capturing: jest.fn(() => false),
+      identify: jest.fn(),
+      sessionRecordingStarted: jest.fn(() => false),
+      startSessionRecording: jest.fn(),
+      stopSessionRecording: jest.fn(),
+      reset: jest.fn(),
+      opt_out_capturing: jest.fn(),
+    };
+    mockLoadPostHogClient.mockResolvedValue(posthog);
+
+    render(
+      <PostHogProvider analyticsAllowed>
+        <div>child</div>
+      </PostHogProvider>,
+    );
+
+    await waitFor(() => expect(posthog.init).toHaveBeenCalledTimes(1));
+    expect(posthog.init).toHaveBeenCalledWith(
+      "phc_test",
+      expect.objectContaining({
+        disable_surveys: true,
+        disable_conversations: true,
+        disable_product_tours: true,
+        capture_dead_clicks: false,
+        capture_performance: false,
+        enable_heatmaps: false,
+        disable_external_dependency_loading: true,
+      }),
+    );
+    expect(posthog.startSessionRecording).not.toHaveBeenCalled();
   });
 });

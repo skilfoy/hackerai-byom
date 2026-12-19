@@ -1,5 +1,10 @@
 "use server";
 
+import {
+  resolvePendingUltraUpgrade,
+  uniqueUpgradeCustomer,
+} from "@/lib/billing/pending-ultra-upgrade";
+import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { annualSwitchTier } from "@/lib/billing/annual-switch";
 import { stripe } from "../../app/api/stripe";
 import { isExpectedBillingContextError } from "@/lib/actions/billing-action-errors";
@@ -65,14 +70,20 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
   const subscriptions: Awaited<
     ReturnType<typeof stripe.subscriptions.list>
   >["data"] = [];
+  const currentSubscriptions: Array<
+    (typeof subscriptions)[number] & { status: CurrentSubscriptionStatus }
+  > = [];
   try {
     let startingAfter: string | undefined;
-    // Use the same bounded complete history as canceled-renewal recovery.
+    // Omitting `status` makes Stripe return only non-canceled subscriptions
+    // (active, trialing, past_due, unpaid, incomplete, paused), avoiding
+    // downloading and deep-expanding canceled subscription history on every
+    // billing check. Canceled renewal risk is checked separately below only
+    // when no current subscription exists.
     for (let page = 0; page < 10; page += 1) {
       const history = await stripe.subscriptions.list({
         customer: stripeCustomerId,
-        status: "all",
-        limit: 100,
+        limit: 10,
         ...(startingAfter && { starting_after: startingAfter }),
         expand: [
           "data.items.data.price",
@@ -82,6 +93,14 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
         ],
       });
       subscriptions.push(...history.data);
+      for (const subscription of history.data) {
+        if (hasCurrentSubscriptionStatus(subscription)) {
+          currentSubscriptions.push(subscription);
+        }
+      }
+      if (currentSubscriptions.length > 1) {
+        break;
+      }
       if (!history.has_more) break;
       startingAfter = history.data.at(-1)?.id;
       if (!startingAfter || page === 9) {
@@ -98,9 +117,6 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     });
     throw error;
   }
-  const currentSubscriptions = subscriptions.filter(
-    hasCurrentSubscriptionStatus,
-  );
   // A customer can temporarily retain overlapping subscriptions after checkout
   // or migration. Never choose a card-recovery target from ambiguous or partial
   // history; both Account settings and blocked chat must request billing review.
@@ -137,6 +153,42 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     };
   }
 
+  // Reuse the existing status lookup. Only an actual pending update warrants
+  // checking the payer and payment attempt. Never cache a hosted payment URL.
+  let pendingUltraUpgrade: SubscriptionCancellationStatus["pendingUltraUpgrade"];
+  let upgradeLookupUnavailable = false;
+  if (currentSubscription.pending_update && subscriptions.length === 1) {
+    try {
+      const [customers, suspended] = await Promise.all([
+        stripe.customers.list({ email: context.user.email, limit: 10 }),
+        hasActiveSuspensionForUser(context.user.id),
+      ]);
+      const customer = uniqueUpgradeCustomer(
+        customers,
+        context.organizationId,
+        stripeCustomerId,
+      );
+      if (!suspended && customer) {
+        const recovery = await resolvePendingUltraUpgrade(
+          stripe,
+          currentSubscription,
+          customer,
+          {
+            userId: context.user.id,
+            email: context.user.email,
+            organizationId: context.organizationId,
+          },
+        );
+        pendingUltraUpgrade = recovery?.offer;
+      }
+    } catch {
+      upgradeLookupUnavailable = true;
+      phLogger.error("billing_upgrade_lookup_failed", {
+        event: "billing_upgrade_lookup_failed",
+        ...billingFields,
+      });
+    }
+  }
   const invoice = currentSubscription.latest_invoice;
   const renewalPaymentRequired =
     ["past_due", "unpaid"].includes(currentSubscription.status) &&
@@ -226,6 +278,8 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
   });
   return {
     billingAccountAvailable: true,
+    ...(pendingUltraUpgrade && { pendingUltraUpgrade }),
+    ...(upgradeLookupUnavailable && { upgradeLookupUnavailable }),
     ...(renewalPaymentRequired &&
       typeof invoice === "object" &&
       invoice && {

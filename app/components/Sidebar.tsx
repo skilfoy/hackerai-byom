@@ -18,6 +18,7 @@ import SidebarUserNav from "./SidebarUserNav";
 import SidebarHeaderContent from "./SidebarHeader";
 import { SidebarChatSections } from "./SidebarChatSections";
 import { useProjects } from "../hooks/useProjects";
+import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
 import { SidebarProjectListProvider } from "../contexts/SidebarProjectList";
 
 /** Chat list data lifted from parent so the subscription stays active when sidebar closes. */
@@ -30,7 +31,13 @@ const ChatListContent: FC<{
   chatListData: ChatListData;
   projectListData: ProjectListData;
   isVisible?: boolean;
-}> = ({ chatListData, projectListData, isVisible = true }) => {
+  fixedDesktopWidth?: boolean;
+}> = ({
+  chatListData,
+  projectListData,
+  isVisible = true,
+  fixedDesktopWidth = false,
+}) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -57,7 +64,9 @@ const ChatListContent: FC<{
 
   return (
     <div
-      className="sidebar-chat-scroll h-full min-w-0 overflow-y-auto overflow-x-hidden"
+      className={`sidebar-chat-scroll h-full min-w-0 overflow-y-auto overflow-x-hidden ${
+        fixedDesktopWidth ? "w-[284px]" : ""
+      }`}
       ref={scrollContainerRef}
       data-testid="sidebar-chat-list-scroll-container"
     >
@@ -115,6 +124,7 @@ const DesktopSidebarContent: FC<{
               }`}
               aria-hidden={isCollapsed}
               inert={isCollapsed}
+              data-sidebar-list-hidden={isCollapsed ? "true" : undefined}
               data-testid="sidebar-chat-list-visibility"
             >
               {/* Keep project subscriptions and section state alive across collapse. */}
@@ -122,6 +132,7 @@ const DesktopSidebarContent: FC<{
                 chatListData={chatListData}
                 projectListData={projectListData}
                 isVisible={!isCollapsed}
+                fixedDesktopWidth={!isMobile}
               />
             </div>
           </SidebarGroupContent>
@@ -171,7 +182,10 @@ const MainSidebar: FC<{
   // Mobile overlay version - simplified without Sidebar wrapper
   if (isMobileOverlay) {
     return (
-      <>
+      <ChatLayoutListsProvider
+        chatListData={chatListData}
+        projectListData={projectListData}
+      >
         <div className="flex flex-col h-full w-full bg-sidebar border-r">
           {/* Header with Actions */}
           <SidebarHeaderContent
@@ -196,17 +210,22 @@ const MainSidebar: FC<{
             <SidebarUserNav isCollapsed={false} />
           </div>
         </div>
-      </>
+      </ChatLayoutListsProvider>
     );
   }
 
   return (
-    <DesktopSidebarContent
-      isMobile={isMobile ?? false}
-      handleCloseSidebar={handleCloseSidebar}
+    <ChatLayoutListsProvider
       chatListData={chatListData}
       projectListData={projectListData}
-    />
+    >
+      <DesktopSidebarContent
+        isMobile={isMobile ?? false}
+        handleCloseSidebar={handleCloseSidebar}
+        chatListData={chatListData}
+        projectListData={projectListData}
+      />
+    </ChatLayoutListsProvider>
   );
 };
 

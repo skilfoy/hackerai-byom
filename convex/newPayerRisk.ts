@@ -1,19 +1,15 @@
 import { paginationOptsValidator } from "convex/server";
-import { getDocumentSize, v } from "convex/values";
+import { v } from "convex/values";
+import { reviewArchiveSince } from "./lib/evidenceHolds";
+import { evidenceEnabled } from "./lib/newPayerEvidence";
 import { query } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
-import { extractMessageTextWithCoverage } from "./lib/messageText";
+import { readReviewMessageExcerpt } from "./lib/reviewMessageExcerpt";
 import {
+  MAX_FIRST_DAY_ROWS,
   NEW_PAYER_FREE_USE_WINDOW_MS,
   NEW_PAYER_SCORE_DELAY_MS,
 } from "../lib/abuse/new-payer-risk";
-
-/**
- * Bounds one read (Convex caps bytes read per query). Heavy users log a few
- * hundred requests a day; past this the totals are lower bounds and
- * `truncated` says so.
- */
-const MAX_FIRST_DAY_ROWS = 2_000;
 
 /**
  * Usage counts for a new payer's risk score: whether the user sent or received
@@ -35,6 +31,7 @@ export const usageSummary = query({
     firstDayCostDollars: v.number(),
     firstDayChats: v.number(),
     truncated: v.boolean(),
+    supportsEvidence: v.optional(v.boolean()),
     firstDayRecords: v.optional(
       v.object({ ask: v.number(), agent: v.number(), unknown: v.number() }),
     ),
@@ -82,6 +79,9 @@ export const usageSummary = query({
     }
 
     return {
+      ...((await evidenceEnabled(args.userId))
+        ? { supportsEvidence: true }
+        : {}),
       usedBeforePaying: before !== null,
       firstDayCostDollars: cost,
       firstDayChats: chats.size,
@@ -91,32 +91,33 @@ export const usageSummary = query({
   },
 });
 
-/** Text messages returned for one review. */
-const MAX_REVIEW_MESSAGES = 120;
-const MAX_REVIEW_MESSAGE_CHARS = 4_000;
 /**
- * Stops the scan well inside Convex's per-query read limit. Agent messages can
- * carry large tool output, so the budget counts whole stored documents.
+ * Per-message text limits. The scheduled review's prompt budget is small, so
+ * it clips each message. The explanation of a flagged account reads each
+ * message up to four times longer, so one long request does not leave its
+ * coverage partial, and stops at its whole prompt budget (MAX_EXPLANATION_CHARS
+ * in lib/abuse/new-payer-explain.ts).
  */
-const REVIEW_READ_BYTES = 6 * 1024 * 1024;
-/**
- * Distinct chats checked for deletion. Each check is one index read, so this
- * keeps the query far below Convex's per-query index range limit.
- */
-const MAX_REVIEW_CHAT_LOOKUPS = 500;
+const REVIEW_READS = {
+  review: { messageChars: 4_000, totalChars: Number.POSITIVE_INFINITY },
+  explanation: { messageChars: 16_000, totalChars: 500_000 },
+} as const;
 
 /**
  * Visible text of a new payer's messages from the week before their first
  * payment through the day after, oldest first, for the AI review of
- * accounts the risk score selects. Copied and hidden messages, tool, reasoning
- * and file parts, and chats being deleted are left out. The caller redacts
- * the text before any model sees it and stores only the review's labels.
+ * accounts the risk score selects. See readReviewMessageExcerpt for what is
+ * left out. The caller redacts the text before any model sees it and stores
+ * only the review's labels.
  */
 export const reviewMessages = query({
   args: {
     serviceKey: v.string(),
     userId: v.string(),
     paidAt: v.number(),
+    scheduledRunId: v.optional(v.string()),
+    /** Absent for the scheduled review; see REVIEW_READS. */
+    read: v.optional(v.literal("explanation")),
   },
   returns: v.object({
     messages: v.array(
@@ -126,61 +127,19 @@ export const reviewMessages = query({
       }),
     ),
     truncated: v.boolean(),
+    recoveredCount: v.optional(v.number()),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-
-    const messages: { role: "user" | "assistant"; text: string }[] = [];
-    const chatDeleting = new Map<string, boolean>();
-    let bytesRead = 0;
-    let truncated = false;
-    for await (const message of ctx.db
-      .query("messages")
-      .withIndex("by_user_id", (q) =>
-        q
-          .eq("user_id", args.userId)
-          .gte("_creationTime", args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS)
-          .lt("_creationTime", args.paidAt + NEW_PAYER_SCORE_DELAY_MS),
-      )
-      .order("asc")) {
-      if (
-        messages.length >= MAX_REVIEW_MESSAGES ||
-        bytesRead >= REVIEW_READ_BYTES
-      ) {
-        truncated = true;
-        break;
-      }
-      bytesRead += getDocumentSize(message);
-      // Forks and branches assign copies to the new chat owner while keeping
-      // the original text and role. Exclude those copies from review evidence.
-      if (
-        message.source_message_id !== undefined ||
-        message.is_hidden === true ||
-        (message.role !== "user" && message.role !== "assistant")
-      ) {
-        continue;
-      }
-      let deleting = chatDeleting.get(message.chat_id);
-      if (deleting === undefined) {
-        if (chatDeleting.size >= MAX_REVIEW_CHAT_LOOKUPS) {
-          truncated = true;
-          break;
-        }
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-          .unique();
-        deleting =
-          !chat || chat.user_id !== args.userId || !!chat.deletion_started_at;
-        chatDeleting.set(message.chat_id, deleting);
-      }
-      if (deleting) continue;
-      const { text, truncated: messageTruncated } =
-        extractMessageTextWithCoverage(message.parts, MAX_REVIEW_MESSAGE_CHARS);
-      truncated ||= messageTruncated;
-      if (text) messages.push({ role: message.role, text });
-    }
-    return { messages, truncated };
+    const archiveSince = await reviewArchiveSince(ctx.db, args);
+    return await readReviewMessageExcerpt(ctx, {
+      archiveSince,
+      userId: args.userId,
+      from: args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS,
+      to: args.paidAt + NEW_PAYER_SCORE_DELAY_MS,
+      keep: "oldest",
+      ...REVIEW_READS[args.read ?? "review"],
+    });
   },
 });
 

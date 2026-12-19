@@ -1,8 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useCallback } from "react";
+import { useLayoutEffect, useRef, useCallback } from "react";
 import { useAction, useConvexAuth } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Id } from "@/convex/_generated/dataModel";
-import { isSupportedImageMediaType } from "@/lib/utils/file-utils";
 import type { ChatMessage } from "@/types";
 import { useS3ActionDiagnostics } from "./useS3ActionDiagnostics";
 
@@ -13,6 +12,7 @@ interface CachedUrl {
 
 const URL_CACHE_EXPIRATION = 50 * 60 * 1000;
 const SIGNED_URL_SAFETY_MARGIN = 60 * 1000;
+export const MAX_CACHE_ENTRIES = 500;
 
 function getCacheLifetime(url: string): number {
   try {
@@ -85,45 +85,20 @@ function createRequest(): UrlRequest {
   return request;
 }
 
-function imageFileIds(messages: ChatMessage[]): string[] {
-  const ids = new Set<string>();
-  for (const message of messages) {
-    for (const file of message.fileDetails ?? []) {
-      if (
-        file.s3Key &&
-        file.mediaType &&
-        isSupportedImageMediaType(file.mediaType)
-      )
-        ids.add(file.fileId);
-    }
-    for (const part of message.parts) {
-      // Uploaded parts carry only their file ID; the server signs what exists.
-      if (
-        part.type === "file" &&
-        "fileId" in part &&
-        typeof part.fileId === "string" &&
-        !("storage" in part && part.storage === "local-desktop") &&
-        part.mediaType &&
-        isSupportedImageMediaType(part.mediaType)
-      )
-        ids.add(part.fileId);
-    }
-  }
-  return [...ids];
-}
-
 /**
  * Owns signed URLs for a chat's files.
  *
  * - `loadImageUrl` shares one request per file: everything asked for in the
- *   same tick, by mounted images or by the history prefetch, goes out in
- *   batches of up to 50. A file the batch cannot sign is asked for once on its
- *   own. Later ticks are sent without waiting for earlier batches.
- * - Images in the messages are requested as soon as authentication is ready.
+ *   same tick by mounted near-viewport images goes out in batches of up to 50.
+ *   A file the batch cannot sign is asked for once on its own. Later ticks are
+ *   sent without waiting for earlier batches.
+ * - Image URLs are signed lazily on demand as images approach the viewport
+ *   rather than eagerly prefetching the entire chat history.
  * - Fresh URLs are cached for at most 50 minutes, shortened for their signed
- *   lifetime, and expired entries are cleaned up periodically.
+ *   lifetime, lazily evicted on access, and bounded to MAX_CACHE_ENTRIES.
  */
-export function useFileUrlCache(messages: ChatMessage[]) {
+export function useFileUrlCache(_messages?: ChatMessage[]) {
+  void _messages;
   const { isAuthenticated, isLoading, isRefreshing } = useConvexAuth();
   const authReady = isAuthenticated && !isLoading && !isRefreshing;
   const getFileUrlsBatchAction = useAction(
@@ -158,27 +133,49 @@ export function useFileUrlCache(messages: ChatMessage[]) {
 
   // Get cached URL for a file (returns null if expired or not cached)
   const getCachedUrl = useCallback((fileId: string): string | null => {
-    const cached = urlCacheRef.current.get(fileId);
+    const cache = urlCacheRef.current;
+    const cached = cache.get(fileId);
     if (!cached) return null;
 
     if (Date.now() >= cached.expiresAt) {
-      urlCacheRef.current.delete(fileId);
+      cache.delete(fileId);
       return null;
     }
 
+    // Refresh recency for bounded LRU eviction.
+    cache.delete(fileId);
+    cache.set(fileId, cached);
     return cached.url;
   }, []);
 
   // Set/update cached URL for a file
   const setCachedUrl = useCallback((fileId: string, url: string) => {
+    const cache = urlCacheRef.current;
     const lifetime = getCacheLifetime(url);
     if (lifetime <= 0) {
-      urlCacheRef.current.delete(fileId);
+      cache.delete(fileId);
       return;
     }
+
+    const now = Date.now();
+    cache.delete(fileId);
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      // Lazily prune expired entries first before evicting active entries.
+      for (const [existingId, existing] of cache.entries()) {
+        if (now >= existing.expiresAt) {
+          cache.delete(existingId);
+        }
+      }
+      while (cache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+    }
+
     // Actions sign fresh URLs on demand. Start their TTL on receipt so server
     // and browser clock differences cannot extend or prematurely expire it.
-    urlCacheRef.current.set(fileId, { url, expiresAt: Date.now() + lifetime });
+    cache.set(fileId, { url, expiresAt: now + lifetime });
   }, []);
 
   const sendBatch = useCallback(
@@ -195,6 +192,7 @@ export function useFileUrlCache(messages: ChatMessage[]) {
       };
 
       let urls: Record<string, string> = {};
+      let batchError: unknown = null;
       try {
         const result = await getFileUrlsBatchAction({
           fileIds: fileIds as Array<Id<"files">>,
@@ -202,10 +200,12 @@ export function useFileUrlCache(messages: ChatMessage[]) {
         if (result && typeof result === "object") urls = result;
       } catch (error) {
         if (scope.signal.aborted) return;
+        batchError = error;
         console.error("Failed to load image URLs:", error);
       }
       if (scope.signal.aborted) return;
 
+      const missingFileIds: string[] = [];
       for (const fileId of fileIds) {
         const request = scope.requests.get(fileId);
         if (!request || request.settled) continue;
@@ -213,15 +213,70 @@ export function useFileUrlCache(messages: ChatMessage[]) {
           deliver(fileId, urls[fileId]);
           continue;
         }
-        // Ask once more on its own; a null answer means the file is gone.
-        getFileUrlAction({ fileId: fileId as Id<"files"> }).then(
-          (url) => deliver(fileId, url),
-          (error) => {
-            if (!request.settled && !scope.signal.aborted)
-              request.reject(error);
-          },
-        );
+        missingFileIds.push(fileId);
       }
+      if (missingFileIds.length === 0) return;
+
+      const isConcurrencyOrAuthFailure = (error: unknown) => {
+        const message =
+          error instanceof Error
+            ? error.message
+            : typeof error === "string"
+              ? error
+              : "";
+        return /too many concurrent requests|unauthenticated|unauthorized/i.test(
+          message,
+        );
+      };
+
+      // Do not turn a Convex concurrency-limit or auth batch failure into a 50x
+      // individual-action storm.
+      if (batchError && isConcurrencyOrAuthFailure(batchError)) {
+        for (const fileId of missingFileIds) {
+          const request = scope.requests.get(fileId);
+          if (request && !request.settled && !scope.signal.aborted) {
+            request.reject(batchError);
+          }
+        }
+        return;
+      }
+
+      // Ask once more per missing file with bounded concurrency so transient
+      // batch failures recover cleanly without flooding Convex with 50 parallel
+      // actions.
+      const MAX_FALLBACK_CONCURRENCY = 4;
+      let cursor = 0;
+      let abortFallbackError: unknown = null;
+      const runFallbackWorker = async () => {
+        while (cursor < missingFileIds.length && !scope.signal.aborted) {
+          const fileId = missingFileIds[cursor++];
+          const request = scope.requests.get(fileId);
+          if (!request || request.settled) continue;
+          if (abortFallbackError) {
+            request.reject(abortFallbackError);
+            continue;
+          }
+          try {
+            const url = await getFileUrlAction({
+              fileId: fileId as Id<"files">,
+            });
+            deliver(fileId, url);
+          } catch (error) {
+            if (!request.settled && !scope.signal.aborted) {
+              request.reject(error);
+            }
+            if (isConcurrencyOrAuthFailure(error)) {
+              abortFallbackError = error;
+            }
+          }
+        }
+      };
+
+      const workerCount = Math.min(
+        MAX_FALLBACK_CONCURRENCY,
+        missingFileIds.length,
+      );
+      await Promise.all(Array.from({ length: workerCount }, runFallbackWorker));
     },
     [getFileUrlAction, getFileUrlsBatchAction, setCachedUrl],
   );
@@ -260,29 +315,6 @@ export function useFileUrlCache(messages: ChatMessage[]) {
     (fileId: string) => requestImageUrl(fileId, true),
     [requestImageUrl],
   );
-
-  // Request every image in the history; mounted images share these requests.
-  // Settled failures are left alone so streamed renders do not repeat them.
-  useEffect(() => {
-    if (!authReady) return;
-    for (const fileId of imageFileIds(messages))
-      requestImageUrl(fileId, false).catch(() => {});
-  }, [messages, authReady, requestImageUrl]);
-
-  // Cleanup expired URLs periodically
-  useEffect(() => {
-    const cleanupInterval = setInterval(
-      () => {
-        const now = Date.now();
-        for (const [fileId, cached] of urlCacheRef.current.entries()) {
-          if (now >= cached.expiresAt) urlCacheRef.current.delete(fileId);
-        }
-      },
-      5 * 60 * 1000,
-    ); // Clean up every 5 minutes
-
-    return () => clearInterval(cleanupInterval);
-  }, []);
 
   return { getCachedUrl, setCachedUrl, loadImageUrl };
 }

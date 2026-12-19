@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach } from "@jest/globals";
 import {
   CONVERSATION_DRAFTS_STORAGE_KEY,
+  EMPTY_DRAFT_SNAPSHOT,
+  createDraftSnapshot,
+  replaceDraftIfCurrent,
+  writeConversationDraft,
   clearAllDrafts,
   getDraftAttachmentsById,
   getDraftContentById,
@@ -30,6 +34,12 @@ import {
   readSidebarTaskLastVisitedAt,
   subscribeSidebarTaskLastVisitedAt,
   AGENT_PERMISSION_MODE_STORAGE_KEY,
+  CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
+  clearAllChatComputerSidebarStates,
+  hasOpenChatComputerSidebarState,
+  readChatComputerSidebarState,
+  removeChatComputerSidebarState,
+  writeChatComputerSidebarState,
 } from "../client-storage";
 
 const STORAGE_KEY = "selected_model";
@@ -63,31 +73,47 @@ describe("client-storage selected model", () => {
       expect(window.localStorage.getItem(STORAGE_KEY)).toBe("hackerai-max");
     });
 
-    it("maps legacy gemini-3-flash and kimi-k2.6 both to hackerai-standard", () => {
+    it("maps legacy gemini-3-flash and kimi-k2.6 both to hackerai-fast", () => {
       window.localStorage.setItem(STORAGE_KEY, "gemini-3-flash");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
 
       window.localStorage.setItem(STORAGE_KEY, "kimi-k2.6");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
     });
 
-    it("migrates the short-lived hackerai-lite tier id to hackerai-standard", () => {
-      window.localStorage.setItem(STORAGE_KEY, "hackerai-lite");
-      expect(readSelectedModel()).toBe("hackerai-standard");
-      expect(window.localStorage.getItem(STORAGE_KEY)).toBe(
-        "hackerai-standard",
-      );
+    it.each(["hackerai-lite", "hackerai-standard"])(
+      "migrates the retired entry tier id %s to hackerai-fast",
+      (retiredId) => {
+        window.localStorage.setItem(STORAGE_KEY, retiredId);
+        expect(readSelectedModel()).toBe("hackerai-fast");
+        expect(window.localStorage.getItem(STORAGE_KEY)).toBe("hackerai-fast");
+      },
+    );
+
+    it("keeps the migrated tier when the store rejects the rewrite", () => {
+      window.localStorage.setItem(STORAGE_KEY, "hackerai-standard");
+      // A full or blocked store used to turn the saved choice into Auto.
+      const setItem = jest
+        .spyOn(Storage.prototype, "setItem")
+        .mockImplementation(() => {
+          throw new Error("QuotaExceededError");
+        });
+      try {
+        expect(readSelectedModel()).toBe("hackerai-fast");
+      } finally {
+        setItem.mockRestore();
+      }
     });
 
-    it("migrates removed Grok ids to hackerai-standard", () => {
+    it("migrates removed Grok ids to hackerai-fast", () => {
       window.localStorage.setItem(STORAGE_KEY, "grok-4.1");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
 
       window.localStorage.setItem(STORAGE_KEY, "grok-4.3");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
 
       window.localStorage.setItem(STORAGE_KEY, "grok-4.5");
-      expect(readSelectedModel()).toBe("hackerai-standard");
+      expect(readSelectedModel()).toBe("hackerai-fast");
     });
 
     it("does not match inherited Object.prototype keys via the legacy map", () => {
@@ -116,10 +142,8 @@ describe("client-storage selected model", () => {
     it("falls back to legacy selected_model_agent key when ask is missing", () => {
       window.localStorage.setItem(LEGACY_AGENT_KEY, "kimi-k2.6");
 
-      expect(readSelectedModel()).toBe("hackerai-standard");
-      expect(window.localStorage.getItem(STORAGE_KEY)).toBe(
-        "hackerai-standard",
-      );
+      expect(readSelectedModel()).toBe("hackerai-fast");
+      expect(window.localStorage.getItem(STORAGE_KEY)).toBe("hackerai-fast");
       expect(window.localStorage.getItem(LEGACY_AGENT_KEY)).toBeNull();
     });
 
@@ -625,5 +649,253 @@ describe("goal intent saved with a conversation draft", () => {
     setDraftGoalMode("chat", true);
     clearAllDrafts();
     expect(isDraftGoalModeById("chat")).toBe(false);
+  });
+});
+
+describe("whole-draft saves shared by tabs", () => {
+  beforeEach(() => window.localStorage.clear());
+
+  it("saves every field together and clears only the record a composer saved", () => {
+    const file = {
+      kind: "file" as const,
+      fileId: "file-a",
+      name: "a.txt",
+      mediaType: "text/plain",
+      size: 1,
+      timestamp: Date.now(),
+    };
+    const tabA = writeConversationDraft(
+      "chat",
+      createDraftSnapshot("Tab A goal", [file], true),
+    );
+    // Another tab saves its own draft: none of tab A's fields survive.
+    const tabB = writeConversationDraft(
+      "chat",
+      createDraftSnapshot("Tab B text", [], false),
+    );
+    expect(readDraftStore().drafts).toEqual([
+      { id: "chat", content: "Tab B text", timestamp: tabB!.timestamp },
+    ]);
+
+    expect(
+      replaceDraftIfCurrent("chat", tabA, EMPTY_DRAFT_SNAPSHOT),
+    ).toBeUndefined();
+    expect(getDraftContentById("chat")).toBe("Tab B text");
+
+    expect(replaceDraftIfCurrent("chat", tabB, EMPTY_DRAFT_SNAPSHOT)).toBe(
+      null,
+    );
+    expect(readDraftStore().drafts).toEqual([]);
+  });
+});
+
+describe("per-chat Computer sidebar state storage", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    clearAllChatComputerSidebarStates();
+  });
+
+  it("saves and restores exact per-chat Computer sidebar location and removes only the closed chat", () => {
+    writeChatComputerSidebarState(
+      "chat-a",
+      {
+        activeTab: "files",
+        activityToolCallId: "tc-2",
+        activityIndex: 1,
+        filesSource: "workspace",
+        workspacePath: "recon/nmap",
+        workspaceTree: false,
+        workspaceGrid: true,
+        capturedTabs: [{ capturedId: "cap-1", name: "report.md" }],
+      },
+      "user-1",
+    );
+    writeChatComputerSidebarState(
+      "chat-b",
+      {
+        activeTab: "activity",
+        activityToolCallId: "tc-9",
+        activityIndex: 4,
+      },
+      "user-1",
+    );
+
+    expect(hasOpenChatComputerSidebarState("chat-a", "user-1")).toBe(true);
+    expect(readChatComputerSidebarState("chat-a", "user-1")).toMatchObject({
+      open: true,
+      activeTab: "files",
+      activityToolCallId: "tc-2",
+      activityIndex: 1,
+      filesSource: "workspace",
+      workspacePath: "recon/nmap",
+      workspaceTree: false,
+      workspaceGrid: true,
+      capturedTabs: [{ capturedId: "cap-1", name: "report.md" }],
+    });
+
+    removeChatComputerSidebarState("chat-a", "user-1");
+    expect(readChatComputerSidebarState("chat-a", "user-1")).toBeUndefined();
+    expect(hasOpenChatComputerSidebarState("chat-a", "user-1")).toBe(false);
+    expect(readChatComputerSidebarState("chat-b", "user-1")).toMatchObject({
+      open: true,
+      activeTab: "activity",
+      activityToolCallId: "tc-9",
+      activityIndex: 4,
+    });
+  });
+
+  it("retains unsaved navigation in memory when an older snapshot is still on disk", () => {
+    writeChatComputerSidebarState("a", { activeTab: "activity" }, "user");
+    const write = jest
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      });
+    try {
+      writeChatComputerSidebarState("b", { activeTab: "files" }, "user");
+      expect(readChatComputerSidebarState("b", "user")?.activeTab).toBe(
+        "files",
+      );
+      expect(readChatComputerSidebarState("a", "user")?.activeTab).toBe(
+        "activity",
+      );
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("bounds both tab lists on disk without dropping an older selected tab", () => {
+    const capturedTabs = Array.from({ length: 21 }, (_, index) => ({
+      capturedId: String(index),
+      name: `file-${index}`,
+    }));
+    const subagentTabs = capturedTabs.map(({ capturedId }) => ({
+      key: capturedId,
+      subagentId: capturedId,
+      parentMessageId: "parent",
+      toolCallId: "tool",
+    }));
+    writeChatComputerSidebarState("a", {
+      activeTab: "captured:0",
+      capturedTabs,
+      subagentTabs,
+    });
+    const saved = JSON.parse(
+      window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY)!,
+    ).entries.a;
+    expect(saved.capturedTabs).toHaveLength(20);
+    expect(saved.capturedTabs).toContainEqual(capturedTabs[0]);
+    expect(saved.subagentTabs).toHaveLength(20);
+    expect(readChatComputerSidebarState("a")).toEqual(saved);
+  });
+
+  it("clears stored sidebar states when another user signs in and ignores prototype keys", () => {
+    writeChatComputerSidebarState(
+      "chat-1",
+      { activeTab: "activity" },
+      "user-1",
+    );
+    expect(readChatComputerSidebarState("toString", "user-1")).toBeUndefined();
+    expect(readChatComputerSidebarState("chat-1", "user-2")).toBeUndefined();
+    expect(
+      window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY),
+    ).toBeNull();
+  });
+
+  it("evicts the oldest entries once the per-chat store exceeds 50 chats", () => {
+    let now = 10_000;
+    const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => {
+      now += 100;
+      return now;
+    });
+    try {
+      for (let i = 0; i < 55; i += 1) {
+        writeChatComputerSidebarState(
+          `chat-${i}`,
+          { activeTab: "activity", activityToolCallId: `tc-${i}` },
+          "user-1",
+        );
+      }
+      expect(readChatComputerSidebarState("chat-0", "user-1")).toBeUndefined();
+      expect(readChatComputerSidebarState("chat-4", "user-1")).toBeUndefined();
+      expect(readChatComputerSidebarState("chat-5", "user-1")).toBeDefined();
+      expect(readChatComputerSidebarState("chat-54", "user-1")).toMatchObject({
+        activityToolCallId: "tc-54",
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("skips redundant localStorage writes when persisted sidebar fields have not changed", () => {
+    const state = {
+      activeTab: "activity",
+      activityToolCallId: "tc-1",
+      activityIndex: 2,
+      filesSource: "workspace" as const,
+      workspacePath: "src",
+      workspaceTree: true,
+      workspaceGrid: false,
+      capturedTabs: [{ capturedId: "cap-1", name: "report.md" }],
+    };
+    const setItemSpy = jest.spyOn(Storage.prototype, "setItem");
+    try {
+      writeChatComputerSidebarState("chat-1", state, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      // Repeated streaming-chunk writes with identical fields must not rewrite localStorage.
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      // Actual navigation changes still persist immediately.
+      writeChatComputerSidebarState(
+        "chat-1",
+        { ...state, activityToolCallId: "tc-2", activityIndex: 3 },
+        "user-1",
+      );
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(readChatComputerSidebarState("chat-1", "user-1")).toMatchObject({
+        activityToolCallId: "tc-2",
+        activityIndex: 3,
+      });
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("retries persistence for an equal write after a transient storage failure", () => {
+    const state = {
+      activeTab: "files",
+      filesSource: "workspace" as const,
+      workspacePath: "src",
+    };
+    const setItemSpy = jest
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      });
+    try {
+      writeChatComputerSidebarState("chat-1", state, "user-1");
+      expect(
+        window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY),
+      ).toBeNull();
+      expect(readChatComputerSidebarState("chat-1", "user-1")).toMatchObject(
+        state,
+      );
+
+      // Identical write must retry disk persistence once storage is writable.
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(
+        window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY),
+      ).toContain('"workspacePath":"src"');
+
+      // Once saved, subsequent identical writes skip again.
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      setItemSpy.mockRestore();
+    }
   });
 });

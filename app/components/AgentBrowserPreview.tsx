@@ -35,6 +35,22 @@ import {
   readBrowserRelay,
   sendBrowserRelayInput,
 } from "@/lib/ai/browser-handoff/relay-client";
+import {
+  EMPTY_SAVE_LOGIN_DRAFT,
+  SaveLoginFields,
+  SavedLoginSaveResult,
+  buildSaveLoginRequest,
+} from "@/app/components/saved-logins/SaveLoginFields";
+import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+  savedLoginReauthBelongsTo,
+} from "@/app/hooks/useSavedLogins";
+import {
+  isVisuallyActive,
+  subscribeVisualActivity,
+  useIsVisuallyActive,
+} from "@/lib/utils/visual-activity";
 
 type BrowserFrame = {
   image: string;
@@ -84,6 +100,8 @@ class BrowserRequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** The server refused only the saved login, before resuming. */
+    readonly saveLoginRejected = false,
   ) {
     super(message);
   }
@@ -163,13 +181,35 @@ export function AgentBrowserPreview({
   const [frame, setFrame] = useState<BrowserFrame | null>(null);
   const [frameSeenAt, setFrameSeenAt] = useState(0);
   const lastObservedFrame = useRef<BrowserFrame | null>(null);
+  const displayedFrameRef = useRef<BrowserFrame | null>(null);
   const lastFreshFrameAt = useRef(0);
   const frameEpoch = useRef(0);
+  const lastObservedCacheRef = useRef<{
+    frameHash: string | null;
+    etag: string | null;
+  }>({ frameHash: null, etag: null });
+  const lastFreshCacheRef = useRef<{
+    frameHash: string | null;
+    etag: string | null;
+  }>({ frameHash: null, etag: null });
+  const pausedForHiddenRef = useRef(false);
+  const resumedFromHiddenAtRef = useRef(-Infinity);
   const acceptFrame = useCallback(
-    (next: BrowserFrame, authoritative = false) => {
+    (
+      next: BrowserFrame,
+      authoritative = false,
+      cache?: { frameHash?: string | null; etag?: string | null },
+    ) => {
       const previous = lastObservedFrame.current;
       if (!authoritative) {
         lastObservedFrame.current = next;
+        lastObservedCacheRef.current =
+          cache !== undefined
+            ? {
+                frameHash: cache.frameHash ?? null,
+                etag: cache.etag ?? null,
+              }
+            : { frameHash: null, etag: null };
         // Streams and ordinary GETs may replay their cache. Do not let that
         // replace a newer screenshot or renew the age of a frozen image.
         if (
@@ -177,18 +217,34 @@ export function AgentBrowserPreview({
           previous.width === next.width &&
           previous.height === next.height &&
           previous.browserSessionName === next.browserSessionName
-        )
+        ) {
           return;
+        }
+        // Displayed frame changed via ordinary GET / relay; drop any prior
+        // fresh-screenshot validator so the next ?fresh=1 check cannot match a
+        // stale screenshot if the page reverts.
+        lastFreshCacheRef.current = { frameHash: null, etag: null };
+      } else {
+        lastFreshCacheRef.current =
+          cache !== undefined
+            ? {
+                frameHash: cache.frameHash ?? null,
+                etag: cache.etag ?? null,
+              }
+            : { frameHash: null, etag: null };
       }
+      displayedFrameRef.current = next;
       frameEpoch.current++;
       lastFreshFrameAt.current = Date.now();
       setFrame(next);
       setFrameSeenAt(lastFreshFrameAt.current);
+      setNow(lastFreshFrameAt.current);
       setPreviewState("ready");
     },
     [],
   );
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(Date.now);
+  const visuallyActive = useIsVisuallyActive();
   const [previewState, setPreviewState] = useState("loading");
   // The latest passive refresh yielded to the Agent's active browser WAIT, or
   // its status lookup was queued behind the Agent's still-running OPEN. It
@@ -244,6 +300,7 @@ export function AgentBrowserPreview({
   const [renewalPending, setRenewalPending] = useState(false);
   const [exitOpen, setExitOpen] = useState(false);
   const [note, setNote] = useState("");
+  const [saveLoginDraft, setSaveLoginDraft] = useState(EMPTY_SAVE_LOGIN_DRAFT);
   const [hasTakenControl, setHasTakenControl] = useState(false);
   const exitRequestId = useRef<string | null>(null);
   const continuing = useRef<{
@@ -373,11 +430,16 @@ export function AgentBrowserPreview({
     setFrame(null);
     setFrameSeenAt(0);
     lastObservedFrame.current = null;
+    displayedFrameRef.current = null;
     lastFreshFrameAt.current = 0;
+    lastObservedCacheRef.current = { frameHash: null, etag: null };
+    lastFreshCacheRef.current = { frameHash: null, etag: null };
+    pausedForHiddenRef.current = false;
     frameEpoch.current++;
     setPreviewState("loading");
     setRefreshDeferred(null);
     setExitOpen(false);
+    setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
     let savedRequestId: string | null = null;
     try {
       savedRequestId = noteStorageKey
@@ -441,6 +503,7 @@ export function AgentBrowserPreview({
           throw new BrowserRequestError(
             data.state ?? data.error ?? "Browser unavailable",
             response.status,
+            data.saveLoginRejected === true,
           );
         return data;
       }, signal);
@@ -471,6 +534,8 @@ export function AgentBrowserPreview({
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
+    let inFlight = false;
+    let refreshRequested = false;
     const relayActive = !!grant && !!relayUrl;
     let captureFailures = 0;
     const nextPollDelay = () => {
@@ -480,12 +545,19 @@ export function AgentBrowserPreview({
       return untilRefresh > 0 ? Math.min(interval, untilRefresh) : interval;
     };
     const poll = async () => {
+      if (stopped) return;
+      if (!isVisuallyActive()) {
+        pausedForHiddenRef.current = true;
+        return;
+      }
+      pausedForHiddenRef.current = false;
       const fresh =
         lastObservedFrame.current !== null &&
         (Date.now() - lastFreshFrameAt.current >= FRAME_REFRESH_MS ||
           previewHealthRef.current.previewState !== "ready");
-      // A quiet page need not produce screencast frames. Verify it with an
-      // actual screenshot, even when the relay keeps sending heartbeats.
+      // A quiet page or stalled screencast may emit heartbeats without frames.
+      // Only actual frames advance freshness; verify with a conditional ?fresh=1
+      // screenshot (carrying ifFrameHash / If-None-Match) once the window expires.
       if (relayActive && !fresh) {
         timer = setTimeout(poll, nextPollDelay());
         return;
@@ -499,25 +571,86 @@ export function AgentBrowserPreview({
         !relayActive &&
         !grantRef.current &&
         sessionStateRef.current === "agent";
+      inFlight = true;
       controller = new AbortController();
       const timeout = setTimeout(() => controller?.abort(), 8_000);
       try {
-        const response = await fetch(
-          previewCaptureUrl(
-            endpoint,
-            fresh,
-            activationMaskRef.current,
-            process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT,
-            canDeferRefresh,
-            textSourceRef.current,
-            canDeferRefresh,
-          ),
-          {
-            cache: "no-store",
-            credentials: "same-origin",
-            signal: controller.signal,
-          },
+        const baseUrl = previewCaptureUrl(
+          endpoint,
+          fresh,
+          activationMaskRef.current,
+          process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT,
+          canDeferRefresh,
+          textSourceRef.current,
+          canDeferRefresh,
         );
+        // Ordinary GETs read the sandbox stream cache while ?fresh=1 runs a
+        // live screenshot capture whose JPEG encoding can differ even on an
+        // unchanged page. Keep separate validators so neither source invalidates
+        // the other's 304 / ifFrameHash hits.
+        const displayedMatchesObserved =
+          displayedFrameRef.current !== null &&
+          lastObservedFrame.current !== null &&
+          displayedFrameRef.current.image === lastObservedFrame.current.image &&
+          displayedFrameRef.current.width === lastObservedFrame.current.width &&
+          displayedFrameRef.current.height ===
+            lastObservedFrame.current.height &&
+          displayedFrameRef.current.browserSessionName ===
+            lastObservedFrame.current.browserSessionName;
+        const useObservedFallbackForFresh =
+          fresh &&
+          lastFreshCacheRef.current.frameHash === null &&
+          lastFreshCacheRef.current.etag === null &&
+          displayedMatchesObserved;
+        const activeCache =
+          displayedFrameRef.current === null
+            ? { frameHash: null, etag: null }
+            : fresh
+              ? useObservedFallbackForFresh
+                ? lastObservedCacheRef.current
+                : lastFreshCacheRef.current
+              : lastObservedFrame.current !== null
+                ? lastObservedCacheRef.current
+                : { frameHash: null, etag: null };
+        const knownFrameHash = activeCache.frameHash;
+        const requestUrl = knownFrameHash
+          ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}ifFrameHash=${encodeURIComponent(knownFrameHash)}`
+          : baseUrl;
+        const knownEtag = activeCache.etag;
+        const response = await fetch(requestUrl, {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: controller.signal,
+          ...(knownEtag ? { headers: { "If-None-Match": knownEtag } } : {}),
+        });
+        if (stopped || frameEpoch.current !== epoch) return;
+        const responseEtag = response.headers?.get?.("etag") ?? null;
+        if (response.status === 304) {
+          captureFailures = 0;
+          setRefreshDeferred(null);
+          if (displayedFrameRef.current !== null) {
+            if (fresh) {
+              lastFreshCacheRef.current = {
+                frameHash: activeCache.frameHash,
+                etag: responseEtag ?? activeCache.etag,
+              };
+              const nowAt = Date.now();
+              lastFreshFrameAt.current = nowAt;
+              setFrameSeenAt(nowAt);
+              setNow(nowAt);
+              setPreviewState("ready");
+            } else if (responseEtag) {
+              lastObservedCacheRef.current = {
+                frameHash: lastObservedCacheRef.current.frameHash,
+                etag: responseEtag,
+              };
+            }
+          } else {
+            lastObservedCacheRef.current = { frameHash: null, etag: null };
+            lastFreshCacheRef.current = { frameHash: null, etag: null };
+          }
+          return;
+        }
         const data = await response.json();
         // A stream/viewport response arriving during capture is newer than
         // this request. Its image and connection state must win.
@@ -529,6 +662,55 @@ export function AgentBrowserPreview({
           : null;
         setRefreshDeferred(deferred);
         if (deferred) return;
+        if (
+          response.ok &&
+          response.status !== 202 &&
+          data.frameUnchanged === true
+        ) {
+          // acceptFrame alone records validators, and only when it accepts this
+          // metadata or confirms it matches the tracked frame.
+          captureFailures = 0;
+          const existing = fresh
+            ? displayedFrameRef.current
+            : lastObservedFrame.current;
+          if (existing !== null && displayedFrameRef.current !== null) {
+            const meta =
+              data.frame && typeof data.frame === "object"
+                ? (data.frame as Partial<BrowserFrame>)
+                : undefined;
+            const merged: BrowserFrame = {
+              image: existing.image,
+              width:
+                typeof meta?.width === "number" ? meta.width : existing.width,
+              height:
+                typeof meta?.height === "number"
+                  ? meta.height
+                  : existing.height,
+              capturedAt:
+                typeof meta?.capturedAt === "number"
+                  ? meta.capturedAt
+                  : existing.capturedAt,
+              browserSessionName:
+                typeof meta?.browserSessionName === "string"
+                  ? meta.browserSessionName
+                  : existing.browserSessionName,
+            };
+            acceptFrame(merged, fresh, {
+              frameHash:
+                typeof data.frameHash === "string"
+                  ? data.frameHash
+                  : activeCache.frameHash,
+              etag: responseEtag ?? activeCache.etag,
+            });
+          } else {
+            if (fresh) {
+              lastFreshCacheRef.current = { frameHash: null, etag: null };
+            } else {
+              lastObservedCacheRef.current = { frameHash: null, etag: null };
+            }
+          }
+          return;
+        }
         if (!response.ok || response.status === 202 || !data.frame) {
           captureFailed = true;
           const transient =
@@ -541,30 +723,70 @@ export function AgentBrowserPreview({
             setPreviewState(data.state ?? "disconnected");
         } else {
           captureFailures = 0;
-          acceptFrame(data.frame as BrowserFrame, fresh);
+          acceptFrame(data.frame as BrowserFrame, fresh, {
+            frameHash:
+              typeof data.frameHash === "string" ? data.frameHash : null,
+            etag: responseEtag,
+          });
         }
       } catch {
-        if (!stopped && frameEpoch.current === epoch) {
+        if (!stopped && isVisuallyActive() && frameEpoch.current === epoch) {
           captureFailed = true;
           setRefreshDeferred(null);
           if (!relayActive) setPreviewState("disconnected");
         }
       } finally {
+        inFlight = false;
         clearTimeout(timeout);
-        if (!stopped) {
-          // Fast failures must not turn initial polling or the watchdog into
-          // a screenshot loop.
-          // Retry promptly once, then back off without renewing image freshness.
-          const delay = captureFailed
-            ? 1000 * 2 ** Math.min(captureFailures++, 3)
-            : nextPollDelay();
-          timer = setTimeout(poll, delay);
+        if (!stopped && isVisuallyActive()) {
+          if (refreshRequested) {
+            refreshRequested = false;
+            void poll();
+          } else {
+            // Fast failures must not turn initial polling or the watchdog into
+            // a screenshot loop.
+            // Retry promptly once, then back off without renewing image freshness.
+            const delay = captureFailed
+              ? 1000 * 2 ** Math.min(captureFailures++, 3)
+              : nextPollDelay();
+            timer = setTimeout(poll, delay);
+          }
         }
       }
     };
-    void poll();
+    const onVisibilityChange = () => {
+      if (stopped) return;
+      if (!isVisuallyActive()) {
+        pausedForHiddenRef.current = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        controller?.abort();
+      } else if (pausedForHiddenRef.current) {
+        pausedForHiddenRef.current = false;
+        if (!relayActive) resumedFromHiddenAtRef.current = Date.now();
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (inFlight) {
+          refreshRequested = true;
+        } else {
+          void poll();
+        }
+      }
+    };
+    const unsubscribeVisibility = subscribeVisualActivity(onVisibilityChange);
+    if (!isVisuallyActive()) {
+      pausedForHiddenRef.current = true;
+    } else {
+      void poll();
+    }
     return () => {
       stopped = true;
+      pausedForHiddenRef.current = false;
+      unsubscribeVisibility();
       if (timer) clearTimeout(timer);
       controller?.abort();
     };
@@ -583,11 +805,12 @@ export function AgentBrowserPreview({
     if (!showPreview) return;
     let lastRestartAt = -Infinity;
     const wake = () => {
-      if (document.hidden) return;
+      if (!isVisuallyActive()) return;
       const wokeAt = Date.now();
       setNow(wokeAt);
       const health = previewHealthRef.current;
       if (
+        wokeAt - resumedFromHiddenAtRef.current < 50 ||
         (health.previewState === "ready" &&
           wokeAt - health.frameSeenAt <= FRAME_STALE_MS) ||
         wokeAt - lastRestartAt < 250
@@ -600,14 +823,16 @@ export function AgentBrowserPreview({
     };
     window.addEventListener("focus", wake);
     document.addEventListener("visibilitychange", wake);
+    const unsubscribeVisibility = subscribeVisualActivity(wake);
     return () => {
       window.removeEventListener("focus", wake);
       document.removeEventListener("visibilitychange", wake);
+      unsubscribeVisibility();
     };
   }, [showPreview]);
 
   useEffect(() => {
-    if (!relayUrl || !grant || !activeSessionId) return;
+    if (!relayUrl || !grant || !activeSessionId || !visuallyActive) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stream = async () => {
@@ -634,12 +859,83 @@ export function AgentBrowserPreview({
       controller.abort();
       if (timer) clearTimeout(timer);
     };
-  }, [relayUrl, grant, activeSessionId, relayReconnect, acceptFrame]);
+  }, [
+    relayUrl,
+    grant,
+    activeSessionId,
+    visuallyActive,
+    relayReconnect,
+    acceptFrame,
+  ]);
 
+  const hasSession = !!session;
+  const hasFrame = !!frame;
+  const sessionState = session?.state;
+  const sessionGrantExpiresAt = session?.grantExpiresAt;
+  const sessionUpdatedAt = session?.updatedAt;
+
+  // Schedule a single one-shot wake at the earliest relevant expiry or stale
+  // deadline instead of polling Date.now() every second unconditionally.
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+    if (!visuallyActive || !hasSession) return;
+
+    const candidates: number[] = [];
+
+    if (
+      (sessionState === "human" || sessionState === "claiming") &&
+      typeof sessionGrantExpiresAt === "number"
+    ) {
+      candidates.push(sessionGrantExpiresAt);
+    }
+
+    if (sessionState === "resuming" && typeof sessionUpdatedAt === "number") {
+      candidates.push(sessionUpdatedAt + 30_000);
+    }
+
+    if (hasFrame && previewState === "ready" && frameSeenAt > 0) {
+      candidates.push(frameSeenAt + FRAME_STALE_MS + 1);
+    }
+
+    const deadlines = candidates
+      .filter((deadline) => deadline > now)
+      .sort((a, b) => a - b);
+
+    if (deadlines.length === 0) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (targetIndex: number) => {
+      if (targetIndex >= deadlines.length) return;
+      const delay = Math.max(0, deadlines[targetIndex] - Date.now());
+      timer = setTimeout(() => {
+        const firedAt = Date.now();
+        setNow(firedAt);
+        let nextIndex = targetIndex + 1;
+        while (
+          nextIndex < deadlines.length &&
+          deadlines[nextIndex] <= firedAt
+        ) {
+          nextIndex++;
+        }
+        arm(nextIndex);
+      }, delay);
+    };
+
+    arm(0);
+
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [
+    visuallyActive,
+    hasSession,
+    sessionState,
+    sessionGrantExpiresAt,
+    sessionUpdatedAt,
+    hasFrame,
+    previewState,
+    frameSeenAt,
+    now,
+  ]);
 
   useEffect(() => {
     if (!endpoint || !grant || !activeSessionId) return;
@@ -730,18 +1026,18 @@ export function AgentBrowserPreview({
       }
     };
     const wake = () => {
-      if (!document.hidden) void renew();
+      if (isVisuallyActive()) void renew();
     };
     // Renew promptly after acquisition and after returning from a throttled tab.
     timer = setTimeout(renew, 1_000);
     window.addEventListener("focus", wake);
-    document.addEventListener("visibilitychange", wake);
+    const unsubscribeVisibility = subscribeVisualActivity(wake);
     return () => {
       stopped = true;
       clearTimeout(timer);
       controller?.abort();
       window.removeEventListener("focus", wake);
-      document.removeEventListener("visibilitychange", wake);
+      unsubscribeVisibility();
     };
   }, [endpoint, grant, post, sessionId, activeSessionId]);
 
@@ -782,6 +1078,24 @@ export function AgentBrowserPreview({
     (!!session && !frameStale && (human || effectiveState === "recovery")) ||
     (!session && hasTakenControl) ||
     (effectiveState === "agent" && exitRetryAvailable);
+  // Saving needs this tab's live grant and a run whose worker takes the save.
+  const offerSaveLogin = !!session && runActive && human;
+
+  // Clear Sign in again only once the worker finishes saving (or reports the
+  // target was deleted), so a transient export/filter failure can be retried.
+  // Another browser session's outcome never clears a target this one claimed.
+  const loginSave = session?.loginSave;
+  const loginSaveStatus = loginSave?.status;
+  const loginSaveCode =
+    loginSave && "code" in loginSave ? loginSave.code : undefined;
+  useEffect(() => {
+    if (!activeSessionId) return;
+    if (loginSaveStatus !== "saved" && loginSaveCode !== "not_found") return;
+    const reauth = getSavedLoginReauth();
+    if (reauth && savedLoginReauthBelongsTo(reauth, chatId, activeSessionId)) {
+      clearSavedLoginReauth();
+    }
+  }, [chatId, activeSessionId, loginSaveStatus, loginSaveCode]);
 
   useLayoutEffect(() => {
     if (grant && fullScreen) inputRef.current?.focus({ preventScroll: true });
@@ -881,6 +1195,14 @@ export function AgentBrowserPreview({
 
   const resumeAgent = async () => {
     if (!canResume || resumingRef.current) return;
+    // A save needs the live run that takes it; otherwise nothing is sent.
+    const saveLogin = offerSaveLogin
+      ? buildSaveLoginRequest(saveLoginDraft)
+      : { request: undefined };
+    if ("error" in saveLogin) {
+      setError(saveLogin.error);
+      return;
+    }
     releaseMouseRef.current?.();
     resumingRef.current = true;
     const activeGrant = grantRef.current;
@@ -915,6 +1237,7 @@ export function AgentBrowserPreview({
         browserSessionName: frame?.browserSessionName,
         requestId,
         note,
+        ...(saveLogin.request && { saveLogin: saveLogin.request }),
       });
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
       grantRef.current = null;
@@ -943,6 +1266,7 @@ export function AgentBrowserPreview({
       setFullScreen(false);
       setExitOpen(false);
       setNote("");
+      setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
       try {
         if (noteStorageKey) {
           sessionStorage.removeItem(noteStorageKey);
@@ -961,6 +1285,23 @@ export function AgentBrowserPreview({
       }
     } catch (cause) {
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
+      if (cause instanceof BrowserRequestError && cause.saveLoginRejected) {
+        // Nothing was resumed or saved: keep control and note, but remove this
+        // attempt's persisted retry key so reopening the sidebar does not
+        // restore a stale resume retry state.
+        try {
+          if (noteStorageKey) {
+            sessionStorage.removeItem(`${noteStorageKey}:request`);
+          }
+        } catch {
+          // Storage may be unavailable; in-memory retry state is cleared below.
+        }
+        exitRequestId.current = null;
+        continuing.current = null;
+        setExitRetryAvailable(false);
+        setError(cause.message);
+        return;
+      }
       grantRef.current = null;
       setGrant(null);
       setError(
@@ -1076,13 +1417,13 @@ export function AgentBrowserPreview({
   useEffect(() => {
     const release = () => releaseMouseRef.current?.();
     const visibility = () => {
-      if (document.hidden) release();
+      if (!isVisuallyActive()) release();
     };
     window.addEventListener("blur", release);
-    document.addEventListener("visibilitychange", visibility);
+    const unsubscribeVisibility = subscribeVisualActivity(visibility);
     return () => {
       window.removeEventListener("blur", release);
-      document.removeEventListener("visibilitychange", visibility);
+      unsubscribeVisibility();
     };
   }, []);
   useLayoutEffect(() => {
@@ -1753,6 +2094,9 @@ export function AgentBrowserPreview({
             </button>
           </div>
         )}
+        {session?.loginSave && (
+          <SavedLoginSaveResult result={session.loginSave} />
+        )}
         {(error || pasteError) && (
           <span
             role="alert"
@@ -1766,6 +2110,8 @@ export function AgentBrowserPreview({
             type="button"
             onClick={() => {
               lastFreshFrameAt.current = 0;
+              lastObservedCacheRef.current = { frameHash: null, etag: null };
+              lastFreshCacheRef.current = { frameHash: null, etag: null };
               setFrameSeenAt(0);
               setPreviewState("loading");
               setRelayReconnect((value) => value + 1);
@@ -1910,6 +2256,15 @@ export function AgentBrowserPreview({
               disabled={busy || exitRetryAvailable}
               className="h-24 min-h-20 w-full resize-y rounded-xl border border-input bg-muted/40 p-3 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
+            {offerSaveLogin && (
+              <SaveLoginFields
+                chatId={chatId}
+                browserSessionId={activeSessionId}
+                value={saveLoginDraft}
+                onChange={setSaveLoginDraft}
+                disabled={busy || exitRetryAvailable}
+              />
+            )}
             {!session && (
               <p className="text-sm text-muted-foreground">
                 This run has ended. Continue will start a new Agent turn with

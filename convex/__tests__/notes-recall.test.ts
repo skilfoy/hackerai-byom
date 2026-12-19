@@ -1,10 +1,29 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts
+// covers them. Edits record what they hand over to be kept.
+const mockPreserved: Array<Record<string, unknown>> = [];
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: async (
+    _db: unknown,
+    table: string,
+    doc: object,
+    by: string,
+  ) => {
+    mockPreserved.push({ table, by, ...doc });
+  },
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   query: (config: unknown) => config,
   mutation: (config: unknown) => config,
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
+// These accounts are not banned; ban refusals are covered in
+// contentDeletionGuard.test.ts.
+jest.mock("../lib/suspensionGuards", () => ({
+  assertUserCanAccessChatHistory: jest.fn(async () => {}),
+}));
 
 // Recall's server lookup is routed to the real Convex handler below, so the
 // Alpha/Beta journey exercises the query, project scoping and selection together.
@@ -221,6 +240,7 @@ describe("notes recall backend", () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockPreserved.length = 0;
     db = createDb();
     projectAlpha = await db.ctx.db.insert("projects", { user_id: "user-1" });
     projectOther = await db.ctx.db.insert("projects", { user_id: "user-2" });
@@ -321,6 +341,17 @@ describe("notes recall backend", () => {
       content: "😀",
       content_length: content.length,
     });
+  });
+
+  it("keeps a searchable prefix when the next character crosses the limit", async () => {
+    const prefix = "a".repeat(199);
+    const { note_id } = await create({ title: "Match", content: prefix });
+    await create({ title: "Other", content: "unrelated" });
+    const page = await run(notes.listNoteSummariesForBackend, db.ctx, {
+      userId: "user-1",
+      search: prefix + "😀tail",
+    });
+    expect(page.notes).toEqual([expect.objectContaining({ note_id })]);
   });
 
   it("paginates compact summaries without losing or repeating notes", async () => {
@@ -612,6 +643,82 @@ describe("notes recall backend", () => {
     expect(uiNote().search_metadata).toBe("UI note mobile");
   });
 
+  it("hands the pre-edit note to be kept on both edit paths, only for text edits", async () => {
+    const { note_id } = await create({ title: "IDOR", content: "v1" });
+    const authed = {
+      db: db.ctx.db,
+      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+    };
+    await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      content: "v2",
+    });
+    // Metadata and unchanged text are not copied.
+    await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      title: "IDOR",
+      content: "v2",
+      tags: ["auth"],
+      observedAt: 1,
+      recheckAfter: 2,
+    });
+    await (notes.updateUserNote as any).handler(authed, {
+      noteId: note_id,
+      tags: ["web"],
+    });
+    await (notes.updateUserNote as any).handler(authed, {
+      noteId: note_id,
+      content: "v3",
+    });
+
+    expect(mockPreserved).toEqual([
+      expect.objectContaining({
+        table: "notes",
+        by: "notes:updateNoteForBackend",
+        content: "v1",
+      }),
+      expect.objectContaining({
+        table: "notes",
+        by: "notes:updateUserNote",
+        content: "v2",
+      }),
+    ]);
+  });
+
+  it("refuses a banned account's note edits before changing anything", async () => {
+    const { note_id } = await create({ title: "IDOR", content: "evidence" });
+    const before = { ...db.tables.notes[0] };
+    const { assertUserCanAccessChatHistory } = jest.requireMock(
+      "../lib/suspensionGuards",
+    ) as { assertUserCanAccessChatHistory: jest.Mock<any> };
+    const banned = new Error("Account suspended");
+    assertUserCanAccessChatHistory.mockRejectedValue(banned);
+    const authed = {
+      db: db.ctx.db,
+      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+    };
+    try {
+      await expect(
+        run(notes.updateNoteForBackend, db.ctx, {
+          userId: "user-1",
+          noteId: note_id,
+          content: "replaced",
+        }),
+      ).rejects.toBe(banned);
+      await expect(
+        (notes.updateUserNote as any).handler(authed, {
+          noteId: note_id,
+          content: "replaced",
+        }),
+      ).rejects.toBe(banned);
+    } finally {
+      assertUserCanAccessChatHistory.mockImplementation(async () => {});
+    }
+    expect(db.tables.notes[0]).toEqual(before);
+  });
+
   it("rejects a continuation after the note changes, even at the same length", async () => {
     const { note_id } = await create({ title: "Long", content: "abcdefgh" });
     const first = await run(notes.getNoteForBackend, db.ctx, {
@@ -703,5 +810,42 @@ describe("notes recall backend", () => {
     expect(note.title.length).toBeLessThanOrEqual(201);
     expect(note.tags).toHaveLength(12);
     expect(note.tags.every((tag: string) => tag.length <= 65)).toBe(true);
+  });
+
+  it("omits original and caller-supplied content from updateNote responses to avoid 2x-3x duplication", async () => {
+    const initialBody = "Initial note body ".repeat(200);
+    const updatedBody = "Updated note body ".repeat(200);
+    const { note_id } = await create({
+      title: "Findings",
+      content: initialBody,
+      category: "findings",
+      tags: ["idor"],
+    });
+
+    const contentUpdate = await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      title: "Updated Findings",
+      content: updatedBody,
+    });
+    expect(contentUpdate).toEqual({
+      success: true,
+      modified: {
+        title: "Updated Findings",
+        category: "findings",
+        tags: ["idor"],
+      },
+    });
+    expect(contentUpdate).not.toHaveProperty("original");
+    expect(contentUpdate.modified).not.toHaveProperty("content");
+
+    const metadataOnlyUpdate = await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      tags: ["idor", "verified"],
+    });
+    expect(metadataOnlyUpdate).not.toHaveProperty("original");
+    expect(metadataOnlyUpdate.modified.content.length).toBeLessThanOrEqual(281);
+    expect(metadataOnlyUpdate.modified.content.endsWith("…")).toBe(true);
   });
 });

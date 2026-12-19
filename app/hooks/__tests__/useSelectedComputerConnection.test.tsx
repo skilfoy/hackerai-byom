@@ -214,6 +214,28 @@ describe("selected computer hydration", () => {
     act(() => jest.advanceTimersByTime(750));
     expect(result.current.selectedComputerUnavailable).toBe(false);
   });
+
+  it("keeps Ask sendable but reports a disconnected computer for Agent", () => {
+    // The native bridge failed: an Agent turn cannot run on this computer.
+    mockGlobalState.chatMode = "ask";
+    const { result, rerender } = renderHook(useSelectedComputerConnection);
+    expect(result.current.selectedComputerUnavailable).toBe(false);
+    expect(result.current.sendDisabledReason).toBeUndefined();
+    expect(result.current.agentSendDisabledReason).toBe(
+      "Reconnect your computer or choose another environment",
+    );
+
+    mockGlobalState.chatMode = "agent";
+    rerender();
+    expect(result.current.sendDisabledReason).toBe(
+      result.current.agentSendDisabledReason,
+    );
+
+    // Cloud needs no local computer in either mode.
+    mockGlobalState.sandboxPreference = "e2b";
+    rerender();
+    expect(result.current.agentSendDisabledReason).toBeUndefined();
+  });
 });
 
 it("waits for selected heartbeat loading without asking a healthy computer to reconnect", () => {
@@ -247,4 +269,39 @@ it("does not subscribe to heartbeat updates for the native bridge or Cloud", () 
     expect.anything(),
     "skip",
   );
+});
+
+it("immediately marks a stale remote Desktop disconnected on switch without a 1-frame connected flicker", () => {
+  jest.useFakeTimers();
+  mockIsTauriEnvironment.mockReturnValue(false);
+  const startTime = Date.now();
+  mockGlobalState.sandboxPreference = "e2b";
+  mockGlobalState.localConnections = [
+    {
+      connectionId: "dead-desktop",
+      environmentId: "machine-dead",
+      isDesktop: true,
+    },
+  ];
+  mockHeartbeats = [
+    {
+      connectionId: "dead-desktop",
+      lastSeen: startTime + 10_000,
+    },
+  ];
+
+  const { result, rerender } = renderHook(useSelectedComputerConnection);
+  expect(result.current.selectedComputerUnavailable).toBe(false);
+
+  // Advance well past the heartbeat grace window while still on Cloud.
+  act(() => {
+    jest.advanceTimersByTime(LOCAL_SANDBOX_PRESENCE_GRACE_MS + 60_000);
+  });
+
+  // Switching to the stale remote Desktop must report unavailable on the very
+  // first render without waiting for a post-render effect tick.
+  mockGlobalState.sandboxPreference = "desktop-environment:machine-dead";
+  rerender();
+  expect(result.current.selectedComputerUnavailable).toBe(true);
+  expect(result.current.sendDisabledReason).toContain("Reconnect");
 });

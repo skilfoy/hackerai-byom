@@ -32,8 +32,75 @@ const LOG_BATCH_SIZE = 50;
 const LOG_QUEUE_LIMIT = 1_000;
 const LOG_FLUSH_INTERVAL_MS = 2_000;
 const LOG_EXPORT_TIMEOUT_MS = 5_000;
+const OTLP_GZIP_MIN_BYTES = 512;
 const DEFAULT_SERVICE_NAME = "hackerai-web";
 const POSTHOG_CORRELATION_KEYS = new Set(["posthogDistinctId", "sessionId"]);
+
+type CompressionStreamCtor = new (
+  format: "gzip",
+) => TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>;
+
+function getGzipStreamCtor(): CompressionStreamCtor | null {
+  // Look up via Reflect.get so Next.js Turbopack's Edge Instrumentation check
+  // does not misclassify the Web Streams CompressionStream global as Node-only.
+  const ctor = Reflect.get(globalThis, "CompressionStream");
+  return typeof ctor === "function" ? (ctor as CompressionStreamCtor) : null;
+}
+
+async function gzipOtlpBytes(
+  raw: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const GzipStream = getGzipStreamCtor();
+  if (!GzipStream || typeof ReadableStream !== "function") {
+    return null;
+  }
+
+  try {
+    const input = new Uint8Array(raw.byteLength);
+    input.set(raw);
+    const compressedStream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(input);
+        controller.close();
+      },
+    }).pipeThrough(new GzipStream("gzip"));
+
+    const reader = compressedStream.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+
+    const compressed = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      compressed.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return compressed;
+  } catch {
+    return null;
+  }
+}
+
+export async function prepareOtlpRequestBody(payloadJson: string): Promise<{
+  body: string | Uint8Array<ArrayBuffer>;
+  gzipped: boolean;
+}> {
+  const raw = new TextEncoder().encode(payloadJson);
+  if (raw.byteLength <= OTLP_GZIP_MIN_BYTES) {
+    return { body: payloadJson, gzipped: false };
+  }
+  const compressed = await gzipOtlpBytes(raw);
+  if (compressed && compressed.byteLength < raw.byteLength) {
+    return { body: compressed, gzipped: true };
+  }
+  return { body: payloadJson, gzipped: false };
+}
 
 let pendingLogs: QueuedLogRecord[] = [];
 let flushPromise: Promise<void> | null = null;
@@ -348,14 +415,17 @@ async function flushBatch(logs: QueuedLogRecord[]): Promise<void> {
   timeout.unref?.();
 
   try {
+    const payloadJson = JSON.stringify(buildOtlpPayload(logs));
+    const { body, gzipped } = await prepareOtlpRequestBody(payloadJson);
     const response = await fetch(`${getPostHogIngestHost()}/i/v1/logs`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
+        ...(gzipped ? { "Content-Encoding": "gzip" } : {}),
       },
       signal: controller.signal,
-      body: JSON.stringify(buildOtlpPayload(logs)),
+      body,
     });
 
     if (!response.ok) {

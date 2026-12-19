@@ -2,7 +2,7 @@
 import { Centrifuge } from "centrifuge";
 import { watchLocalRunConnection } from "../watch-local-run-connection";
 import { sandboxConnectionChannel } from "../types";
-import { AcknowledgedCommandOutput } from "../acknowledged-command-output";
+import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import { OperationChannelRouter } from "@/packages/local/src/operation-channels";
 import { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import { getLocalStopDiagnostic } from "@/lib/chat/local-connection-stop";
@@ -287,10 +287,10 @@ test("keeps a verified host selected across a brief observer-only reset", async 
   const recovered = relay.observer()!;
   expect(recovered).not.toBe(observer);
   expect(onLost).not.toHaveBeenCalled();
-  // Monitoring continues at the normal cadence, well past the window.
+  // Monitoring continues at the 30s steady-state cadence, well past the window.
   await jest.advanceTimersByTimeAsync(60_000);
   expect(onLost).not.toHaveBeenCalled();
-  expect(relay.presenceReplies).toBeGreaterThanOrEqual(reads + 12);
+  expect(relay.presenceReplies).toBeGreaterThanOrEqual(reads + 2);
   // A positively observed departure still ends the run, once.
   host.stop();
   await settle();

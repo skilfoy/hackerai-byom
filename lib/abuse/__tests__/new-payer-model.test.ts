@@ -8,6 +8,7 @@ import {
 import { ABUSE_REVIEW_MODEL_KEY } from "@/lib/ai/providers";
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
+  classifyNewPayerConfirmation,
   classifyNewPayerExplanation,
   classifyNewPayerReview,
   NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
@@ -156,7 +157,7 @@ beforeEach(() => {
 });
 
 describe("new payer model routing", () => {
-  it("uses only Ergo on Bedrock when it answers", async () => {
+  it("uses only Ergo when it answers", async () => {
     steps({ finishReason: "stop", output: abuseLabel });
 
     await expect(review()).resolves.toMatchObject({
@@ -170,6 +171,12 @@ describe("new payer model routing", () => {
         maxOutputTokens: 8_192,
       }),
     ]);
+    // Any ZDR provider may serve Ergo, but only one that honors the
+    // structured-output and reasoning requests.
+    expect(NEW_PAYER_REVIEW_PROVIDER_OPTIONS.openrouter.provider).toEqual({
+      zdr: true,
+      require_parameters: true,
+    });
   });
 
   it("keeps a valid scheduled label returned at the output limit", async () => {
@@ -200,7 +207,7 @@ describe("new payer model routing", () => {
         prompt: ergo.prompt,
         providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
         maxRetries: 0,
-        maxOutputTokens: 8_192,
+        maxOutputTokens: 16_384,
       });
       expect(NEW_PAYER_FALLBACK_PROVIDER_OPTIONS).toEqual({
         openrouter: {
@@ -239,19 +246,83 @@ describe("new payer model routing", () => {
     ],
     ["an output limit", { finishReason: "length" } as const, "output_limit"],
     ["unparseable output", { invalidParse: true } as const, "invalid_output"],
-  ] as const)("does not fall back after %s", async (_name, step, failure) => {
-    steps(step);
-    const { output } = await explain();
-    expect(output).toMatchObject({ status: "unavailable", failure });
-    expect(calls()).toHaveLength(1);
+  ] as const)(
+    "sends the explanation once to DeepSeek after %s",
+    async (_name, step, failure) => {
+      steps(step, { finishReason: "stop", output: explanation });
+      const { output, report } = await explain();
+      expect(output.status).toBe("sealed");
+      expect(report).toMatchObject({ route: "deepseek" });
+      const [ergo, deepseek] = calls();
+      expect(calls()).toHaveLength(2);
+      expect(deepseek).toMatchObject({
+        modelKey: DEEPSEEK_1017_MODEL_KEY,
+        prompt: ergo.prompt,
+        maxRetries: 0,
+      });
+
+      // The enforcement confirmation still falls back only after a refusal.
+      mockedGenerateText.mockReset();
+      steps(step);
+      await expect(
+        classifyNewPayerConfirmation("synthetic prompt"),
+      ).resolves.toMatchObject({ route: "ergo", failure });
+      expect(calls()).toHaveLength(1);
+    },
+  );
+
+  it("labels the scheduled review through DeepSeek when Ergo is unavailable", async () => {
+    steps(
+      { error: new Error("upstream 503") },
+      { finishReason: "stop", output: abuseLabel },
+    );
+    await expect(review()).resolves.toMatchObject({
+      result: { status: "labeled", route: "deepseek", verdict: "abuse" },
+    });
+    expect(calls().map(({ modelKey }) => modelKey)).toEqual([
+      ABUSE_REVIEW_MODEL_KEY,
+      DEEPSEEK_1017_MODEL_KEY,
+    ]);
   });
 
-  it("does not fall back when Ergo's answer fails the schema", async () => {
-    steps({ finishReason: "stop", output: { verdict: "abuse" } });
+  it("recovers a schema-invalid scheduled answer once without bypassing evidence checks", async () => {
+    steps(
+      { finishReason: "stop", output: { verdict: "abuse" } },
+      {
+        finishReason: "stop",
+        output: { ...abuseLabel, evidenceMessageIndices: [2] },
+      },
+    );
     await expect(review()).resolves.toMatchObject({
-      result: { status: "unavailable" },
+      result: {
+        status: "labeled",
+        route: "deepseek",
+        verdict: "insufficient_evidence",
+      },
     });
-    expect(calls()).toHaveLength(1);
+    expect(calls()).toHaveLength(2);
+  });
+
+  it("distinguishes a truncated first answer from a malformed fallback", async () => {
+    steps(
+      { finishReason: "length" },
+      { finishReason: "stop", output: { verdict: "abuse" } },
+    );
+    await expect(classifyNewPayerReview("synthetic")).resolves.toMatchObject({
+      route: "deepseek",
+      primaryFailure: "output_limit",
+      failure: "invalid_output",
+    });
+    expect(calls()).toHaveLength(2);
+  });
+
+  it("retains the primary failure on a successful fallback", async () => {
+    steps({ invalidParse: true }, { finishReason: "stop", output: abuseLabel });
+    await expect(classifyNewPayerReview("synthetic")).resolves.toMatchObject({
+      route: "deepseek",
+      primaryFailure: "invalid_output",
+      answer: abuseLabel,
+    });
   });
 
   it("seals the DeepSeek route and adds both reported charges", async () => {

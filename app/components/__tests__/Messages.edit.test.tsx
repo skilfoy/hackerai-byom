@@ -13,8 +13,12 @@ import {
 } from "../DataStreamProvider";
 import { Messages } from "../Messages";
 import type { ChatMessage } from "@/types";
-import { mockLegendListScrollToIndex } from "../../../__mocks__/@legendapp/list-react";
+import {
+  mockLegendListRender,
+  mockLegendListScrollToIndex,
+} from "../../../__mocks__/@legendapp/list-react";
 import { ConvexError } from "convex/values";
+import { useMutation as getMockMutation } from "../../../__mocks__/convex-react";
 import { toast } from "sonner";
 
 jest.mock("../MessageErrorState", () => ({
@@ -54,6 +58,10 @@ jest.mock("../MessageItem", () => ({
     finishReason,
     continueDisabledReason,
     onContinue,
+    feedbackInputMessageId,
+    onFeedback,
+    onFeedbackSubmit,
+    onFeedbackCancel,
   }: {
     canEdit: boolean;
     isEditing: boolean;
@@ -66,8 +74,13 @@ jest.mock("../MessageItem", () => ({
     finishReason?: string;
     continueDisabledReason?: string;
     onContinue?: () => void;
+    feedbackInputMessageId: string | null;
+    onFeedback: (messageId: string, type: "positive" | "negative") => void;
+    onFeedbackSubmit: (details: string) => Promise<void>;
+    onFeedbackCancel: () => void;
   }) => {
     const { FinishReasonNotice } = jest.requireActual("../FinishReasonNotice");
+    const { FeedbackInput } = jest.requireActual("../FeedbackInput");
     return (
       <div
         data-testid={`message-${message.id}`}
@@ -81,6 +94,21 @@ jest.mock("../MessageItem", () => ({
         >
           Branch
         </button>
+        {message.role === "assistant" && (
+          <button
+            type="button"
+            aria-label={`Rate ${message.id} negative`}
+            onClick={() => onFeedback(message.id, "negative")}
+          >
+            Bad response
+          </button>
+        )}
+        {feedbackInputMessageId === message.id && (
+          <FeedbackInput
+            onSend={onFeedbackSubmit}
+            onCancel={onFeedbackCancel}
+          />
+        )}
         {message.role === "assistant" &&
           finishReason === "local-connection-lost" && (
             <FinishReasonNotice
@@ -133,15 +161,6 @@ jest.mock("../../hooks/useFileUrlCache", () => ({
   useFileUrlCache: () => ({
     getCachedUrl: jest.fn(),
     setCachedUrl: jest.fn(),
-  }),
-}));
-
-jest.mock("../../hooks/useFeedback", () => ({
-  useFeedback: () => ({
-    feedbackInputMessageId: null,
-    handleFeedback: jest.fn(),
-    handleFeedbackSubmit: jest.fn(),
-    handleFeedbackCancel: jest.fn(),
   }),
 }));
 
@@ -321,6 +340,46 @@ describe("Messages virtualized row invalidation", () => {
     );
   });
 
+  it("gives each chat its own timeline keyExtractor so a closed chat's row sizes can be released", () => {
+    // LegendList keeps its item-size cache in a WeakMap keyed by keyExtractor.
+    // A function shared by every chat keeps closed chats' rows reachable.
+    const props = {
+      setMessages: jest.fn(),
+      onRegenerate: jest.fn(),
+      onRetry: jest.fn(),
+      onEditMessage: jest.fn(),
+      status: "ready" as const,
+      error: null,
+      scrollRef: createRef<HTMLElement>(),
+      contentRef: createRef<HTMLElement>(),
+      isMobile: true,
+    };
+    const lastKeyExtractor = () =>
+      mockLegendListRender.mock.lastCall?.[0].keyExtractor;
+    const { rerender, unmount } = render(
+      <DataStreamProvider>
+        <Messages {...props} chatId="chat-1" messages={messages} />
+      </DataStreamProvider>,
+    );
+    const firstChatKeyExtractor = lastKeyExtractor();
+    rerender(
+      <DataStreamProvider>
+        <Messages {...props} chatId="chat-1" messages={navigatorMessages} />
+      </DataStreamProvider>,
+    );
+    expect(lastKeyExtractor()).toBe(firstChatKeyExtractor);
+    unmount();
+
+    render(
+      <DataStreamProvider>
+        <Messages {...props} chatId="chat-2" messages={messages} />
+      </DataStreamProvider>,
+    );
+    const secondChatKeyExtractor = lastKeyExtractor();
+    expect(secondChatKeyExtractor).not.toBe(firstChatKeyExtractor);
+    expect(secondChatKeyExtractor({ id: "row-1" })).toBe("row-1");
+  });
+
   it.each([false, true])(
     "does not edit sent goals but allows the latest normal message (mobile=%s)",
     (isMobile) => {
@@ -422,6 +481,48 @@ describe("Messages virtualized row invalidation", () => {
     log.mockRestore();
   });
 
+  it("keeps the editor open with the specific instruction when the activation gate blocks an edit", async () => {
+    const blocked = new Error(
+      "Send this revision as a new message to keep your saved answer.",
+    );
+    blocked.name = "FreeAskEditBlockedError";
+    const onEditMessage = jest.fn().mockRejectedValue(blocked);
+    const toastInfo = jest.spyOn(toast, "info");
+    const toastError = jest.spyOn(toast, "error");
+    render(
+      <DataStreamProvider>
+        <Messages
+          chatId="chat-1"
+          messages={messages}
+          setMessages={jest.fn()}
+          onRegenerate={jest.fn()}
+          onRetry={jest.fn()}
+          onEditMessage={onEditMessage}
+          status="ready"
+          error={null}
+          scrollRef={createRef<HTMLElement>()}
+          contentRef={createRef<HTMLElement>()}
+          isMobile
+        />
+      </DataStreamProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+    });
+
+    // The editor (and its buffer) stays mounted; no generic retry message.
+    expect(screen.getByTestId("message-editor")).toHaveTextContent(
+      "Editing user-1",
+    );
+    expect(toastInfo).toHaveBeenCalledWith(
+      "Send this revision as a new message to keep your saved answer.",
+    );
+    expect(toastError).not.toHaveBeenCalled();
+    toastInfo.mockRestore();
+    toastError.mockRestore();
+  });
+
   it("invalidates the virtualized row when editing starts", () => {
     render(
       <DataStreamProvider>
@@ -448,6 +549,66 @@ describe("Messages virtualized row invalidation", () => {
     expect(screen.getByTestId("message-editor")).toHaveTextContent(
       "Editing user-1",
     );
+  });
+
+  it("opens and closes the feedback editor for a persisted negative vote", async () => {
+    // After a reload the vote is already saved, so only the editor state
+    // changes; the row must still re-render for open, cancel and submit.
+    const createFeedback = getMockMutation().mockClear();
+    createFeedback.mockResolvedValueOnce("feedback-1");
+    const toastSuccess = jest.spyOn(toast, "success");
+    render(
+      <DataStreamProvider>
+        <Messages
+          chatId="chat-1"
+          messages={[
+            messages[0],
+            { ...messages[1], metadata: { feedbackType: "negative" } },
+          ]}
+          setMessages={jest.fn()}
+          onRegenerate={jest.fn()}
+          onRetry={jest.fn()}
+          onEditMessage={jest.fn()}
+          status="ready"
+          error={null}
+          scrollRef={createRef<HTMLElement>()}
+          contentRef={createRef<HTMLElement>()}
+          isMobile
+        />
+      </DataStreamProvider>,
+    );
+    const rateNegative = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Rate assistant-1 negative" }),
+      );
+
+    const editor = () => screen.queryByPlaceholderText("What went wrong?");
+    await act(async () => rateNegative());
+    expect(editor()).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("What went wrong?"), {
+      target: { value: "Discard me" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(editor()).not.toBeInTheDocument();
+
+    await act(async () => rateNegative());
+    expect(editor()).toHaveValue("");
+    expect(createFeedback).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByPlaceholderText("What went wrong?"), {
+      target: { value: "Wrong answer" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    expect(createFeedback).toHaveBeenCalledTimes(1);
+    expect(createFeedback).toHaveBeenCalledWith({
+      feedback_type: "negative",
+      feedback_details: "Wrong answer",
+      message_id: "assistant-1",
+    });
+    expect(toastSuccess).toHaveBeenCalledWith("Thank you for your feedback!");
+    expect(editor()).not.toBeInTheDocument();
+    toastSuccess.mockRestore();
   });
 
   it("updates the virtualized dataset identity when the task changes", () => {
@@ -1110,4 +1271,93 @@ test("explains a blocked retry and forwards the allowance after reconnecting", a
   expect(onContinue).toHaveBeenCalledWith("auto", {
     type: "paid_daily_free_allowance",
   });
+});
+
+test("renders LegendList once per streaming chunk and ignores dataStream appends", () => {
+  let dispatch!: ReturnType<typeof useDataStreamDispatch>;
+  function DispatchCapture({
+    onDispatch,
+  }: {
+    onDispatch: (value: ReturnType<typeof useDataStreamDispatch>) => void;
+  }) {
+    const value = useDataStreamDispatch();
+    useLayoutEffect(() => {
+      onDispatch(value);
+    }, [onDispatch, value]);
+    return null;
+  }
+
+  const sharedProps = {
+    chatId: "streaming-stability",
+    setMessages: jest.fn(),
+    onRegenerate: jest.fn(),
+    onRetry: jest.fn(),
+    onEditMessage: jest.fn(),
+    status: "streaming" as const,
+    error: null,
+    scrollRef: createRef<HTMLElement>(),
+    contentRef: createRef<HTMLElement>(),
+    isMobile: true,
+  };
+
+  const initialMessages: ChatMessage[] = [
+    messages[0],
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "chunk 1" }],
+    } as ChatMessage,
+  ];
+
+  const captureDispatch = (value: ReturnType<typeof useDataStreamDispatch>) => {
+    dispatch = value;
+  };
+
+  const { rerender } = render(
+    <DataStreamProvider>
+      <DispatchCapture onDispatch={captureDispatch} />
+      <Messages {...sharedProps} messages={initialMessages} />
+    </DataStreamProvider>,
+  );
+
+  mockLegendListRender.mockClear();
+
+  // Streaming chunk update should render Messages/LegendList exactly once (no
+  // render-time setStableRows double-render).
+  const nextMessages: ChatMessage[] = [
+    initialMessages[0],
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "chunk 1 chunk 2" }],
+    } as ChatMessage,
+  ];
+  rerender(
+    <DataStreamProvider>
+      <DispatchCapture onDispatch={captureDispatch} />
+      <Messages {...sharedProps} messages={nextMessages} />
+    </DataStreamProvider>,
+  );
+
+  expect(mockLegendListRender).toHaveBeenCalledTimes(1);
+
+  // Appending to DataStreamProvider's dataStream must NOT re-render Messages.
+  mockLegendListRender.mockClear();
+  act(() => {
+    dispatch.setDataStream((prev) => [
+      ...prev,
+      {
+        type: "data-appendMessage",
+        data: "msg",
+        chatId: "streaming-stability",
+      } as never,
+    ]);
+  });
+  expect(mockLegendListRender).not.toHaveBeenCalled();
+
+  // Updating lifecycle status (isAutoResuming) DOES re-render Messages and show loading dots.
+  act(() => {
+    dispatch.setIsAutoResuming(true);
+  });
+  expect(screen.getByRole("status", { name: "Loading" })).toBeInTheDocument();
 });

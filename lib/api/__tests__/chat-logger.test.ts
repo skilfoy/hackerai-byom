@@ -384,7 +384,7 @@ describe("captureAgentRun", () => {
       providerErrorCategory: "timeout",
       providerErrorStatusCode: 504,
       providerRecoveryAttempts: 2,
-      providerRecoveryModels: ["model-grok-4.6", "model-kimi-k3"],
+      providerRecoveryModels: ["model-grok-4.6", "model-ergo-1.0-bedrock"],
       providerRecoverySucceeded: true,
     });
 
@@ -447,7 +447,7 @@ describe("captureAgentRun", () => {
         provider_error_category: "timeout",
         provider_error_status_code: 504,
         provider_recovery_attempts: 2,
-        provider_recovery_models: ["model-grok-4.6", "model-kimi-k3"],
+        provider_recovery_models: ["model-grok-4.6", "model-ergo-1.0-bedrock"],
         provider_recovery_succeeded: true,
         response_model: "deepseek/deepseek-v4-pro",
         fallback_served: false,
@@ -638,6 +638,8 @@ describe("captureAgentRun", () => {
       configuredModelId: "deepseek/deepseek-v4-pro",
       finishReason: "tool-calls",
       isAutoContinue: true,
+      budgetFinishAssignment: true,
+      budgetFinishResult: "fallback",
       stepLimitTelemetry: {
         version: 2,
         configuredMaxSteps: 300,
@@ -662,6 +664,8 @@ describe("captureAgentRun", () => {
         chat_id: "chat_123",
         finish_reason: "tool-calls",
         is_auto_continue: true,
+        budget_finish_assignment: true,
+        budget_finish_result: "fallback",
         step_limit_telemetry_version: 2,
         configured_max_steps: 300,
         agent_step_count: 300,
@@ -758,6 +762,82 @@ describe("captureAgentRun", () => {
         abort_source: "user_stop",
       }),
     );
+  });
+
+  it("adds the task's project to the normal Agent run event only when it has one", () => {
+    const capture = jest.fn();
+    const posthog = { capture } as any;
+    const runEvent = (projectId?: string) => {
+      capture.mockClear();
+      const reporting = createAgentRunReporting({
+        posthog,
+        runId: `run_${projectId ?? "none"}`,
+        userId: "user_123",
+        chatId: "chat_123",
+        subscription: "pro",
+        endpoint: "/api/agent",
+      });
+      reporting.setProjectId(projectId);
+      reporting.captureTerminal(captureAgentCompletionAnalytics, {
+        posthog,
+        userId: "user_123",
+        chatId: "chat_123",
+        endpoint: "/api/agent",
+        mode: "agent",
+        subscription: "pro",
+        sandboxInfo: null,
+        outcome: "success",
+        hasResponseContent: true,
+        chatLogger: undefined,
+        selectedModel: "agent-model",
+        configuredModelId: "deepseek/deepseek-v4-pro",
+        abliteratedProviderSummary: undefined,
+      });
+      return capture.mock.calls
+        .map(([event]: any) => event)
+        .find((event: any) => event.event === "hackerai-agent_run");
+    };
+
+    expect(runEvent("project_1").properties.project_id).toBe("project_1");
+    expect(runEvent(undefined).properties).not.toHaveProperty("project_id");
+  });
+
+  it("marks general-delegation availability on the normal Agent run event", () => {
+    const capture = jest.fn();
+    const posthog = { capture } as any;
+    const runProperties = (available: boolean) => {
+      capture.mockClear();
+      const reporting = createAgentRunReporting({
+        posthog,
+        runId: `run_delegation_${available}`,
+        userId: "user_123",
+        chatId: "chat_123",
+        subscription: "pro",
+        endpoint: "/api/agent",
+      });
+      if (available) reporting.setGeneralDelegationAvailable();
+      reporting.captureTerminal(captureAgentCompletionAnalytics, {
+        posthog,
+        userId: "user_123",
+        chatId: "chat_123",
+        endpoint: "/api/agent",
+        mode: "agent",
+        subscription: "pro",
+        sandboxInfo: null,
+        outcome: "success",
+        hasResponseContent: true,
+        chatLogger: undefined,
+        selectedModel: "agent-model",
+        configuredModelId: "deepseek/deepseek-v4-pro",
+        abliteratedProviderSummary: undefined,
+      });
+      return capture.mock.calls
+        .map(([event]: any) => event)
+        .find((event: any) => event.event === "hackerai-agent_run").properties;
+    };
+
+    expect(runProperties(true)).toMatchObject({ subagent_available: true });
+    expect(runProperties(false)).not.toHaveProperty("subagent_available");
   });
 
   it("adds the first local stop cause to the normal terminal event once, with its run identity", () => {
@@ -1023,7 +1103,8 @@ describe("resolveAgentAbortSource", () => {
     ["user_wait_failed", { stopSource: "wait_for_user" }],
     ["approval_timeout", { stopSource: "approval_timeout" }],
     ["user_stop", { userStopRequested: true }],
-    ["request_cancel", { requestCancelled: true }],
+    ["request_cancel", { requestCancelled: true, budgetWrapUp: true }],
+    ["budget_wrapup", { budgetWrapUp: true }],
     ["unknown", {}],
   ])("resolves %s without user-content fields", (expected, flags) => {
     expect(resolveAgentAbortSource({ outcome: "aborted", ...flags })).toBe(
@@ -1177,12 +1258,17 @@ describe("captureAgentCompletionAnalytics", () => {
       ...shared,
       usage: { model: "auto", costDollars: 0.02, modelCostDollars: 0.02 },
     });
-    expect(capture).toHaveBeenCalledTimes(2);
-    expect(capture.mock.calls.map(([event]) => event.event)).toEqual([
+    // The canonical completion event is deliberately minimal (covered by its
+    // own tests); enrichment must not add any other event.
+    const enriched = capture.mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.event !== "chat_response_completed");
+    expect(capture).toHaveBeenCalledTimes(3);
+    expect(enriched.map((event) => event.event)).toEqual([
       "hackerai-agent_run",
       "hackerai-usage_cost",
     ]);
-    for (const [event] of capture.mock.calls) {
+    for (const event of enriched) {
       expect(event.properties).toMatchObject({
         trigger_run_id: "run_synthetic",
         cache_history_run_id: "settlement-synthetic",
@@ -1298,6 +1384,113 @@ describe("captureAgentCompletionAnalytics", () => {
         });
     },
   );
+
+  describe("canonical chat_response_completed (all plans)", () => {
+    const complete = (
+      overrides: Partial<Parameters<typeof captureAgentCompletionAnalytics>[0]>,
+      capture: jest.Mock = jest.fn(),
+    ) => {
+      captureAgentCompletionAnalytics({
+        abliteratedProviderSummary: undefined,
+        posthog: { capture } as any,
+        userId: "synthetic-user",
+        chatId: "private-chat-id",
+        endpoint: "/api/chat",
+        mode: "ask",
+        subscription: "free",
+        outcome: "success",
+        hasResponseContent: true,
+        selectedModel: "test-model",
+        configuredModelId: "test-model",
+        sandboxInfo: null,
+        chatLogger: undefined,
+        ...overrides,
+      });
+      return capture.mock.calls.map((call) => call[0]);
+    };
+    const named = (events: any[], name: string) =>
+      events.filter((event) => event.event === name);
+
+    it.each(["ask", "agent"] as const)(
+      "a free %s completion emits the canonical event and the legacy event",
+      (mode) => {
+        const events = complete({ mode });
+
+        expect(named(events, "chat_response_completed")).toEqual([
+          {
+            distinctId: "synthetic-user",
+            event: "chat_response_completed",
+            properties: {
+              completion_definition_version: 1,
+              mode,
+              subscription_tier: "free",
+              $process_person_profile: false,
+            },
+          },
+        ]);
+        expect(named(events, "free_response_completed")).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      ["pro", "ask"],
+      ["pro-plus", "agent"],
+      ["ultra", "agent"],
+      ["team", "agent"],
+    ] as const)(
+      "a %s %s completion without any experiment emits only the canonical event",
+      (subscription, mode) => {
+        const events = complete({
+          subscription,
+          mode,
+          endpoint: mode === "agent" ? "/api/agent-long" : "/api/chat",
+          experiment: undefined,
+        });
+
+        expect(named(events, "chat_response_completed")).toEqual([
+          expect.objectContaining({
+            properties: {
+              completion_definition_version: 1,
+              mode,
+              subscription_tier: subscription,
+              $process_person_profile: false,
+            },
+          }),
+        ]);
+        expect(named(events, "free_response_completed")).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["a failed response", { outcome: "error" as const }],
+      ["an aborted response", { outcome: "aborted" as const }],
+      ["an empty response", { hasResponseContent: false }],
+      ["an automatic continuation", { isAutoContinue: true }],
+    ])("%s emits neither completion event", (_, overrides) => {
+      for (const subscription of ["free", "pro"] as const) {
+        const events = complete({ subscription, ...overrides });
+        expect(named(events, "chat_response_completed")).toEqual([]);
+        expect(named(events, "free_response_completed")).toEqual([]);
+      }
+    });
+
+    it("a throwing canonical capture neither escapes nor suppresses the legacy or other events", () => {
+      const capture = jest.fn((event: { event: string }) => {
+        if (event.event === "chat_response_completed")
+          throw new Error("posthog queue full");
+      });
+
+      const events = complete(
+        { mode: "agent", endpoint: "/api/agent-long" },
+        capture,
+      );
+
+      expect(named(events, "chat_response_completed")).toHaveLength(1);
+      expect(named(events, "free_response_completed")).toHaveLength(1);
+      expect(named(events, "hackerai-agent_run")).toHaveLength(1);
+    });
+  });
+
   it.each(["ask", "agent"] as const)(
     "uses versioned routing evidence instead of final-model mismatch for %s",
     (mode) => {
@@ -1332,8 +1525,13 @@ describe("captureAgentCompletionAnalytics", () => {
           requestId: "message",
         },
       });
-      expect(capture).toHaveBeenCalledTimes(mode === "agent" ? 2 : 1);
-      for (const [event] of capture.mock.calls as any[]) {
+      const experimentEvents = (capture.mock.calls as any[])
+        .map(([event]) => event)
+        .filter((event) => event.event !== "chat_response_completed");
+      // Plus the canonical completion event, which carries no routing data.
+      expect(capture).toHaveBeenCalledTimes(mode === "agent" ? 3 : 2);
+      expect(experimentEvents).toHaveLength(mode === "agent" ? 2 : 1);
+      for (const event of experimentEvents) {
         expect(event.properties).toMatchObject({
           ...summary,
           legacy_fallback_served: true,
@@ -1390,7 +1588,8 @@ describe("captureAgentCompletionAnalytics", () => {
           requestId: "message",
         },
       });
-      expect(capture).toHaveBeenCalledTimes(mode === "agent" ? 2 : 1);
+      // Experiment outcome (+ Agent run) plus the canonical completion event.
+      expect(capture).toHaveBeenCalledTimes(mode === "agent" ? 3 : 2);
       expect(capture).toHaveBeenCalledWith(
         expect.objectContaining({
           event: "abliterated_model_response_outcome",
@@ -1499,7 +1698,13 @@ describe("captureAgentCompletionAnalytics", () => {
       fallbackServed: false,
     });
 
-    expect(capture).toHaveBeenCalledTimes(2);
+    // Agent run, canonical completion and legacy free activation.
+    expect(capture).toHaveBeenCalledTimes(3);
+    expect(capture.mock.calls.map(([event]) => event.event).sort()).toEqual([
+      "chat_response_completed",
+      "free_response_completed",
+      "hackerai-agent_run",
+    ]);
     expect(capture).toHaveBeenCalledWith({
       distinctId: "user_123",
       event: "hackerai-agent_run",
@@ -1521,7 +1726,7 @@ describe("captureAgentCompletionAnalytics", () => {
     });
   });
 
-  it("keeps paid agent runs on the existing completion event only", () => {
+  it("keeps paid agent runs on the existing run event plus the canonical completion, without the free event", () => {
     const capture = jest.fn();
 
     captureAgentCompletionAnalytics({
@@ -1550,7 +1755,10 @@ describe("captureAgentCompletionAnalytics", () => {
       activeSandboxRecoveryDurationMs: 0,
     });
 
-    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls.map(([event]) => event.event).sort()).toEqual([
+      "chat_response_completed",
+      "hackerai-agent_run",
+    ]);
     expect(capture).toHaveBeenCalledWith({
       distinctId: "user_123",
       event: "hackerai-agent_run",
@@ -2776,8 +2984,18 @@ describe("createChatLogger provider image diagnostic", () => {
         String(url).endsWith("/i/v1/logs"),
       );
       expect(exports).toHaveLength(1);
-      const records = JSON.parse((exports[0][1] as { body: string }).body)
-        .resourceLogs[0].scopeLogs[0].logRecords;
+      const exportInit = exports[0][1] as {
+        headers?: Record<string, string>;
+        body: string | Uint8Array;
+      };
+      const rawBody =
+        exportInit.headers?.["Content-Encoding"] === "gzip"
+          ? require("node:zlib")
+              .gunzipSync(exportInit.body as Uint8Array)
+              .toString("utf8")
+          : String(exportInit.body);
+      const records =
+        JSON.parse(rawBody).resourceLogs[0].scopeLogs[0].logRecords;
       expect(records).toHaveLength(1);
       return new Map<string, Record<string, unknown>>(
         records[0].attributes.map(
@@ -3435,6 +3653,55 @@ describe("createChatLogger OpenRouter metadata", () => {
     },
   );
 
+  it.each([
+    { metadata: undefined, responseModel: undefined },
+    {
+      metadata: { openrouter_selected_model: "retry/served-model" },
+      responseModel: "retry/served-model",
+    },
+  ])(
+    "reports only the failed call's response model on retry: %j",
+    ({ metadata, responseModel }) => {
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const phSpy = jest.spyOn(phLogger, "error").mockImplementation(() => {});
+      try {
+        const logger = createChatLogger({
+          chatId: "retry-response-model",
+          endpoint: "/api/agent",
+        });
+        logger.setModelResponse("previous/actual-model", {
+          provider_name: "PreviousProvider",
+          openrouter_selected_model: "previous/actual-model",
+          openrouter_generation_id: "gen-previous-success",
+        });
+        const error = Object.assign(new Error("Bad gateway"), {
+          statusCode: 502,
+        });
+        logger.recordProviderError(error, {
+          mode: "agent",
+          model: "retry-target",
+          requestedModelSlug: "retry/target-model",
+          openRouterMetadata: metadata,
+        });
+
+        const runtime = JSON.parse(String(errorSpy.mock.calls.at(-1)![0]));
+        const posthog = phSpy.mock.calls.at(-1)![1] as Record<string, unknown>;
+        for (const fields of [runtime, posthog]) {
+          expect(fields.response_model).toBe(responseModel);
+          expect(fields).toMatchObject({
+            configured_model: "retry-target",
+            requested_model_slug: "retry/target-model",
+          });
+        }
+      } finally {
+        errorSpy.mockRestore();
+        phSpy.mockRestore();
+      }
+    },
+  );
+
   it("records request and upstream IDs for failed provider streams", () => {
     const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
@@ -3737,7 +4004,7 @@ it.each([
   ["agent", "success", true, undefined, false, false],
   ["agent", "success", true, "stop", true, false],
 ] as const)(
-  "records paid experiment terminal outcome (%s %s)",
+  "records experiment terminal outcome (%s %s)",
   (
     mode,
     outcome,
@@ -3755,7 +4022,7 @@ it.each([
       chatId: "chat",
       endpoint: "/api/chat",
       mode,
-      subscription: "pro",
+      subscription: "free",
       outcome,
       hasResponseContent,
       finishReason,
@@ -3768,7 +4035,7 @@ it.each([
       chatLogger: undefined,
       stepLimitTelemetry: { stepLimitReached } as any,
       experiment: {
-        key: "paid_pro_auto_deepseek_1017_v1",
+        key: "free_ask_deepseek_1214_conversion_v3",
         variant: "test",
         requestId: "original-request",
         startedAt,
@@ -3777,7 +4044,7 @@ it.each([
     });
     const events = capture.mock.calls
       .map(([e]) => e as any)
-      .filter((e) => e.event === "paid_model_response_outcome");
+      .filter((e) => e.event === "free_ask_model_response_outcome");
     expect(events).toHaveLength(1);
     expect(events[0].properties).toMatchObject({
       experiment_request_id: "original-request",
@@ -3791,7 +4058,7 @@ it.each([
       fallback_served: true,
       response_model: "z-ai/glm-5.3-flash",
       time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:paid-model-outcome",
+      $insert_id: "original-request:free-ask-1214-outcome",
       $process_person_profile: false,
     });
     expect(events[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
@@ -3815,14 +4082,14 @@ it.each(["success", "error", "aborted"] as const)(
       finishReason: outcome === "success" ? "stop" : "error",
       responseMessageId: "recovered-message",
       selectedModel: "ask-model-free-deepseek-v41",
-      configuredModelId: "deepseek/deepseek-v4.1-flash-1017",
+      configuredModelId: "deepseek/deepseek-v4.1-flash-1214",
       responseModel: "z-ai/glm-5.3-flash",
       fallbackServed: true,
       sandboxInfo: null,
       chatLogger: undefined,
       abliteratedProviderSummary: undefined,
       experiment: {
-        key: "free_ask_deepseek_1017_conversion_v2",
+        key: "free_ask_deepseek_1214_conversion_v3",
         variant: "test",
         requestId: "original-request",
         startedAt,
@@ -3836,7 +4103,7 @@ it.each(["success", "error", "aborted"] as const)(
     expect(terminal).toHaveLength(1);
     expect(terminal[0].properties).toMatchObject({
       experiment_request_id: "original-request",
-      experiment_key: "free_ask_deepseek_1017_conversion_v2",
+      experiment_key: "free_ask_deepseek_1214_conversion_v3",
       experiment_variant: "test",
       message_id: "recovered-message",
       outcome,
@@ -3845,7 +4112,7 @@ it.each(["success", "error", "aborted"] as const)(
       response_model: "z-ai/glm-5.3-flash",
       fallback_served: true,
       time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:free-ask-1017-outcome",
+      $insert_id: "original-request:free-ask-1214-outcome",
     });
     expect(terminal[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
     expect(

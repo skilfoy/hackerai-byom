@@ -4,6 +4,7 @@ import { UIMessagePart, UIMessageStreamWriter } from "ai";
 import type { ChatMode, SubscriptionTier } from "@/types";
 import type { LimitCapReason } from "@/lib/limit-pressure";
 import type { AgentRunSpendCapBasis } from "@/lib/chat/agent-run-spend-cap";
+import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 
 // Upload status notifications
 export const writeUploadStartStatus = (
@@ -200,6 +201,10 @@ export type RateLimitWarningData =
       // Paid users: token bucket (remaining percentage)
       warningType: "token-bucket";
       bucketType: "monthly" | "daily";
+      // Free experiment policy: "refill" before the day-seven refill,
+      // "intro" through day 30, "weekly" for legacy runs. Older clients
+      // ignore it and keep the date.
+      allowancePeriod?: FreeAllowancePeriod;
       remainingPercent: number;
       resetTime: string;
       subscription: SubscriptionTier;

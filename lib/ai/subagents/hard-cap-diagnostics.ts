@@ -14,7 +14,7 @@ export const SUBAGENT_HARD_CAP_MARKER_LEAD_MS = 60_000;
 const MAX_RECHECKS = 32;
 const MIN_RECHECK_MS = 1_000;
 
-const RUNTIME_STAGES = new Set([
+const RUNTIME_STAGES: ReadonlySet<string> = new Set([
   "authorization",
   "billing_setup",
   "context_resolution",
@@ -28,7 +28,29 @@ const RUNTIME_STAGES = new Set([
   "persistence",
 ]);
 
-const CLEANUP_STEPS = new Set([
+/**
+ * Outer awaits of the generation loop in trigger/subagent.ts. Reported only
+ * after the active budget fired during an eligible outer wait. Each label is
+ * assigned right before its await.
+ */
+export const SUBAGENT_GENERATION_WAIT_PHASES = [
+  "result_recovery",
+  "preparing_stream",
+  "structured_stream",
+  "structured_output",
+  "ui_stream",
+  "response",
+  "response_recovery",
+  // execute returned; the UI stream and its remote copy are still closing.
+  "stream_drain",
+] as const;
+export type SubagentGenerationWaitPhase =
+  (typeof SUBAGENT_GENERATION_WAIT_PHASES)[number];
+const GENERATION_WAIT_PHASES: ReadonlySet<string> = new Set(
+  SUBAGENT_GENERATION_WAIT_PHASES,
+);
+
+const CLEANUP_STEPS: ReadonlySet<string> = new Set([
   "approval_waits",
   "provider_history",
   "pty_sessions",
@@ -36,11 +58,19 @@ const CLEANUP_STEPS = new Set([
   "analytics_flush",
 ]);
 
+// Closed label sets shared with the subagent memory checkpoints.
+export {
+  RUNTIME_STAGES as SUBAGENT_RUNTIME_STAGES,
+  CLEANUP_STEPS as SUBAGENT_CLEANUP_STEPS,
+};
+
 export type SubagentHardCapState =
   | { lifecyclePhase: "setup" }
   | {
       lifecyclePhase: "runtime" | "cleanup";
       runtimeStage: string;
+      generationWaitPhase?: SubagentGenerationWaitPhase;
+      resultAccepted: boolean;
       cleanupStep?: string;
       activeBudgetFiredAtMs?: number;
       activeBudgetFiredStage?: string;
@@ -61,7 +91,7 @@ type Context = {
   environment: string;
 };
 
-const closed = (value: string | undefined, allowed: Set<string>) =>
+const closed = (value: string | undefined, allowed: ReadonlySet<string>) =>
   value === undefined ? null : allowed.has(value) ? value : "other";
 
 const boundedMs = (value: number) =>
@@ -71,6 +101,16 @@ const boundedCount = (value: number) =>
   Number.isFinite(value)
     ? Math.min(10_000, Math.max(0, Math.trunc(value)))
     : null;
+
+/** Run totals and the latest provider call's pending state at sample time. */
+export const subagentGenerationProgress = (
+  state: Exclude<SubagentHardCapState, { lifecyclePhase: "setup" }>,
+) => ({
+  provider_call_in_flight: state.providerCallInFlight === true,
+  provider_call_count: boundedCount(state.providerCallCount),
+  step_count: boundedCount(state.stepCount),
+  generation_attempt: boundedCount(state.generationAttempt),
+});
 
 export function createSubagentHardCapMarker({
   context,
@@ -151,6 +191,22 @@ export function createSubagentHardCapMarker({
     }
     const firedAtMs = state.activeBudgetFiredAtMs;
     const fired = firedAtMs !== undefined;
+    const waitPhase = state.generationWaitPhase;
+    // Accepting a result changes failure attribution before the enclosing
+    // stream and response finish. Keep both observations for those waits.
+    const acceptedResultWait =
+      state.runtimeStage === "result_finalization" &&
+      state.resultAccepted &&
+      (waitPhase === "ui_stream" ||
+        waitPhase === "response" ||
+        waitPhase === "response_recovery" ||
+        waitPhase === "stream_drain");
+    const reportWaitPhase =
+      fired &&
+      state.lifecyclePhase === "runtime" &&
+      (state.runtimeStage === "generation" || acceptedResultWait) &&
+      typeof waitPhase === "string" &&
+      GENERATION_WAIT_PHASES.has(waitPhase);
     return {
       ...base,
       hard_cap_phase:
@@ -161,6 +217,7 @@ export function createSubagentHardCapMarker({
             : "active_budget_not_fired",
       lifecycle_phase: state.lifecyclePhase,
       runtime_stage: closed(state.runtimeStage, RUNTIME_STAGES),
+      ...(reportWaitPhase ? { generation_wait_phase: waitPhase } : {}),
       cleanup_step: closed(state.cleanupStep, CLEANUP_STEPS),
       active_budget_fired: fired,
       active_budget_fired_stage: closed(
@@ -173,10 +230,7 @@ export function createSubagentHardCapMarker({
       active_elapsed_ms: boundedMs(state.activeElapsedMs),
       // Approval, slot and auto-review waits pause the active budget.
       active_budget_paused: state.activeBudgetPaused === true,
-      provider_call_in_flight: state.providerCallInFlight === true,
-      provider_call_count: boundedCount(state.providerCallCount),
-      step_count: boundedCount(state.stepCount),
-      generation_attempt: boundedCount(state.generationAttempt),
+      ...subagentGenerationProgress(state),
       trigger_signal_aborted: state.triggerSignalAborted === true,
       active_abort_aborted: state.activeAbortAborted === true,
     };

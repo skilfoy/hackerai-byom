@@ -53,6 +53,13 @@ import {
 import { sanitizeChatPerformanceEvent } from "@/lib/analytics/chat-performance-privacy";
 import { sanitizeServerActionClientContextEvent } from "@/lib/analytics/server-action-privacy";
 import { sanitizeFileActionAuthDiagnosticEvent } from "@/lib/analytics/file-auth-diagnostics";
+import { sanitizeProjectCreateAuthDiagnosticEvent } from "@/lib/analytics/project-create-auth-diagnostics";
+import { sanitizeFeedbackCreateAuthDiagnosticEvent } from "@/lib/analytics/feedback-create-auth-diagnostics";
+import { sanitizeRemoteControlGetTokenAuthDiagnosticEvent } from "@/lib/analytics/remote-control-get-token-auth-diagnostics";
+import {
+  sanitizeChatEditSaveRejectedEvent,
+  sanitizeChatPersistenceCheckRejectedEvent,
+} from "@/lib/analytics/chat-persistence-check";
 import { sanitizeAgentHttp413DiagnosticEvent } from "@/lib/analytics/agent-start-privacy";
 import { sanitizeDesktopOperationReadinessEvent } from "@/lib/analytics/desktop-operation-readiness";
 import {
@@ -62,6 +69,7 @@ import {
   sanitizeXReferralEvent,
   X_REFERRAL_EVENT,
 } from "@/lib/analytics/x-referral";
+import { sendCheckoutRecoveryClick } from "@/lib/analytics/checkout-recovery-click";
 
 import {
   captureInfluencerVisit,
@@ -106,6 +114,7 @@ export function PostHogProvider({
   const userLastName = user?.lastName;
   const userLocale = user?.locale;
   const referralHandled = useRef(false);
+  const recoveryClickHandled = useRef(false);
   const pathname = usePathname();
   const privatePage = isAbuseReportingPath(pathname ?? "");
   const privateReplaySession = useRef(false);
@@ -133,6 +142,19 @@ export function PostHogProvider({
       clearMessageNavigatorDiagnostics();
       clearReactBoundaryCatches();
     };
+  }, [analyticsAllowed, privatePage, userId]);
+
+  // A layout effect, so it runs before any child passive effect can redirect a
+  // signed-out pricing arrival to sign-in. Independent of SDK loading.
+  useLayoutEffect(() => {
+    if (!analyticsAllowed || privatePage || recoveryClickHandled.current)
+      return;
+    recoveryClickHandled.current = sendCheckoutRecoveryClick({
+      token: process.env.NEXT_PUBLIC_POSTHOG_KEY,
+      apiHost:
+        process.env.NEXT_PUBLIC_POSTHOG_HOST ?? "https://us.i.posthog.com",
+      userId,
+    });
   }, [analyticsAllowed, privatePage, userId]);
 
   useEffect(() => {
@@ -220,6 +242,14 @@ export function PostHogProvider({
 
         const apiHost =
           process.env.NEXT_PUBLIC_POSTHOG_HOST ?? "https://us.i.posthog.com";
+        const replayLocale =
+          userLocale == null ? window.navigator.language : userLocale;
+        const shouldRecordSession =
+          Boolean(userId) &&
+          !privateReplaySession.current &&
+          !consentRequired &&
+          subscription !== "free" &&
+          isEnglishLocale(replayLocale);
         const config = {
           api_host: apiHost,
           capture_pageview: false,
@@ -229,7 +259,13 @@ export function PostHogProvider({
           person_profiles: "identified_only",
           save_referrer: Boolean(userId),
           save_campaign_params: Boolean(userId),
-          disable_surveys: !userId,
+          disable_surveys: true,
+          disable_conversations: true,
+          disable_product_tours: true,
+          capture_dead_clicks: false,
+          capture_performance: false,
+          enable_heatmaps: false,
+          disable_external_dependency_loading: !shouldRecordSession,
           capture_exceptions: userId
             ? {
                 capture_unhandled_errors: true,
@@ -271,21 +307,36 @@ export function PostHogProvider({
               owner: committedDiagnosticOwner(),
               token: posthogKey,
             });
-            const sanitizedEvent = sanitizeDesktopStreamCancelEvent(
-              sanitizeDesktopOperationReadinessEvent(
-                sanitizeAgentHttp413DiagnosticEvent(
-                  sanitizeFileActionAuthDiagnosticEvent(
-                    sanitizeServerActionClientContextEvent(
-                      sanitizeContextFeedbackEvent(
-                        sanitizeChatPerformanceEvent(
-                          sanitizeDesktopAckEvent(
-                            sanitizeAgentCancellationEvent(
-                              sanitizeDiffViewEvent(
-                                sanitizeFrontendExceptionUrlProperties(event),
+            const checkedEvent = sanitizeChatPersistenceCheckRejectedEvent(
+              sanitizeDesktopStreamCancelEvent(
+                sanitizeDesktopOperationReadinessEvent(
+                  sanitizeAgentHttp413DiagnosticEvent(
+                    sanitizeFileActionAuthDiagnosticEvent(
+                      sanitizeRemoteControlGetTokenAuthDiagnosticEvent(
+                        sanitizeFeedbackCreateAuthDiagnosticEvent(
+                          sanitizeProjectCreateAuthDiagnosticEvent(
+                            sanitizeServerActionClientContextEvent(
+                              sanitizeContextFeedbackEvent(
+                                sanitizeChatPerformanceEvent(
+                                  sanitizeDesktopAckEvent(
+                                    sanitizeAgentCancellationEvent(
+                                      sanitizeDiffViewEvent(
+                                        sanitizeFrontendExceptionUrlProperties(
+                                          event,
+                                        ),
+                                      ),
+                                      committedDiagnosticOwner,
+                                    ),
+                                  ),
+                                ),
                               ),
+                              committedDiagnosticExpectation,
                             ),
+                            committedDiagnosticExpectation,
                           ),
+                          committedDiagnosticExpectation,
                         ),
+                        committedDiagnosticExpectation,
                       ),
                       committedDiagnosticExpectation,
                     ),
@@ -295,6 +346,10 @@ export function PostHogProvider({
                 ),
                 committedDiagnosticExpectation,
               ),
+              committedDiagnosticExpectation,
+            );
+            const sanitizedEvent = sanitizeChatEditSaveRejectedEvent(
+              checkedEvent,
               committedDiagnosticExpectation,
             );
             if (
@@ -438,15 +493,7 @@ export function PostHogProvider({
           referralHandled.current = captureXReferralVisit(posthog);
         }
 
-        const replayLocale =
-          userLocale == null ? window.navigator.language : userLocale;
-        const shouldRecordSession =
-          !privateReplaySession.current &&
-          !consentRequired &&
-          subscription !== "free" &&
-          isEnglishLocale(replayLocale);
-
-        if (shouldRecordSession) {
+        if (shouldRecordSession && !privateReplaySession.current) {
           if (!posthog.sessionRecordingStarted()) {
             posthog.startSessionRecording();
           }

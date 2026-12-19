@@ -160,7 +160,7 @@ describe("selectModel", () => {
   const selections = [
     undefined,
     "auto",
-    "hackerai-standard",
+    "hackerai-fast",
     "hackerai-pro",
     "hackerai-max",
   ] as const;
@@ -208,16 +208,25 @@ describe("selectModel", () => {
     (mode) => {
       for (const selection of selections) {
         for (const [hasImage, hasPdf] of attachments) {
-          expect(selectModel(mode, "free", selection, hasImage, hasPdf)).toBe(
-            mode === "ask" ? "ask-model-free-glm" : "model-glm-5.3-flash-agent",
-          );
+          // Free Agent ignores the vision routing options as well.
+          for (const options of mode === "agent"
+            ? [
+                {},
+                { directGlmVisionEnabled: true },
+                { auxiliaryVisionEnabled: true },
+              ]
+            : [{}]) {
+            expect(
+              selectModel(mode, "free", selection, hasImage, hasPdf, options),
+            ).toBe(mode === "ask" ? "ask-model-free-glm" : "agent-model-free");
+          }
         }
       }
     },
   );
 
   describe.each(paidPlans)("%s Agent routing", (subscription) => {
-    it("uses native DeepSeek Flash for Standard and Pro with all attachments", () => {
+    it("uses native DeepSeek Flash for Fast and Pro with all attachments", () => {
       for (const [hasImage, hasPdf] of attachments) {
         for (const options of [
           {},
@@ -228,7 +237,7 @@ describe("selectModel", () => {
             selectModel(
               "agent",
               subscription,
-              "hackerai-standard",
+              "hackerai-fast",
               hasImage,
               hasPdf,
               options,
@@ -284,10 +293,13 @@ describe("selectModel", () => {
     });
 
     it("preserves Max entitlement and media routes", () => {
+      // Pro+ and Ultra include Max; Pro and Team need usable Extra Usage.
+      const maxIncluded =
+        subscription === "ultra" || subscription === "pro-plus";
       for (const extraUsageAvailable of [false, true]) {
+        const maxAllowed = maxIncluded || extraUsageAvailable;
         for (const [hasImage, hasPdf] of attachments) {
           for (const directGlmVisionEnabled of [false, true]) {
-            const maxAllowed = subscription === "ultra" || extraUsageAvailable;
             expect(
               selectModel(
                 "agent",
@@ -317,9 +329,7 @@ describe("selectModel", () => {
               },
             ),
           ).toBe(
-            subscription === "ultra" || extraUsageAvailable
-              ? "model-grok-4.6-bedrock"
-              : DEEPSEEK_1017_MODEL_KEY,
+            maxAllowed ? "model-grok-4.6-bedrock" : DEEPSEEK_1017_MODEL_KEY,
           );
         }
       }

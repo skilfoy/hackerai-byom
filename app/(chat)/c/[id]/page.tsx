@@ -1,26 +1,39 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { Chat } from "../../../components/chat";
 import { useConvexAuth } from "convex/react";
 import Loading from "@/components/ui/loading";
-import PricingDialog from "../../../components/PricingDialog";
 import { usePricingDialog } from "../../../hooks/usePricingDialog";
 import { useGlobalState } from "../../../contexts/GlobalState";
-import { use, useEffect } from "react";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore";
+import { useHasPersistentChatHost } from "@/app/components/ChatLayout";
 
-export default function Page(props: { params: Promise<{ id: string }> }) {
-  const params = use(props.params);
-  const chatId = params.id;
+const PricingDialog = dynamic(
+  () => import("../../../components/PricingDialog"),
+  {
+    ssr: false,
+  },
+);
+
+export default function Page() {
   const router = useRouter();
   const { subscription } = useGlobalState();
+  const billingEnabled = useBillingEnabled();
   const { showPricing, handleClosePricing, pricingContext } =
     usePricingDialog(subscription);
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
+  const hasPersistentChatHost = useHasPersistentChatHost();
 
   const shouldRenderChat = isAuthenticated || (isLoading && hasAuthHint);
+  const [hasOpenedPricing, setHasOpenedPricing] = useState(showPricing);
+  if (showPricing && !hasOpenedPricing) {
+    setHasOpenedPricing(true);
+  }
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
@@ -30,8 +43,8 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
 
   return (
     <>
-      {shouldRenderChat ? (
-        <Chat key={chatId} autoResume={true} />
+      {hasPersistentChatHost ? null : shouldRenderChat ? (
+        <Chat autoResume={true} />
       ) : (
         <div className="h-full bg-background flex flex-col overflow-hidden">
           <div className="flex-1 flex items-center justify-center">
@@ -40,11 +53,13 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
         </div>
       )}
 
-      <PricingDialog
-        isOpen={showPricing}
-        onClose={handleClosePricing}
-        context={pricingContext}
-      />
+      {billingEnabled && hasOpenedPricing && (
+        <PricingDialog
+          isOpen={showPricing}
+          onClose={handleClosePricing}
+          context={pricingContext}
+        />
+      )}
     </>
   );
 }
