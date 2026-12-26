@@ -1,5 +1,7 @@
 import {
   CURL_PROGRESS_WRITE_OUT,
+  curl35Hint,
+  curlCommandHint,
   getAttachmentDownloadFailureContext,
   recordAttachmentDownloadFailure,
   recordAttachmentDownloadBoundary,
@@ -7,9 +9,11 @@ import {
   recordAttachmentCommandSetupAttempt,
   readAttachmentCommandReceiverClientError,
   classifyRunnerSpawnError,
+  classifyAttachmentCommandWait,
   type AttachmentClientSelection,
   type AttachmentCommandTerminal,
   type AttachmentCommandReceiverClientError,
+  type AttachmentCommandWait,
   type AttachmentDownloadBoundary,
   type AttachmentDownloadShellContextObservation,
 } from "./attachment-download-diagnostics";
@@ -100,8 +104,10 @@ import {
 import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
+  wrapDesktopPosixUpload,
   desktopUploadConnectEvidence,
   desktopUploadEvidence,
+  desktopUploadResolveEvidence,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
@@ -4509,12 +4515,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         try {
           let result: Awaited<ReturnType<typeof this.commands.run>> | null =
             null;
+          // Always replaced together with `result`, so it describes only the
+          // selected attempt. Diagnostic only; never read by the retry policy.
+          let resultWait: AttachmentCommandWait | undefined;
           for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             diagnosticAttempt = attempt;
             resultState = "not_observed";
             phase = "download_command";
             signal?.throwIfAborted();
             try {
+              const awaitStartedAt = performance.now();
               result = await runAttachmentCommand(this, command, signal, {
                 displayName:
                   attempt === 1
@@ -4522,6 +4532,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                     : `Downloading: ${fileName} (retry ${attempt - 1})`,
                 timeoutMs: FILE_DOWNLOAD_TIMEOUT_MS,
               });
+              resultWait = classifyAttachmentCommandWait(
+                performance.now() - awaitStartedAt,
+                FILE_DOWNLOAD_TIMEOUT_MS,
+              );
               resultState = result.exitCode === 0 ? "success" : "nonzero";
               phase = "check_result";
             } catch (error) {
@@ -4678,6 +4692,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               clientSelection,
               ...(curlProgress && { curlProgressStdout: result.stdout }),
               terminal: commandReceipt?.terminal,
+              ...(this.connectionInfo.isDesktop === false && {
+                remoteCommandWait: resultWait,
+              }),
               desktopNativeCommandTimedOut:
                 commandReceipt?.desktopNativeCommandTimedOut,
             });
@@ -4774,6 +4791,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 reportDesktopHttp:
                   !windows && this.connectionInfo.isDesktop === true,
               });
+        if (!windows && this.connectionInfo.isDesktop === true) {
+          command = wrapDesktopPosixUpload(command);
+        }
       } else if (httpClient === "wget") {
         route = "wget";
         command = `wget -q --method=PUT --header=${escapedContentType} --body-file=${escapedPath} -O - ${escapedUrl}`;
@@ -4872,16 +4892,35 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               http_client: httpClient,
               ...curlFailure,
               // cmd uses plain curl. Git Bash can report a storage code, but
-              // its compatibility fallback can also return a bare 403.
+              // its compatibility fallback can also return a bare 403. For
+              // exit 26, no other field here separates the two routes.
               ...(desktopWindowsCurl &&
-                result.exitCode === 22 &&
-                curlFailure?.upload_reported_http_status === 403 &&
-                !curlFailure.upload_storage_diagnostic_present && {
+                (result.exitCode === 26 ||
+                  (result.exitCode === 22 &&
+                    curlFailure?.upload_reported_http_status === 403 &&
+                    !curlFailure.upload_storage_diagnostic_present)) && {
                   desktop_upload_exit_route_v1: route,
                 }),
               ...(result.exitCode === 7 && desktopWindowsCurl
                 ? desktopUploadConnectEvidence(uploadUrl, result.stderr)
                 : {}),
+              // The failed PUT's own stderr, not the later HEAD probe's.
+              ...(result.exitCode === 6 && desktopWindowsCurl
+                ? desktopUploadResolveEvidence(uploadUrl, result.stderr)
+                : {}),
+              // The failed PUT's own TLS wording, not the later HEAD probe's.
+              ...(result.exitCode === 35 &&
+                desktopWindowsCurl && {
+                  desktop_upload_curl35_hint_v1: curl35Hint(result.stderr),
+                }),
+              // Which command the shell reported missing, not why.
+              ...(result.exitCode === 127 &&
+                route === "posix_curl" &&
+                this.connectionInfo.isDesktop === true && {
+                  desktop_upload_command_hint_v1: curlCommandHint(
+                    result.stderr,
+                  ),
+                }),
               exit_code: Number.isSafeInteger(result.exitCode)
                 ? result.exitCode
                 : null,

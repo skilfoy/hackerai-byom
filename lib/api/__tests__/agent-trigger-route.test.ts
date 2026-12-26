@@ -150,6 +150,14 @@ jest.mock("@/lib/saved-logins/shared/policy", () => ({
   isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
 }));
 
+// Unconfigured by default, as in every other suite here. Tests that exercise
+// the Continue guard install a fake client for their own duration.
+let mockSharedRedis: unknown = null;
+jest.mock("@/lib/rate-limit/redis", () => ({
+  ...jest.requireActual<any>("@/lib/rate-limit/redis"),
+  createRedisClient: () => mockSharedRedis,
+}));
+
 jest.mock("@trigger.dev/sdk", () => ({
   auth: { createPublicToken: mockCreatePublicToken },
   idempotencyKeys: { create: jest.fn() },
@@ -161,6 +169,7 @@ jest.mock("@trigger.dev/sdk", () => ({
 jest.mock("@/lib/db/actions", () => ({
   getChatById: jest.fn(),
   getUserCustomization: jest.fn(),
+  readUserCustomization: jest.fn(),
   handleInitialChatAndUserMessage: mockHandleInitialChatAndUserMessage,
   setActiveTriggerRun: mockSetActiveTriggerRun,
   replaceActiveTriggerRun: mockReplaceActiveTriggerRun,
@@ -506,6 +515,224 @@ describe("web request correlation at Agent dispatch", () => {
       expect.objectContaining({ messages }),
       expect.anything(),
     );
+  });
+
+  describe("Regenerate for a chat that does not exist", () => {
+    it.each(dispatchPaths)(
+      "refuses an empty request at %s (%s) before creating a chat or run",
+      async (endpoint, mode) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+        const response = await start(endpoint, mode, requestId, {
+          regenerate: true,
+          messages: [],
+          savedLoginIds: ["login-a"],
+        });
+
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          code: "bad_request:api",
+          cause:
+            "No message content was found for this request. Please send a new message and try again.",
+          metadata: { empty_prompt: true, new_messages_count: 0 },
+        });
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockGoalMutation).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        const warning = JSON.parse(warn.mock.calls[0][0] as string);
+        expect(warning).toMatchObject({
+          event: "agent_empty_message_payload_rejected",
+          reason: "regenerate_missing_chat",
+          endpoint,
+        });
+        expect(warning).not.toHaveProperty("chat_id");
+        expect(warning).not.toHaveProperty("user_id");
+      },
+    );
+
+    // An empty goal resume is covered by the goal reservation tests below.
+    it.each<[string, Record<string, unknown>]>([
+      ["a request that carries its message", {}],
+      ["an empty continuation", { isAutoContinue: true, messages: [] }],
+    ])("still admits %s", async (_kind, body) => {
+      const response = await start("/api/agent", "full_access", requestId, {
+        regenerate: true,
+        ...body,
+      });
+
+      expect(response.status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("Regenerate for a saved chat without messages", () => {
+    const { getFunctionName } = jest.requireActual<any>("convex/server");
+    const emptyHistory = { page: [], isDone: true, continueCursor: "" };
+    const savedMessage = {
+      id: "message-1",
+      role: "user",
+      parts: [{ type: "text", text: "Saved request" }],
+    };
+    let readHistory: () => Promise<unknown>;
+    const historyReads = () =>
+      mockGoalQuery.mock.calls.filter(
+        ([query]) =>
+          getFunctionName(query) === "messages:getMessagesPageForBackend",
+      );
+    const saveChat = (fields: Record<string, unknown> = {}) =>
+      persistedChats.set("chat-1", {
+        id: "chat-1",
+        user_id: "user-1",
+        update_time: 1,
+        ...fields,
+      });
+    const regenerate = (
+      endpoint: "/api/agent" | "/api/agent-long" = "/api/agent",
+      mode = "full_access",
+      body: Record<string, unknown> = {},
+    ) =>
+      start(endpoint, mode, requestId, {
+        regenerate: true,
+        messages: [],
+        ...body,
+      });
+
+    beforeEach(() => {
+      saveChat();
+      readHistory = async () => emptyHistory;
+      mockGoalQuery.mockImplementation(async (query: unknown) =>
+        getFunctionName(query) === "messages:getMessagesPageForBackend"
+          ? readHistory()
+          : null,
+      );
+    });
+    afterEach(() => {
+      mockGoalQuery.mockReset();
+      mockGoalMutation.mockReset();
+    });
+
+    it.each(dispatchPaths)(
+      "refuses a confirmed empty history at %s (%s) without replacing the saved run",
+      async (endpoint, mode) => {
+        saveChat({ active_trigger_run_id: "run-previous" });
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+        const response = await regenerate(endpoint, mode);
+
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          code: "bad_request:api",
+          cause:
+            "No message content was found for this request. Please send a new message and try again.",
+          metadata: { empty_prompt: true, new_messages_count: 0 },
+        });
+        expect(historyReads()).toHaveLength(1);
+        expect(historyReads()[0][1]).toMatchObject({
+          chatId: "chat-1",
+          userId: "user-1",
+          paginationOpts: { numItems: 1, cursor: null },
+        });
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockGoalMutation).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+        expect(mockCloseAgentApprovalSession).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        const logged = warn.mock.calls[0][0] as string;
+        expect(JSON.parse(logged)).toMatchObject({
+          event: "agent_empty_message_payload_rejected",
+          reason: "regenerate_empty_history",
+          endpoint,
+        });
+        expect(logged).not.toContain("chat-1");
+        expect(logged).not.toContain("user-1");
+      },
+    );
+
+    // Only an exhausted empty read proves there is nothing to regenerate.
+    it.each<[string, () => Promise<unknown>]>([
+      [
+        "a saved message",
+        async () => ({ ...emptyHistory, page: [savedMessage] }),
+      ],
+      [
+        "an empty page with more rows to read",
+        async () => ({
+          ...emptyHistory,
+          isDone: false,
+          continueCursor: "next",
+        }),
+      ],
+      [
+        "a failed read",
+        async () => {
+          throw new Error("private-read-canary");
+        },
+      ],
+    ])("still starts the run after %s", async (_kind, read) => {
+      readHistory = read;
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+
+      const response = await regenerate();
+
+      expect(response.status).toBe(200);
+      expect(historyReads()).toHaveLength(1);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+      expect(warn).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["a regenerate that carries its message", { messages: [savedMessage] }],
+      ["an empty continuation", { isAutoContinue: true }],
+      ["a goal resume", { goal: { action: "resume", expectedGeneration: 5 } }],
+      ["a new message", { regenerate: false, messages: [savedMessage] }],
+    ])("does not read history for %s", async (_kind, body) => {
+      mockGoalMutation.mockResolvedValue({ generation: 6 });
+
+      const response = await regenerate("/api/agent", "full_access", body);
+
+      expect(response.status).toBe(200);
+      expect(historyReads()).toHaveLength(0);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, Record<string, unknown>, number]>([
+      ["another owner's chat", { user_id: "user-2" }, 403],
+      ["a chat being deleted", { deletion_started_at: 1 }, 404],
+      [
+        "a chat waiting for a reply",
+        { active_agent_user_wait: { id: "wait-1" } },
+        409,
+      ],
+    ])("keeps the existing refusal for %s", async (_kind, fields, status) => {
+      saveChat(fields);
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      const response = await regenerate();
+
+      expect(response.status).toBe(status);
+      expect(historyReads()).toHaveLength(0);
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+    });
+
+    it("keeps the active goal's own refusal", async () => {
+      mockReconcileGoal.mockResolvedValueOnce({ state: "running" });
+
+      const response = await regenerate();
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        cause: expect.stringContaining("Pause the goal"),
+      });
+      expect(historyReads()).toHaveLength(0);
+    });
   });
 
   it.each(["full_access", "ask_approval"])(
@@ -5003,6 +5230,181 @@ describe("agent_run_admitted at Agent start", () => {
     expect(await response.json()).toMatchObject({
       runId: "run-admitted",
       publicAccessToken: "test-token",
+    });
+  });
+
+  describe("paid Continue after repeated pre-model failures", () => {
+    const { sessions } = require("@trigger.dev/sdk");
+    const pttl = jest.fn<any>();
+    beforeEach(() => {
+      persistedChats.set("chat-1", {
+        id: "chat-1",
+        user_id: "user-1",
+        update_time: 1000,
+      });
+      sessions.start
+        .mockReset()
+        .mockResolvedValue({ runId: "run-next", isCached: false });
+      pttl.mockReset().mockResolvedValue(180_000);
+      mockSharedRedis = { get: async () => null, eval: async () => 1, pttl };
+    });
+    afterEach(() => {
+      mockSharedRedis = null;
+    });
+
+    it.each([
+      ["tasks.trigger", {}],
+      [
+        "sessions.start",
+        { sandboxPreference: "desktop-environment:computer-1" },
+      ],
+    ] as const)(
+      "refuses a paused Continue before persistence or %s",
+      async (_method, placement) => {
+        const response = await start({ ...placement, isAutoContinue: true });
+        expect(response.status).toBe(429);
+        expect(response.headers.get("Retry-After")).toBe("180");
+        expect(await response.json()).toMatchObject({
+          code: "bad_request:api",
+          cause: expect.stringMatching(/3 minutes.*new message/),
+        });
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(admittedEvents()).toHaveLength(0);
+        const receipts = jest
+          .mocked(console.warn)
+          .mock.calls.map(([line]) => String(line))
+          .filter((line) => line.includes("agent_continue_paused_rejected"));
+        expect(receipts).toHaveLength(1);
+        for (const raw of ["user-1", "chat-1", PROMPT])
+          expect(receipts[0]).not.toContain(raw);
+      },
+    );
+
+    it("uses the same server scope across new hidden IDs and legacy requests, until visible activity changes", async () => {
+      pttl.mockResolvedValueOnce(-2);
+      const request = {
+        isAutoContinue: true,
+        continuationGuardKey: "client-supplied",
+      };
+      expect((await start(request)).status).toBe(200);
+      const key = mockTriggerTask.mock.calls[0][1].continuationGuardKey;
+      expect(key).toMatch(/^[a-f0-9]{32}$/);
+      const [readKey] = pttl.mock.calls[0] as [string];
+      expect(readKey).toContain(key);
+      pttl.mockImplementation(async (k: string) =>
+        k === readKey ? 180000 : -2,
+      );
+      const retry = {
+        isAutoContinue: true,
+        messages: [
+          {
+            id: "changed",
+            role: "user",
+            metadata: { isAutoContinue: true },
+            parts: [{ type: "text", text: PROMPT }],
+          },
+        ],
+      };
+      expect((await start(retry)).status).toBe(429);
+      expect((await start({ ...request, messages: [] })).status).toBe(429);
+      persistedChats.set("chat-1", {
+        id: "chat-1",
+        user_id: "user-1",
+        update_time: 2000,
+      });
+      expect((await start(retry)).status).toBe(200);
+    });
+
+    it("refuses a Continue on an empty plan before persistence or dispatch, until usage returns", async () => {
+      const { PAID_BUCKET_LIMIT_SCRIPT } =
+        require("@/lib/rate-limit/paid-bucket") as typeof import("@/lib/rate-limit/paid-bucket");
+      let remaining = 0;
+      mockSharedRedis = {
+        pttl: async () => -2,
+        get: async () => null,
+        eval: async (script: string) =>
+          script === PAID_BUCKET_LIMIT_SCRIPT
+            ? [1, remaining, Date.now() + 86_400_000, 250_000]
+            : script.includes("cycleAllocation")
+              ? [-1, -1, 0]
+              : 1,
+      };
+
+      const refused = await start({ isAutoContinue: true });
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toMatchObject({
+        code: "rate_limit:chat",
+        metadata: { capReason: "monthly_exhausted" },
+      });
+      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(admittedEvents()).toHaveLength(0);
+
+      // A new message keeps the normal worker admission.
+      expect((await start()).status).toBe(200);
+      remaining = 50_000;
+      expect((await start({ isAutoContinue: true })).status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(2);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["a new message", { isAutoContinue: false }],
+      ["an automatic step", { isAutomaticContinuation: true }],
+      ["a regeneration", { regenerate: true, messages: [] }],
+      [
+        "an attachment",
+        {
+          messages: [
+            {
+              id: "file",
+              role: "user",
+              parts: [
+                { type: "file", fileId: "attachment", mediaType: "text/plain" },
+              ],
+            },
+          ],
+        },
+      ],
+    ])("leaves %s outside the pause", async (_label, overrides) => {
+      expect((await start({ isAutoContinue: true, ...overrides })).status).toBe(
+        200,
+      );
+      expect(pttl).not.toHaveBeenCalled();
+      expect(mockTriggerTask.mock.calls[0][1]).not.toHaveProperty(
+        "continuationGuardKey",
+      );
+    });
+
+    it("passes an explicit allowance rescue to the worker without applying the pause", async () => {
+      const limitRescue = { type: "paid_daily_free_allowance" };
+      const response = await start({ isAutoContinue: true, limitRescue });
+      expect(response.status).toBe(200);
+      expect(pttl).not.toHaveBeenCalled();
+      const payload = mockTriggerTask.mock.calls[0][1];
+      expect(payload).toMatchObject({ limitRescue, isNewChat: false });
+      expect(payload).not.toHaveProperty("continuationGuardKey");
+    });
+
+    it("skips the guard on a free plan", async () => {
+      mockGetUserIDAndPro.mockResolvedValue({
+        userId: "user-1",
+        subscription: "free",
+      });
+      await start({
+        isAutoContinue: true,
+        sandboxPreference: "desktop-environment:computer-1",
+      });
+      expect(pttl).not.toHaveBeenCalled();
+    });
+
+    it("admits a legitimate retry when the guard is unavailable", async () => {
+      pttl.mockRejectedValue(new Error("unavailable"));
+      expect((await start({ isAutoContinue: true })).status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
     });
   });
 });

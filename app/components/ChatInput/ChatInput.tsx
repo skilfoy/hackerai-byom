@@ -41,11 +41,13 @@ import {
 import {
   EMPTY_DRAFT_SNAPSHOT,
   getDraftAttachmentsById,
+  getDraftContentById,
   isDraftGoalModeById,
   removeDraft,
   removeDraftAttachments,
   replaceDraftIfCurrent,
   setDraftGoalMode,
+  upsertDraft,
   upsertDraftAttachments,
   type ConversationDraftAttachment,
 } from "@/lib/utils/client-storage";
@@ -428,13 +430,16 @@ const ChatInputContent = ({
   const isEmptyNewChat = isNewChat && !hasMessages;
   const todoPanelVisible =
     !sidebarOpen && getTodoPanelViewState(todos, status).hasActiveTodos;
+  const hasStoredApprovalRecord =
+    !!storedApprovalRequest &&
+    (!activeToolApprovalRequest ||
+      (activeToolApprovalRequest.approvalId ===
+        storedApprovalRequest.approvalId &&
+        activeToolApprovalRequest.toolCallId ===
+          storedApprovalRequest.toolCallId));
   const approvalRequest = useMemo(
     () =>
-      activeToolApprovalRequest &&
-      storedApprovalRequest &&
-      activeToolApprovalRequest.approvalId ===
-        storedApprovalRequest.approvalId &&
-      activeToolApprovalRequest.toolCallId === storedApprovalRequest.toolCallId
+      activeToolApprovalRequest && hasStoredApprovalRecord
         ? {
             ...storedApprovalRequest,
             ...activeToolApprovalRequest,
@@ -456,7 +461,7 @@ const ChatInputContent = ({
               : {}),
           }
         : (activeToolApprovalRequest ?? storedApprovalRequest),
-    [activeToolApprovalRequest, storedApprovalRequest],
+    [activeToolApprovalRequest, storedApprovalRequest, hasStoredApprovalRecord],
   );
   const [isStoppingAgent, setIsStoppingAgent] = useState(false);
   const [submissionPending, setSubmissionPending] = useState(false);
@@ -505,6 +510,11 @@ const ChatInputContent = ({
     questionKey,
     answerQuestions,
     pendingUserWait?.status === "submitting",
+    // The composer restores this draft once the question closes.
+    (text) => {
+      const draft = getDraftContentById(draftId)?.trimEnd();
+      upsertDraft(draftId, draft ? `${draft}\n\n${text}` : text);
+    },
   );
   const hasQuestionPanel = !!questionKey && questions.length > 0;
   const exposedQuestionPanelsRef = useRef<Set<string>>(new Set());
@@ -1743,6 +1753,7 @@ const ChatInputContent = ({
           <AgentApprovalPrompt
             request={approvalRequest}
             selectedPermissionMode={agentPermissionMode}
+            canOfferReusableApproval={hasStoredApprovalRecord}
             hasConnectionError={status === "error"}
             onRetryConnection={onReconnect}
             onStop={() => void handleAgentStop()}

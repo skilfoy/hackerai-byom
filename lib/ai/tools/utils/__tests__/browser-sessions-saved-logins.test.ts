@@ -16,6 +16,9 @@ jest.mock("@/lib/db/convex-client", () => ({
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { info: jest.fn() },
 }));
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => false,
+}));
 
 const VALUE = "synthetic-cookie-value-3d9a";
 const STATE = {
@@ -341,20 +344,26 @@ describe("saved logins in the browser owner", () => {
     });
 
     let admitted = false;
-    const gatePromise = owner.waitForAgentControl().then(() => {
-      admitted = true;
-    });
-    await saveStarted;
-    finishSave();
-    // Flush microtasks: after the save finishes, waitForAgentControl must
-    // re-read Convex, see state === "human", and NOT admit work yet.
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(admitted).toBe(false);
-    expect(query.mock.calls.length).toBeGreaterThanOrEqual(2);
+    jest.useFakeTimers();
+    try {
+      const gatePromise = owner.waitForAgentControl().then(() => {
+        admitted = true;
+      });
+      await saveStarted;
+      finishSave();
+      // Flush microtasks: after the save finishes, waitForAgentControl must
+      // re-read Convex, see state === "human", and NOT admit work yet.
+      await jest.advanceTimersByTimeAsync(25);
+      expect(admitted).toBe(false);
+      expect(query.mock.calls.length).toBeGreaterThanOrEqual(2);
 
-    phase = "agent_resumed";
-    await gatePromise;
-    expect(admitted).toBe(true);
+      phase = "agent_resumed";
+      await jest.advanceTimersByTimeAsync(1_000);
+      await gatePromise;
+      expect(admitted).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
     await owner.cleanup();
   });
 
@@ -398,18 +407,25 @@ describe("saved logins in the browser owner", () => {
     });
 
     let admitted = false;
-    const gatePromise = owner.waitForAgentControl().then(() => {
-      admitted = true;
-    });
-    await thirdAttemptDone;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(attempts).toBe(3);
-    expect(admitted).toBe(false);
-    expect(query.mock.calls.length).toBeGreaterThanOrEqual(4);
+    jest.useFakeTimers();
+    try {
+      const gatePromise = owner.waitForAgentControl().then(() => {
+        admitted = true;
+      });
+      await jest.advanceTimersByTimeAsync(3_000);
+      await thirdAttemptDone;
+      await jest.advanceTimersByTimeAsync(25);
+      expect(attempts).toBe(3);
+      expect(admitted).toBe(false);
+      expect(query.mock.calls.length).toBeGreaterThanOrEqual(4);
 
-    phase = "agent_resumed";
-    await gatePromise;
-    expect(admitted).toBe(true);
+      phase = "agent_resumed";
+      await jest.advanceTimersByTimeAsync(1_000);
+      await gatePromise;
+      expect(admitted).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
     await owner.cleanup();
   });
 
@@ -481,7 +497,14 @@ describe("saved logins in the browser owner", () => {
       pending = false;
       return "settled";
     });
-    await owner.waitForAgentControl();
+    jest.useFakeTimers();
+    try {
+      const pendingGate = owner.waitForAgentControl();
+      await jest.runAllTimersAsync();
+      await pendingGate;
+    } finally {
+      jest.useRealTimers();
+    }
     expect(statesAtSave).toEqual(["agent"]);
     await owner.cleanup();
   });

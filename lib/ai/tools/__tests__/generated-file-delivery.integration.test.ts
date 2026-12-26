@@ -36,6 +36,7 @@ import { promisify } from "node:util";
 import { FileAccumulator } from "../utils/file-accumulator";
 import { createGetTerminalFiles } from "../get-terminal-files";
 import { phLogger } from "@/lib/posthog/server";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { SandboxFileNotFoundError } from "../utils/sandbox-file-errors";
 import {
   uploadSandboxFileToConvex,
@@ -44,6 +45,7 @@ import {
 import {
   LocalCommandRelayUnsubscribedError,
   LocalFileRequestError,
+  markDesktopStopUnconfirmed,
 } from "../utils/local-sandbox-errors";
 import { saveSandboxGeneratedFile } from "@/convex/fileActions";
 import { getConvexClient } from "@/lib/db/convex-client";
@@ -295,6 +297,61 @@ describe("generated artifact delivery over HTTP", () => {
     expect(context.fileAccumulator.getAll()).toEqual([]);
   });
 
+  it("sends one closed TLS reason when a Cloud upload's curl exits 35, without another attempt", async () => {
+    const source = join(directory, "tls-report.txt");
+    const bin = join(directory, "tls-bin");
+    const curlCalls = join(directory, "tls-curl-calls");
+    const stderr =
+      "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading";
+    await writeFile(source, contents);
+    await mkdir(bin);
+    // The real upload command runs; only curl itself is replaced.
+    await writeFile(
+      join(bin, "curl"),
+      `#!/bin/sh\necho call >> '${curlCalls}'\necho '${stderr}' >&2\nexit 35\n`,
+      { mode: 0o755 },
+    );
+    const context = cloudContext(source);
+    const { sandbox } = await context.sandboxManager.getSandbox();
+    const run = sandbox.commands.run as (command: string) => Promise<unknown>;
+    sandbox.commands.run = ((command: string) =>
+      run(`PATH='${bin}':"$PATH"\n${command}`)) as any;
+    jest.mocked(phLogger.event).mockClear();
+
+    const result = await (createGetTerminalFiles(context).execute as any)(
+      { files: [source] },
+      { toolCallId: "tls-report" },
+    );
+
+    expect(result).toMatchObject({
+      files: [],
+      deliveryReceipts: [],
+      failedFiles: [{ path: source, reason: expect.stringContaining(stderr) }],
+    });
+    expect(await readFile(curlCalls, "utf8")).toBe("call\n");
+    expect(uploadAttempts).toEqual([]);
+    expect(runMutation).not.toHaveBeenCalled();
+    const attempts = jest
+      .mocked(phLogger.event)
+      .mock.calls.filter(
+        ([event]) => event === "agent_file_transfer_attempt_failed",
+      );
+    expect(attempts).toEqual([
+      [
+        "agent_file_transfer_attempt_failed",
+        expect.objectContaining({
+          transfer_attempt_kind: "command",
+          sandbox_type: "cloud",
+          transfer_exit_code: 35,
+          cloud_upload_curl35_hint_v1: "openssl_unexpected_eof",
+        }),
+      ],
+    ]);
+    expect(JSON.stringify(attempts)).not.toMatch(
+      /tls-report|127\.0\.0\.1|curl:|0A000126|SSL routines/,
+    );
+  });
+
   const permissionTest =
     process.platform === "win32" || process.getuid?.() === 0 ? it.skip : it;
   permissionTest(
@@ -447,6 +504,37 @@ describe("generated artifact delivery over HTTP", () => {
     );
     return { source, context, result, sandbox: connected };
   }
+
+  it("counts a Desktop stop refusal after reconnect without sending another upload", async () => {
+    const { source, result, sandbox } = await deliverAfterReconnect(
+      false,
+      false,
+      true,
+      false,
+      { nativeUploadError: markDesktopStopUnconfirmed(new Error("refused")) },
+    );
+    expect(result.failedFiles).toEqual([
+      { path: source, reason: STOP_UNCONFIRMED_MESSAGE },
+    ]);
+    expect(result.result).toContain(STOP_UNCONFIRMED_MESSAGE);
+    expect(result.result).toMatch(
+      /Do not tell the user failed files were sent.*do not retry those files until Desktop is reopened/,
+    );
+    expect(result.result).not.toMatch(/refused|not found|verify the paths/);
+    expect(sandbox.commands.run).not.toHaveBeenCalled();
+    expect(uploadAttempts).toEqual([]);
+    expect(runMutation).not.toHaveBeenCalled();
+    expect(result.deliveryReceipts).toEqual([]);
+    expect(phLogger.event).toHaveBeenLastCalledWith(
+      "agent_file_delivery_completed",
+      expect.objectContaining({
+        failed_file_count: 1,
+        relay_recovery_attempted: true,
+        desktop_stop_unconfirmed_metadata_count_v1: 0,
+        desktop_stop_unconfirmed_transfer_count_v1: 1,
+      }),
+    );
+  });
 
   it("retains a Windows native transfer failure after reconnect without a shell retry or stored receipt", async () => {
     const { context, result, sandbox } = await deliverAfterReconnect(

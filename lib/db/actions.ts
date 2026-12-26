@@ -479,6 +479,10 @@ const getRetryableSaveChatErrorReason = (
   const retryReason = getRetryableDatabaseErrorReason(error);
   if (retryReason) return retryReason;
 
+  if (isConvexWriteRateLimitError(stringifyError(error), getErrorData(error))) {
+    return "convex_write_rate_limited";
+  }
+
   // Older deployed Convex functions can flatten transient failures to this
   // generic shape before richer error data reaches the Next.js worker.
   if (/\[Request ID:\s*[^\]]+\]\s+Server Error/i.test(stringifyError(error))) {
@@ -2608,16 +2612,20 @@ export async function getMessagesByChatId({
   };
 }
 
+/** Unlike `getUserCustomization`, a failed read throws instead of looking unset. */
+export async function readUserCustomization({ userId }: { userId: string }) {
+  return getConvexClient().query(
+    api.userCustomization.getUserCustomizationForBackend,
+    {
+      serviceKey,
+      userId,
+    },
+  );
+}
+
 export async function getUserCustomization({ userId }: { userId: string }) {
   try {
-    const userCustomization = await getConvexClient().query(
-      api.userCustomization.getUserCustomizationForBackend,
-      {
-        serviceKey,
-        userId,
-      },
-    );
-    return userCustomization;
+    return await readUserCustomization({ userId });
   } catch {
     // If no customization found or error, return null
     return null;
@@ -2973,6 +2981,7 @@ export async function getFindingDedupeContext(args: {
   dedupeKey: string;
   /** Lets the backend prove a strict match; omitted, no exact match is claimed. */
   report?: CreateVulnerabilityReportInput;
+  projectFindings?: true;
 }) {
   return getConvexClient().query(
     api.findings.getFindingDedupeContextForBackend,
@@ -2992,6 +3001,7 @@ export async function createFinding({
   evidenceVerification,
   comparisonSnapshot,
   semanticDuplicateId,
+  projectFindings,
 }: {
   userId: string;
   chatId: string;
@@ -3000,6 +3010,7 @@ export async function createFinding({
   report: CreateVulnerabilityReportInput;
   comparisonSnapshot?: import("@/lib/findings/dedupe-context").FindingDedupeVersion[];
   semanticDuplicateId?: string;
+  projectFindings?: true;
   evidenceVerification?: import("@/lib/ai/subagents/contracts").EvidenceVerification;
 }) {
   try {
@@ -3014,6 +3025,7 @@ export async function createFinding({
         report,
         ...(comparisonSnapshot ? { comparisonSnapshot } : {}),
         ...(semanticDuplicateId ? { semanticDuplicateId } : {}),
+        ...(projectFindings ? { projectFindings } : {}),
         ...(evidenceVerification ? { evidenceVerification } : {}),
       },
     );
@@ -3034,6 +3046,7 @@ export async function listReports({
   cursor,
   search,
   status,
+  projectFindings,
 }: {
   userId: string;
   chatId: string;
@@ -3041,6 +3054,7 @@ export async function listReports({
   cursor: string | null;
   search?: string;
   status?: "active" | "closed";
+  projectFindings?: true;
 }) {
   return getConvexClient().query(api.findings.listReportsForBackend, {
     serviceKey,
@@ -3049,6 +3063,7 @@ export async function listReports({
     paginationOpts: { numItems: limit, cursor },
     ...(search !== undefined ? { search } : {}),
     ...(status ? { status } : {}),
+    ...(projectFindings ? { projectFindings } : {}),
   });
 }
 
@@ -3056,16 +3071,19 @@ export async function getReport({
   userId,
   chatId,
   findingId,
+  projectFindings,
 }: {
   userId: string;
   chatId: string;
   findingId: string;
+  projectFindings?: true;
 }) {
   return getConvexClient().query(api.findings.getReportForBackend, {
     serviceKey,
     userId,
     chatId,
     findingId,
+    ...(projectFindings ? { projectFindings } : {}),
   });
 }
 
@@ -3076,12 +3094,14 @@ export async function updateFinding({
   toolCallId,
   update,
   evidenceVerification,
+  projectFindings,
 }: {
   userId: string;
   chatId: string;
   messageId: string;
   toolCallId: string;
   update: UpdateVulnerabilityReportInput;
+  projectFindings?: true;
   evidenceVerification?: import("@/lib/ai/subagents/contracts").EvidenceVerification;
 }) {
   return getConvexClient().mutation(api.findings.updateFindingForBackend, {
@@ -3092,6 +3112,7 @@ export async function updateFinding({
     toolCallId,
     update,
     ...(evidenceVerification ? { evidenceVerification } : {}),
+    ...(projectFindings ? { projectFindings } : {}),
   });
 }
 

@@ -345,6 +345,40 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         latest_finding_at: 1,
       },
     ],
+    finding_occurrences: [
+      {
+        _id: "occurrence-user",
+        user_id: userId,
+        finding_id: "finding-1",
+        chat_id: "chat-1",
+        chat_title: "User chat",
+        seen_at: 1,
+      },
+      {
+        _id: "occurrence-other",
+        user_id: otherUserId,
+        finding_id: "finding-other",
+        chat_id: "chat-other-id",
+        chat_title: "Other chat",
+        seen_at: 1,
+      },
+    ],
+    finding_dedupe_aliases: [
+      {
+        _id: "alias-user",
+        user_id: userId,
+        finding_id: "finding-1",
+        dedupe_key: "old-key",
+        created_at: 1,
+      },
+      {
+        _id: "alias-other",
+        user_id: otherUserId,
+        finding_id: "finding-other",
+        dedupe_key: "old-key",
+        created_at: 1,
+      },
+    ],
     finding_agent_retest_runs: [
       {
         _id: "agent-retest-user",
@@ -768,6 +802,10 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "recovery-user", user_id: userId, created_at: 1 },
       { _id: "recovery-other", user_id: otherUserId, created_at: 1 },
     ],
+    renewal_switch_emails: [
+      { _id: "renewal-switch-user", user_id: userId, created_at: 1 },
+      { _id: "renewal-switch-other", user_id: otherUserId, created_at: 1 },
+    ],
     email_opt_outs: [
       { _id: "opt-out-user", user_id: userId, kind: "lifecycle" },
       { _id: "opt-out-other", user_id: otherUserId, kind: "lifecycle" },
@@ -1083,6 +1121,12 @@ describe("userDeletion", () => {
     expect(
       row(tables, "checkout_recovery_emails", "recovery-other"),
     ).toBeTruthy();
+    expect(
+      row(tables, "renewal_switch_emails", "renewal-switch-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "renewal_switch_emails", "renewal-switch-other"),
+    ).toBeTruthy();
     expect(row(tables, "email_opt_outs", "opt-out-user")).toBeUndefined();
     expect(row(tables, "email_opt_outs", "opt-out-other")).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
@@ -1092,6 +1136,12 @@ describe("userDeletion", () => {
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-other"),
     ).toMatchObject({ user_id: "user_other" });
+    expect(
+      row(tables, "finding_occurrences", "occurrence-user"),
+    ).toBeUndefined();
+    expect(row(tables, "finding_occurrences", "occurrence-other")).toBeTruthy();
+    expect(row(tables, "finding_dedupe_aliases", "alias-user")).toBeUndefined();
+    expect(row(tables, "finding_dedupe_aliases", "alias-other")).toBeTruthy();
     expect(
       row(tables, "finding_bounty_reports", "bounty-report-user"),
     ).toBeUndefined();

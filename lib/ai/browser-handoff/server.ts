@@ -10,7 +10,12 @@ import {
 } from "@e2b/code-interpreter";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
-import { browserSessionCommand } from "@/lib/ai/tools/utils/browser-session-program";
+import {
+  browserSessionCommand,
+  savedLoginCommand,
+} from "@/lib/ai/tools/utils/browser-session-program";
+import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "@/lib/ai/tools/utils/isolated-browser-sandbox";
+import { stripUrlQueryAndFragment } from "@/lib/saved-logins/shared/navigation-lock";
 import { buildSandboxCommandOptions } from "@/lib/ai/tools/utils/sandbox-command-options";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import {
@@ -71,6 +76,7 @@ export type BrowserSessionLocation = {
   triggerRegion: string | null;
   directory: string;
   expiresAt: number;
+  isolatedBrowser?: boolean;
 };
 
 export class BrowserPreviewUnavailable extends Error {
@@ -720,7 +726,12 @@ export async function connectBrowserSandbox(
   const mismatch: SandboxIdentityGuardReason | undefined =
     info.state !== "running"
       ? "not_running"
-      : info.metadata?.userID !== session.userId
+      : (
+            session.isolatedBrowser
+              ? info.metadata?.purpose !== ISOLATED_BROWSER_SANDBOX_PURPOSE ||
+                info.metadata?.browserUserID !== session.userId
+              : info.metadata?.userID !== session.userId
+          )
         ? "user_mismatch"
         : // Older reusable sandboxes predate cluster metadata. The selected E2B
           // account and endpoint still bind discovery to the intended region.
@@ -766,6 +777,32 @@ export async function getActiveBrowserSessionName(
   return name;
 }
 
+/** Reads origin + path of the live page without relaunching the daemon. */
+export async function getActiveBrowserUrl(
+  sandbox: Sandbox,
+  session: BrowserSessionLocation,
+  sessionName: string,
+): Promise<string | null> {
+  if (!SESSION_NAME_RE.test(sessionName)) return null;
+  try {
+    const result = await sandbox.commands.run(
+      savedLoginCommand("get-url", session.directory, sessionName),
+      {
+        ...buildSandboxCommandOptions(sandbox),
+        timeoutMs: 6_000,
+        requestTimeoutMs: 8_000,
+      },
+    );
+    if (result.exitCode !== 0 || !result.stdout) return null;
+    const parsed = JSON.parse(result.stdout) as { url?: unknown };
+    return typeof parsed?.url === "string"
+      ? stripUrlQueryAndFragment(parsed.url)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A rejected status command: the SDK returned no process-start handle (start),
  * or returned one whose wait then failed (wait). Acknowledgement latency is not
@@ -780,7 +817,11 @@ type StatusCommandRejection = {
   deliveredExitProgress?: StatusProgressLabel;
   writeProgressDelivery?: StatusDeliveryElapsedLabel;
   statusScript?: StatusScriptSelection;
+  waitStdout?: StatusWaitStdout;
 };
+
+/** Whether the rejected handle's own stdout buffer held anything at all. */
+type StatusWaitStdout = "empty" | "nonempty";
 
 /** Which daemon-script selection the final attempt's command was built from. */
 type StatusScriptSelection = "staged_shm" | "staged_tmp" | "inline";
@@ -1098,7 +1139,17 @@ export async function getPrivateStreamPort(
           ...(writeDelivery && { onStderr: writeDelivery.onStderr }),
         });
       } catch (error) {
-        report({ error, phase: "start" });
+        let timeoutOrigin: StatusWaitTimeoutOrigin | undefined;
+        try {
+          if (observed) timeoutOrigin = statusWaitTimeoutOrigin(error);
+        } catch {
+          /* An unreadable value omits only this hint. */
+        }
+        report({
+          error,
+          phase: "start",
+          ...(timeoutOrigin !== undefined && { timeoutOrigin }),
+        });
         throw error;
       }
       const acknowledgedAt = monotonicNow();
@@ -1166,6 +1217,20 @@ export async function getPrivateStreamPort(
           timeoutOrigin === "rpc_deadline" && progress !== undefined
             ? statusScriptSelection(stagedPath)
             : undefined;
+        let waitStdout: StatusWaitStdout | undefined;
+        try {
+          // Only when that deadline passed with no progress on this handle.
+          if (
+            timeoutOrigin === "rpc_deadline" &&
+            progressLabel === "none_delivered"
+          ) {
+            const stdout: unknown = handle.stdout;
+            if (typeof stdout === "string")
+              waitStdout = stdout === "" ? "empty" : "nonempty";
+          }
+        } catch {
+          /* An unreadable buffer omits only this hint. */
+        }
         report({
           error,
           phase: "wait",
@@ -1178,6 +1243,7 @@ export async function getPrivateStreamPort(
           ...(deliveredExitProgress !== undefined && { deliveredExitProgress }),
           ...(writeProgressDelivery !== undefined && { writeProgressDelivery }),
           ...(statusScript !== undefined && { statusScript }),
+          ...(waitStdout !== undefined && { waitStdout }),
         });
         throw error;
       }
@@ -1555,10 +1621,10 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   capture_open_preconnect_held_v1?: "present" | "absent";
   // Opted-in passive status only, beside that queue for the matching successful OPEN
   // with none pending and at least two held: the selected session's live STARTED other
-  // wrapper (its exact incarnation, reread after the sample) declared a plain eval.
+  // wrapper (its exact incarnation, reread after the sample) declared inline or stdin eval.
   // A declaration, not the daemon's active command, its progress or a cause. Absent is
   // unmeasured (older writer or helper, any other argv, count or stage, or budget).
-  capture_active_other_command_v1?: "eval";
+  capture_active_other_command_v1?: "eval" | "eval_stdin";
   // Opted-in passive status only, a delivered exit3 awaiting_response beside the
   // selected session's recent sticky OPEN that completed with exit 1 (so no queue
   // counts above) and its recent live STARTED other wrapper, both matched again
@@ -1639,6 +1705,15 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // check reporting the sandbox gone mid-request); unclassified for any other
   // TimeoutError. A hint about the SDK's error family, not a cause.
   capture_sdk_wait_timeout_origin_v1?: StatusWaitTimeoutOrigin;
+  // Same rpc_deadline wait rejection beside none_delivered only: whether that
+  // handle's SDK stdout buffer held anything when wait rejected. Never its text
+  // or size. Empty is not proof the helper wrote nothing, and nonempty is not
+  // proof of a complete reply. Absent is unmeasured.
+  capture_sdk_wait_stdout_v1?: StatusWaitStdout;
+  // Opted-in GET start rejection, SDK TimeoutError only: the same closed hint
+  // for a status start request that returned no process handle. Not a cause,
+  // and no proof the command did or did not start.
+  capture_sdk_start_timeout_origin_v1?: StatusWaitTimeoutOrigin;
   // Opted-in non-fresh GET's own frame_bridge SDK TimeoutError only, as one
   // pair: start means the SDK returned no process handle; wait means it did and
   // that handle's wait rejected. The origin is the same closed hint as above.
@@ -1827,7 +1902,8 @@ function screenshotJpegSize(bytes: Buffer) {
  * then rejects with the existing closed state.
  * With onFailure, only that GET opts into observeStatusProgress for its own
  * port lookup, adding one bounded progress field to an SDK wait rejection,
- * plus a closed origin hint when that rejection is an SDK TimeoutError, and
+ * plus a closed origin hint when that rejection (or the start request's own,
+ * under a separate field) is an SDK TimeoutError, and
  * for the rpc_deadline origin a coarse first-delivery time of the helper's
  * write-attempt prefix.
  * For an observed lookup, the matching fresh or owned-port callback receives one
@@ -2666,9 +2742,10 @@ export async function captureBrowserFrame(
                   precondition.capture_wrapper_command_class === "other" &&
                   queue[1] === 0 &&
                   queue[2] >= 2 &&
-                  parsed?.e1 === 1
+                  (parsed?.e1 === 1 || parsed?.e1 === 2)
                 )
-                  precondition.capture_active_other_command_v1 = "eval";
+                  precondition.capture_active_other_command_v1 =
+                    parsed.e1 === 1 ? "eval" : "eval_stdin";
                 // Only this request's own fresh observed status, at its delivered exit3
                 // (never an SDK wait origin), beside the completed OPEN branch above and
                 // the latest wrapper's older completed other command that exited 1.
@@ -2895,6 +2972,8 @@ export async function captureBrowserFrame(
         BrowserCaptureFailureContext,
         | "capture_sdk_wait_progress_v1"
         | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_wait_stdout_v1"
+        | "capture_sdk_start_timeout_origin_v1"
         | "capture_sdk_write_progress_delivery_v1"
         | "capture_status_script_v1"
       > = {};
@@ -2913,6 +2992,7 @@ export async function captureBrowserFrame(
             timeoutOrigin,
             writeProgressDelivery,
             statusScript,
+            waitStdout,
           } = statusRejection;
           sdkProgress = {
             ...(progress !== undefined && {
@@ -2921,6 +3001,14 @@ export async function captureBrowserFrame(
             ...(phase === "wait" &&
               timeoutOrigin !== undefined && {
                 capture_sdk_wait_timeout_origin_v1: timeoutOrigin,
+              }),
+            // Set only for a none_delivered rpc_deadline wait rejection.
+            ...(waitStdout !== undefined && {
+              capture_sdk_wait_stdout_v1: waitStdout,
+            }),
+            ...(phase === "start" &&
+              timeoutOrigin !== undefined && {
+                capture_sdk_start_timeout_origin_v1: timeoutOrigin,
               }),
             ...(phase === "wait" &&
               progress !== undefined &&

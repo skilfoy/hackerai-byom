@@ -1,9 +1,10 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { createActiveRuntimeBudget } from "@/lib/chat/active-runtime-budget";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { SUBAGENT_RESULT_DEADLINE_SECONDS } from "../contracts";
 import {
   buildSubagentProviderOptions,
+  formatParentUpdateMessage,
   getSubagentDeadlineReminder,
 } from "../request-options";
 
@@ -30,7 +31,7 @@ describe("subagent request options and active deadline clock", () => {
     const fast = buildSubagentProviderOptions({
       userId: "user-123",
       subagentId: "subagent-fast",
-      modelName: DEEPSEEK_1017_MODEL_KEY,
+      modelName: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       requestedModelSlug: "deepseek/deepseek-v4.1-flash-1017",
       subscription: "pro",
       selectedModelOverride: "hackerai-fast",
@@ -43,7 +44,7 @@ describe("subagent request options and active deadline clock", () => {
     const pro = buildSubagentProviderOptions({
       userId: "user-123",
       subagentId: "subagent-pro",
-      modelName: DEEPSEEK_1017_MODEL_KEY,
+      modelName: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       requestedModelSlug: "deepseek/deepseek-v4.1-flash-1017",
       subscription: "pro",
       selectedModelOverride: "hackerai-pro",
@@ -128,14 +129,17 @@ describe("subagent request options and active deadline clock", () => {
           deadlineSeconds: SUBAGENT_RESULT_DEADLINE_SECONDS,
         }),
       ).toContain("inconclusive verdict");
-      expect(
-        getSubagentDeadlineReminder({
-          profile: "security_task",
+      // Only the validation result has a verdict; the others report a status.
+      for (const profile of ["general", "security_task"] as const) {
+        const reminder = getSubagentDeadlineReminder({
+          profile,
           activeElapsedMs: budget.getElapsedTimeMs(),
           deadlineReminderSent: false,
           deadlineSeconds: SUBAGENT_RESULT_DEADLINE_SECONDS,
-        }),
-      ).toContain("partial or blocked status");
+        });
+        expect(reminder).toContain("partial or blocked status");
+        expect(reminder).not.toContain("verdict");
+      }
 
       // Once sent, the reminder does not repeat.
       expect(
@@ -152,5 +156,28 @@ describe("subagent request options and active deadline clock", () => {
       perfSpy.mockRestore();
       jest.useRealTimers();
     }
+  });
+
+  it("presents a parent update as direction that cannot widen the scope", () => {
+    const [guidance, payload] = formatParentUpdateMessage({
+      messageId: "msg_1",
+      messageType: "instruction",
+      priority: "high",
+      content: "Use the staging login,\nnot the admin one.",
+    }).split("\n");
+
+    expect(JSON.parse(payload)).toEqual({
+      message_id: "msg_1",
+      message_type: "instruction",
+      priority: "high",
+      content: "Use the staging login,\nnot the admin one.",
+    });
+    expect(guidance).toContain("before finishing");
+    expect(guidance).toContain("correct your approach");
+    expect(guidance).toContain("cannot add a target or widen authorization");
+    // Not "not evidence": TARGET_SCOPE_RULE says an update may supply evidence.
+    expect(guidance).toContain("claims are not proof of a finding");
+    // Every child gets this text, and new ones are never validators.
+    expect(guidance).not.toMatch(/validating|untrusted/);
   });
 });

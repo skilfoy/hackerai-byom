@@ -14,6 +14,11 @@ import Loading from "@/components/ui/loading";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useCompactTaskSidebar } from "@/hooks/use-workspace-layout";
 import { useGlobalState } from "../contexts/GlobalState";
+import { DesktopHistory } from "./DesktopHistory";
+import {
+  DesktopWorkflowProvider,
+  useDesktopWorkflow,
+} from "../contexts/DesktopWorkflow";
 import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
 import { FindingsListProvider } from "../contexts/FindingsList";
 import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
@@ -25,6 +30,7 @@ import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { hasOpenShortcutOverlay } from "@/lib/keyboard-shortcuts";
 import { ConvexErrorBoundary } from "./ConvexErrorBoundary";
 import { AgentInputNotifications } from "./AgentInputNotifications";
+import { RenewalSwitchDialog } from "./RenewalSwitchDialog";
 import { getRouteChatIdFromPathname } from "./chat-route";
 import {
   loadSettingsDialog,
@@ -75,9 +81,11 @@ export function ChatLayout({
 }) {
   return (
     <ConvexErrorBoundary diagnosticScope="chat_layout">
-      <ChatLayoutContent persistChatRoute={persistChatRoute}>
-        {children}
-      </ChatLayoutContent>
+      <DesktopWorkflowProvider>
+        <ChatLayoutContent persistChatRoute={persistChatRoute}>
+          {children}
+        </ChatLayoutContent>
+      </DesktopWorkflowProvider>
     </ConvexErrorBoundary>
   );
 }
@@ -89,6 +97,7 @@ function ChatLayoutContent({
   children: React.ReactNode;
   persistChatRoute?: boolean;
 }) {
+  const { enabled: desktopWorkflow } = useDesktopWorkflow();
   const isMobile = useIsMobile();
   const pathname = usePathname();
   const compactTaskSidebar = useCompactTaskSidebar();
@@ -137,6 +146,27 @@ function ChatLayoutContent({
     () => onOpenSettingsDialog(handleOpenSettings),
     [handleOpenSettings],
   );
+
+  // Billing emails link here; Account settings shows every way to fix payment.
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || window.location.hash !== "#billing") return;
+      handleOpenSettings("Account");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [handleOpenSettings]);
+
+  // Cleared on close: the router restores the hash if it goes during hydration,
+  // and a reload would then open Settings again.
+  const handleSettingsOpenChange = (open: boolean) => {
+    setSettingsDialogOpen(open);
+    if (open || window.location.hash !== "#billing") return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(null, "", `${pathname}${search}`);
+  };
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -304,6 +334,7 @@ function ChatLayoutContent({
         projectListData={projectListData}
       >
         <div className="flex min-h-0 flex-1 w-full overflow-hidden">
+          {desktopWorkflow && <DesktopHistory />}
           <KeyboardShortcuts
             onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
           />
@@ -393,10 +424,11 @@ function ChatLayoutContent({
           {hasOpenedSettingsDialog && (
             <SettingsDialog
               open={settingsDialogOpen}
-              onOpenChange={setSettingsDialogOpen}
+              onOpenChange={handleSettingsOpenChange}
               initialTab={settingsDialogTab}
             />
           )}
+          <RenewalSwitchDialog />
         </div>
       </ChatLayoutListsProvider>
     </PersistentChatHostContext.Provider>

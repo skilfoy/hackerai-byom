@@ -428,6 +428,17 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
       /\.\.\.\(runtimePolicy\.findingBountyReportToolsEnabled && \{\s*compose_bounty_report: createComposeBountyReport\(context\),\s*\}\)/,
     );
   });
+
+  test("normal and durable Agent both resolve project finding scope once per run", () => {
+    for (const source of [chatHandlerSrc, taskSrc]) {
+      expect(
+        source.match(/isFindingProjectOccurrencesEnabled\(/g),
+      ).toHaveLength(1);
+      expect(source).toMatch(
+        /projectFindingsEnabled:\s*await projectFindingsAssignment/,
+      );
+    }
+  });
 });
 
 describe("agent-long-transport — direct UI stream reader", () => {
@@ -1110,7 +1121,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("carries paid daily allowance rescue through the Agent task", () => {
     expect(routeSrc).toMatch(/isLimitRescueRequest\(body\.limitRescue\)/);
-    expect(routeSrc).toMatch(/limitRescue,\s*isNewChat/);
     expect(taskSrc).toMatch(/limitRescue\?:\s*LimitRescueRequest/);
     expect(taskSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);
     expect(chatHandlerSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);
@@ -2756,6 +2766,17 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
         "onReaderUsage: (usage) => usageTracker.recordReaderUsage(usage)",
       );
     }
+  });
+
+  test("paid Agent runs get the schedule tool whatever the user wrote", () => {
+    // A keyword check on the user's messages hid it from requests like "run
+    // this monthly" and from other languages. Only mode and plan may decide.
+    expect(taskSrc).toContain(
+      "const scheduleToolsEnabled = canUseSchedules(subscription);",
+    );
+    expect(chatHandlerSrc).toMatch(
+      /const scheduleToolsEnabled =\s+isAgentMode\(mode\) && canUseSchedules\(subscription\);/,
+    );
   });
 
   test("agent-long validates European Trigger placement before processing payload data", () => {

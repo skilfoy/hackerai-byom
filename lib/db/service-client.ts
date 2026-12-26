@@ -1,4 +1,6 @@
 import {
+  CONVEX_INTERNAL_ERROR_REPLY,
+  getSuspensionReadCaller,
   reportQueryDnsError,
   reportUnrecoveredQuery520,
   reserveEdgeResponseRecovery,
@@ -93,21 +95,90 @@ export type ServiceQueryResponseObserver = (response: {
   hasRetryAfter: boolean;
 }) => void;
 
-// Record only the presence of guidance or mitigation. Omit both fields
+// Record only the presence of guidance or mitigation. Return neither value
 // when headers are unreadable so missing evidence never looks like "false".
-function query503Fields(response: Response) {
+function edgeHeaderPresence(response: Response) {
   try {
     const headers = response.headers;
     const retryAfter = headers.has("retry-after");
     const mitigated = headers.has("cf-mitigated");
     if (typeof retryAfter !== "boolean" || typeof mitigated !== "boolean")
-      return {};
-    return {
-      query_503_retry_after_v1: retryAfter,
-      query_503_cf_mitigated_v1: mitigated,
-    };
+      return;
+    return { retryAfter, mitigated };
   } catch {
-    return {};
+    return;
+  }
+}
+
+function query503Fields(response: Response) {
+  const presence = edgeHeaderPresence(response);
+  return presence
+    ? {
+        query_503_retry_after_v1: presence.retryAfter,
+        query_503_cf_mitigated_v1: presence.mitigated,
+      }
+    : {};
+}
+
+/** Reduce the declared content type to a closed label; the body is not read. */
+function declaredResponseType(response: Response) {
+  try {
+    const type = response.headers.get("content-type");
+    if (!type) return "unknown";
+    if (/^\s*text\/html\s*(?:;|$)/i.test(type)) return "html";
+    if (/^\s*application\/(?:[\w.-]+\+)?json\s*(?:;|$)/i.test(type))
+      return "json";
+    return "other";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Which labeled agent-long check got a 502. Other callers add nothing. */
+function suspension502Fields(response: Response) {
+  const caller = getSuspensionReadCaller();
+  if (!caller) return;
+  const presence = edgeHeaderPresence(response);
+  return {
+    suspension_502_caller_v1: caller,
+    suspension_502_response_type_v1: declaredResponseType(response),
+    suspension_502_retry_after_v1: presence?.retryAfter,
+    suspension_502_cf_mitigated_v1: presence?.mitigated,
+  };
+}
+
+/**
+ * Classify HTTP 500 for opted-in list and history reads, including GET Schedules.
+ * Only signed, observed reads reach this helper. It cannot authorize a retry.
+ */
+function reportSchedulesRead500(
+  url: URL,
+  functionName: string | undefined,
+  { response, text }: { response: Response; text: string },
+) {
+  if (
+    url.pathname !== "/api/query" ||
+    (functionName !== "userSuspensions:getActiveChatAccessBlockByUser" &&
+      functionName !== "findingReports:list")
+  )
+    return;
+  try {
+    const presence = edgeHeaderPresence(response);
+    console.info(
+      JSON.stringify({
+        event: "convex_service_query_500_observed",
+        diagnostic_version: 1,
+        function_name: functionName,
+        response_kind:
+          text === CONVEX_INTERNAL_ERROR_REPLY
+            ? "convex_internal_error"
+            : "other",
+        retry_after: presence?.retryAfter,
+        cf_mitigated: presence?.mitigated,
+      }),
+    );
+  } catch {
+    // A failed log must not change the error delivered to the SDK.
   }
 }
 
@@ -210,6 +281,7 @@ export function createServiceFetch(
     let statusCode: number | undefined;
     let cfRay: string | undefined;
     let query503: ReturnType<typeof query503Fields> | undefined;
+    let suspension502: ReturnType<typeof suspension502Fields>;
     let reported = false;
     /** Emit one bounded failure receipt per RPC without replacing its result. */
     const reportFailure = (
@@ -304,6 +376,7 @@ export function createServiceFetch(
             local_lookup_transport_abort_v1: lookupAbort,
             status_body_sent_wait_ms_v1: statusWaitMs,
             ...query503,
+            ...suspension502,
             ...(cfRay ? { cf_ray: cfRay } : {}),
             ...(["connect", "read", "write", "shutdown"].includes(syscall ?? "")
               ? { transport_syscall: syscall }
@@ -425,6 +498,16 @@ export function createServiceFetch(
       ) {
         query503 = query503Fields(response);
       }
+      if (
+        !reported &&
+        statusCode === 502 &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        functionName === "userSuspensions:getActiveByUser" &&
+        secret
+      ) {
+        suspension502 = suspension502Fields(response);
+      }
       if (statusCode >= 500 && statusCode <= 599) reportFailure("http_5xx");
       else if (browserHandoffRead && statusCode >= 400 && statusCode <= 499)
         reportFailure("http_4xx");
@@ -537,6 +620,8 @@ export function createServiceFetch(
         if (recovery) received = await retry(recovery.attempt, recovery.reason);
         else if (statusCode === 520 && secret)
           reportUnrecoveredQuery520(url, functionName, received);
+        else if (statusCode === 500 && secret && onServiceQueryResponse)
+          reportSchedulesRead500(url, functionName, received);
         // Browser reads already emit a named 4xx receipt at headers.
         else if (statusCode === 409 && secret && !browserHandoffRead)
           reportQueryDnsError(url, functionName, received);

@@ -2,6 +2,7 @@ import { tool } from "ai";
 import type { AnySandbox, SandboxType, ToolContext } from "@/types";
 import { phLogger } from "@/lib/posthog/server";
 import { logger } from "@/lib/logger";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import {
   uploadSandboxFileToConvex,
   type GeneratedFileUploadPhase,
@@ -11,6 +12,7 @@ import {
 } from "./utils/sandbox-file-uploader";
 import {
   getLocalFileRequestFailure,
+  isDesktopStopUnconfirmed,
   isLocalCommandRelayUnsubscribedError,
 } from "./utils/local-sandbox-errors";
 import {
@@ -19,6 +21,7 @@ import {
   isCloudSandbox,
 } from "./utils/sandbox-types";
 import { SandboxNotRunningError } from "./utils/e2b-errors";
+import { CloudAcquisitionBudgetExhaustedError } from "./utils/cloud-acquisition-budget";
 import { waitForForegroundCommands } from "./utils/foreground-commands";
 import {
   SandboxFileNotFoundError,
@@ -37,6 +40,23 @@ import {
   getTerminalFilesTool,
 } from "./schemas";
 
+/** Cloud state after a spent budget, read only from the budget's typed error. */
+const getCloudAvailabilityState = (
+  error: unknown,
+): "cooldown" | "disabled" | undefined => {
+  try {
+    if (!(error instanceof CloudAcquisitionBudgetExhaustedError))
+      return undefined;
+    const { retryAfterMs, disabledReason } = error;
+    if (disabledReason === undefined)
+      return Number.isFinite(retryAfterMs) ? "cooldown" : undefined;
+    return retryAfterMs === undefined ? "disabled" : undefined;
+  } catch {
+    // An unreadable optional detail must not suppress the setup warning.
+    return undefined;
+  }
+};
+
 export const createGetTerminalFiles = (context: ToolContext) => {
   const { sandboxManager, backgroundProcessTracker } = context;
 
@@ -53,6 +73,8 @@ export const createGetTerminalFiles = (context: ToolContext) => {
       let relayRecoverySucceeded = false;
       let streamNotificationFailures = 0;
       let storageLimitExceededCount = 0;
+      let desktopStopUnconfirmedMetadataCount = 0;
+      let desktopStopUnconfirmedTransferCount = 0;
       let foregroundCommandsWaited = 0;
       const observedSandboxTypes = new Set<
         "cloud" | "desktop" | "remote-connection"
@@ -180,6 +202,10 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                 unclassified: unclassifiedMetadataFailures,
               }),
             },
+            desktop_stop_unconfirmed_metadata_count_v1:
+              desktopStopUnconfirmedMetadataCount,
+            desktop_stop_unconfirmed_transfer_count_v1:
+              desktopStopUnconfirmedTransferCount,
             relay_recovery_attempted: relayRecoveryAttempted,
             relay_recovery_succeeded: relayRecoverySucceeded,
             sandbox_type: sandboxManager.getSandboxInfo()?.type ?? "unknown",
@@ -538,6 +564,23 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                 (transferFailureReasonCounts[lastTransferFailureReason] ?? 0) +
                 1;
             }
+            // Typed receipt identity on the final error, never its text.
+            if (
+              (lastFailurePhase === "file_metadata" ||
+                lastFailurePhase === "transfer") &&
+              isDesktopStopUnconfirmed(lastError)
+            ) {
+              if (lastFailurePhase === "file_metadata") {
+                desktopStopUnconfirmedMetadataCount++;
+              } else {
+                desktopStopUnconfirmedTransferCount++;
+              }
+              blockedFiles.push({
+                path: originalPath,
+                reason: STOP_UNCONFIRMED_MESSAGE,
+              });
+              continue;
+            }
             const quotaExceeded =
               lastFailurePhase === "file_registration" &&
               lastError instanceof SandboxStorageLimitError;
@@ -555,13 +598,28 @@ export const createGetTerminalFiles = (context: ToolContext) => {
 
         let result = "";
         if (blockedFiles.length > 0) {
-          const blockedDetails = blockedFiles
-            .map((f) => `${f.path}: ${f.reason}`)
-            .join("; ");
-          result =
-            providedFiles.length > 0
-              ? `Partially provided ${providedFiles.length} of ${files.length} file(s) to the user. ${blockedFiles.length} file(s) could not be retrieved: ${blockedDetails}. Do not tell the user failed files were sent; retry only the failed file paths if the error is transient, otherwise explain the upload problem.`
-              : `Failed to provide ${blockedFiles.length} file(s) to the user: ${blockedDetails}. Do not tell the user these files were sent; verify the paths or explain the upload problem before retrying.`;
+          const blockedDetails = blockedFiles.map(
+            (f) => `${f.path}: ${f.reason}`,
+          );
+          const partial = providedFiles.length > 0;
+          const summary = partial
+            ? `Partially provided ${providedFiles.length} of ${files.length} file(s) to the user. ${blockedFiles.length} file(s) could not be retrieved`
+            : `Failed to provide ${blockedFiles.length} file(s) to the user`;
+          if (
+            desktopStopUnconfirmedMetadataCount ||
+            desktopStopUnconfirmedTransferCount
+          ) {
+            result = [
+              summary,
+              ...blockedDetails,
+              "Do not tell the user failed files were sent. Explain why Desktop blocked delivery and do not retry those files until Desktop is reopened.",
+            ].join("\n");
+          } else {
+            const guidance = partial
+              ? "Do not tell the user failed files were sent; retry only the failed file paths if the error is transient, otherwise explain the upload problem."
+              : "Do not tell the user these files were sent; verify the paths or explain the upload problem before retrying.";
+            result = `${summary}: ${blockedDetails.join("; ")}. ${guidance}`;
+          }
         } else if (providedFiles.length > 0) {
           result = `Successfully provided ${providedFiles.length} file(s) to the user`;
         }
@@ -576,6 +634,10 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         };
       } catch (error) {
         if (setupStage !== null) {
+          const cloudAvailabilityState =
+            setupStage === "initial_acquisition"
+              ? getCloudAvailabilityState(error)
+              : undefined;
           try {
             // Record the interrupted step, not a guessed cause. Errors and file
             // paths can contain private content; cancellation is presence only.
@@ -585,6 +647,9 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               chat_id: context.chatId.slice(0, 128),
               trigger_run_id: context.triggerRunId?.slice(0, 128) ?? null,
               requested_file_count: files.length,
+              ...(cloudAvailabilityState && {
+                cloud_availability_state: cloudAvailabilityState,
+              }),
             });
           } catch {
             // Diagnostics must preserve the original failed-batch result.

@@ -2032,19 +2032,25 @@ describe("GET status wait progress", () => {
       Object.entries(fields).filter(([key]) => key.startsWith("capture_sdk_")),
     );
 
-  /** A pinned-SDK-shaped handle whose own buffered stderr reads are recorded. */
+  /** A pinned-SDK-shaped handle whose own buffered output reads are recorded. */
   const progressHandle = (
     wait: () => Promise<unknown>,
     stderr: () => unknown,
+    stdout: () => unknown = () => "",
   ) => {
     const reads = jest.fn(stderr);
+    const stdoutReads = jest.fn(stdout);
     return {
       reads,
+      stdoutReads,
       handle: {
         pid: 1,
         wait: jest.fn(wait),
         get stderr() {
           return reads();
+        },
+        get stdout() {
+          return stdoutReads();
         },
         kill: jest.fn(),
         disconnect: jest.fn(),
@@ -2073,7 +2079,7 @@ describe("GET status wait progress", () => {
   };
   const timeout = () =>
     new TimeoutError("PRIVATE deadline https://private.invalid/?token=PRIVATE");
-  // Literal copies of the texts pinned e2b 2.67.1 appends after its private
+  // Literal copies of the texts the pinned E2B SDK appends after its private
   // transport message as `${message}: ${text}` when it builds a TimeoutError.
   const SDK_TEXTS = {
     rpc_deadline:
@@ -2093,17 +2099,25 @@ describe("GET status wait progress", () => {
   ) => new TimeoutError(`${prefix}: ${SDK_TEXTS[origin]}`);
   // Neither the private prefix nor any SDK text may reach the event.
   const LEAKED = /PRIVATE|hp1|likely due|end of life|timeoutMs/;
-  /** Run GET with a status wait that rejects after the given delivered stderr. */
-  async function rejectedGet(error: unknown, stderr: () => unknown) {
-    const { handle, reads } = progressHandle(async () => {
-      throw error;
-    }, stderr);
+  /** Run GET with a status wait that rejects after the given delivered output. */
+  async function rejectedGet(
+    error: unknown,
+    stderr: () => unknown,
+    stdout?: () => unknown,
+  ) {
+    const { handle, reads, stdoutReads } = progressHandle(
+      async () => {
+        throw error;
+      },
+      stderr,
+      stdout,
+    );
     const run = jest.fn(
       async (_command: string, _options?: Record<string, unknown>) => handle,
     );
     connect(run);
     const response = await get(getRequest(), routeContext());
-    return { response, run, reads, wait: handle.wait };
+    return { response, run, reads, stdoutReads, wait: handle.wait };
   }
 
   it.each<[string, string]>([
@@ -2327,22 +2341,175 @@ describe("GET status wait progress", () => {
       },
     );
 
-    it("omits the hint when the start request rejects", async () => {
+    /** Run GET with a status start request that rejects before any handle. */
+    async function startRejectedGet(error: unknown, fresh = false) {
       const run = jest.fn(async () => {
-        throw sdkTimeout("rpc_deadline");
+        throw error;
       });
       connect(run);
+      const response = await get(
+        fresh ? freshRequest() : getRequest(),
+        routeContext(),
+      );
+      return { response, run };
+    }
 
-      const response = await get(getRequest(), routeContext());
+    it.each(
+      [false, true].flatMap((fresh) =>
+        [...Object.keys(SDK_TEXTS), "unclassified"].map(
+          (origin) => [fresh, origin] as const,
+        ),
+      ),
+    )(
+      "appends the start origin last for a start timeout (fresh: %s, %s)",
+      async (fresh, origin) => {
+        const { response, run } = await startRejectedGet(
+          origin === "unclassified"
+            ? timeout()
+            : sdkTimeout(origin as keyof typeof SDK_TEXTS),
+          fresh,
+        );
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ state: "disconnected" });
+        expect(run).toHaveBeenCalledTimes(1);
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(fields).toMatchObject({
+          failure_stage: "capture_frame",
+          fresh_requested: fresh,
+          capture_stage: "stream_status",
+          capture_error_kind: "timeout",
+          capture_command_exit_code: "none",
+        });
+        // No wait label: no handle, acknowledgement or helper output exists.
+        expect(progressFields(fields)).toEqual({
+          capture_sdk_command_diagnostic_version: 1,
+          capture_sdk_command_phase: "start",
+          capture_sdk_start_timeout_origin_v1: origin,
+        });
+        expect(Object.keys(fields).at(-1)).toBe(
+          "capture_sdk_start_timeout_origin_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, () => unknown, string]>([
+      [
+        "another SDK error",
+        () => new Error(`${PRIVATE_PREFIX}: ${SDK_TEXTS.rpc_deadline}`),
+        "other_error",
+      ],
+      [
+        "a thrown string",
+        () => `${PRIVATE_PREFIX}: ${SDK_TEXTS.rpc_canceled}`,
+        "thrown_value",
+      ],
+    ])(
+      "omits the start origin for %s carrying an exact SDK text",
+      async (_case, error, kind) => {
+        const { response } = await startRejectedGet(error());
+
+        expect(response.status).toBe(503);
+        const { fields } = loggedEvent();
+        expect(fields).toHaveProperty("capture_error_kind", kind);
+        expect(progressFields(fields)).toEqual({
+          capture_sdk_command_diagnostic_version: 1,
+          capture_sdk_command_phase: "start",
+        });
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+  });
+
+  describe("retained stdout at the SDK deadline without progress", () => {
+    const FIELD = "capture_sdk_wait_stdout_v1";
+    const PRIVATE_STDOUT = '{"data":{"port":45678,"url":"PRIVATE"}}';
+    const throwing = () => {
+      throw new Error("PRIVATE getter");
+    };
+
+    it.each<[string, () => unknown, string | undefined]>([
+      ["no stdout", () => "", "empty"],
+      ["some stdout", () => PRIVATE_STDOUT, "nonempty"],
+      ["only whitespace", () => "\n", "nonempty"],
+      // The SDK's value for a handle that retains no output.
+      ["an unretained buffer", () => undefined, undefined],
+      ["a non-string buffer", () => Buffer.from("PRIVATE"), undefined],
+      ["a boxed string", () => new String("PRIVATE"), undefined],
+      ["a throwing getter", throwing, undefined],
+    ])(
+      "records %s without changing the failure",
+      async (_case, stdout, expected) => {
+        clock(1_000, 1_200, 8_100);
+
+        const { response, run, wait, stdoutReads } = await rejectedGet(
+          sdkTimeout("rpc_deadline"),
+          () => "",
+          stdout,
+        );
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ state: "disconnected" });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(wait).toHaveBeenCalledTimes(1);
+        expect(stdoutReads).toHaveBeenCalledTimes(1);
+        // No stdout callback is added to the command.
+        expect(run.mock.calls[0][1]).not.toHaveProperty("onStdout");
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(fields).toMatchObject({
+          capture_stage: "stream_status",
+          capture_error_kind: "timeout",
+          capture_command_exit_code: "none",
+        });
+        expect(progressFields(fields)).toEqual({
+          capture_sdk_command_diagnostic_version: 1,
+          capture_sdk_command_phase: "wait",
+          capture_sdk_start_ack_latency: "lt1s",
+          capture_sdk_wait_progress_v1: "none_delivered:gte7s",
+          capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+          ...(expected && { [FIELD]: expected }),
+        });
+        // The new field does not take the script selection's final slot.
+        expect(Object.keys(fields).at(-1)).toBe("capture_status_script_v1");
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+        expect(JSON.stringify(fields)).not.toContain("45678");
+      },
+    );
+
+    it.each<[string, () => unknown, () => unknown]>([
+      [
+        "delivered progress",
+        () => sdkTimeout("rpc_deadline"),
+        () => frames("ecw"),
+      ],
+      [
+        "unrecognized stderr",
+        () => sdkTimeout("rpc_deadline"),
+        () => "PRIVATE",
+      ],
+      ["unreadable stderr", () => sdkTimeout("rpc_deadline"), throwing],
+      ["a canceled request", () => sdkTimeout("rpc_canceled"), () => ""],
+      ["an unclassified TimeoutError", () => timeout(), () => ""],
+      [
+        "another error carrying the deadline text",
+        () => new Error(`${PRIVATE_PREFIX}: ${SDK_TEXTS.rpc_deadline}`),
+        () => "",
+      ],
+    ])("never reads stdout for %s", async (_case, error, stderr) => {
+      const { response, stdoutReads } = await rejectedGet(
+        error(),
+        stderr,
+        () => PRIVATE_STDOUT,
+      );
 
       expect(response.status).toBe(503);
-      expect(await response.json()).toEqual({ state: "disconnected" });
-      expect(run).toHaveBeenCalledTimes(1);
+      expect(stdoutReads).not.toHaveBeenCalled();
       const { fields } = loggedEvent();
-      expect(progressFields(fields)).toEqual({
-        capture_sdk_command_diagnostic_version: 1,
-        capture_sdk_command_phase: "start",
-      });
+      expect(fields).toHaveProperty("capture_sdk_command_phase", "wait");
+      expect(fields).not.toHaveProperty(FIELD);
       expect(JSON.stringify(fields)).not.toMatch(LEAKED);
     });
   });
@@ -2446,14 +2613,16 @@ describe("GET status wait progress", () => {
     expect(JSON.stringify(fields)).not.toContain("PRIVATE");
   });
 
-  it("never reads stderr for a delivered exit", async () => {
+  it("never reads the handle's output for a delivered exit", async () => {
     // The mocked SDK class; the real one takes a CommandResult.
     const Exit = CommandExitError as unknown as new (message: string) => Error;
-    const { reads } = await rejectedGet(new Exit("PRIVATE exit"), () =>
-      frames("ecwo"),
+    const { reads, stdoutReads } = await rejectedGet(
+      new Exit("PRIVATE exit"),
+      () => frames("ecwo"),
     );
 
     expect(reads).not.toHaveBeenCalled();
+    expect(stdoutReads).not.toHaveBeenCalled();
     const { fields } = loggedEvent();
     expect(fields).toMatchObject({ capture_error_kind: "command_exit" });
     expect(progressFields(fields)).toEqual({});
@@ -2555,12 +2724,13 @@ describe("GET status wait progress", () => {
 
   it("leaves the POST resume status request and its wait failure unopted", async () => {
     const commands: string[] = [];
-    const { handle, reads } = progressHandle(
+    const { handle, reads, stdoutReads } = progressHandle(
       async () => {
         // An exact SDK text that the opted-in GET would classify.
         throw sdkTimeout("rpc_deadline");
       },
-      () => frames("ecw"),
+      // No progress: the opted-in GET would also read stdout.
+      () => "",
     );
     const input = {
       pid: 2,
@@ -2594,6 +2764,7 @@ describe("GET status wait progress", () => {
     expect(response.status).toBe(503);
     expect(handle.wait).toHaveBeenCalledTimes(1);
     expect(reads).not.toHaveBeenCalled();
+    expect(stdoutReads).not.toHaveBeenCalled();
     const statusRequests = commands
       .filter((command) => command.includes("stream_status"))
       .map(requestOf);
@@ -2616,6 +2787,52 @@ describe("GET status wait progress", () => {
     expect(fields).not.toHaveProperty("capture_sdk_wait_timeout_origin_v1");
     expect(fields).not.toHaveProperty("capture_sdk_delivered_exit_progress_v1");
     expect(fields).not.toHaveProperty("capture_sdk_write_progress_delivery_v1");
+    expect(fields).not.toHaveProperty("capture_sdk_wait_stdout_v1");
+    expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+  });
+
+  it("leaves the POST resume status start timeout without an origin", async () => {
+    const input = {
+      pid: 2,
+      sendStdin: jest.fn(async () => undefined),
+      closeStdin: jest.fn(async () => undefined),
+      wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+    };
+    connect(async (command: string, options?: Record<string, unknown>) => {
+      if (options?.background) {
+        if (options.stdin) return input;
+        throw sdkTimeout("rpc_deadline");
+      }
+      return {
+        exitCode: 0,
+        stdout: command.includes("stream_status")
+          ? JSON.stringify({ data: { port: 1 } })
+          : "",
+        stderr: "",
+      };
+    });
+
+    const response = await post(
+      postRequest({
+        action: "resume",
+        browserSessionName: "default",
+        requestId: "a".repeat(36),
+      }),
+      routeContext(),
+    );
+
+    expect(response.status).toBe(503);
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_post_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+      capture_error_kind: "timeout",
+    });
+    expect(progressFields(fields)).toEqual({
+      capture_sdk_command_diagnostic_version: 1,
+      capture_sdk_command_phase: "start",
+    });
     expect(JSON.stringify(fields)).not.toMatch(LEAKED);
   });
 
@@ -3006,6 +3223,7 @@ describe("GET status wait progress", () => {
       expect(progressFields(fields)).toEqual({
         capture_sdk_command_diagnostic_version: 1,
         capture_sdk_command_phase: "start",
+        capture_sdk_start_timeout_origin_v1: "rpc_deadline",
       });
       expect(fields).not.toHaveProperty("capture_status_script_v1");
     });
@@ -3935,6 +4153,7 @@ describe("GET status wait progress", () => {
           ["capture_frame_bridge_sdk_phase_v1", phase],
           ["capture_frame_bridge_timeout_origin_v1", origin],
         ]);
+        expect(progressFields(fields)).toEqual({});
         expect(JSON.stringify(fields)).not.toMatch(LEAKED);
       },
     );

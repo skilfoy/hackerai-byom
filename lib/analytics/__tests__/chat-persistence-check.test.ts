@@ -5,6 +5,10 @@ import {
   readChatEditSaveRequestId,
   projectChatPersistenceCheckRejected,
   readChatPersistenceCheckRequestId,
+  projectChatShareRejected,
+  readChatShareRequestId,
+  projectChatShareForkRejected,
+  readChatShareForkRequestId,
 } from "@/lib/analytics/chat-persistence-check";
 
 const ID = "0123456789abcdef";
@@ -96,6 +100,164 @@ describe("projectChatPersistenceCheckRejected", () => {
     ["an unknown auth state", { convex_auth_state: "signed_in" }],
     ["an unknown provider state", { provider_state: "private" }],
     ["another version", { chat_persistence_check_rejected_version: 2 }],
+    ["a malformed build commit", { hackerai_frontend_build_commit: "main" }],
+  ])("rejects %s", (_, override) => {
+    expect(project({ ...valid, ...override })).toBeNull();
+  });
+});
+
+describe("share diagnostic", () => {
+  const failure = REDACTED.replace(
+    "Q(messages:isUserMessagePersisted)",
+    "M(sharedChats:shareChat)",
+  );
+
+  it("reads the request ID of only a plain shareChat mutation failure", () => {
+    expect(readChatShareRequestId(new Error(failure))).toBe(ID);
+    expect(readChatPersistenceCheckRequestId(new Error(failure))).toBeNull();
+    expect(readChatEditSaveRequestId(new Error(failure))).toBeNull();
+  });
+
+  it.each<[string, () => unknown]>([
+    [
+      "refreshing an existing share",
+      () => new Error(failure.replace("shareChat", "updateShareDate")),
+    ],
+    [
+      "a query of the same name",
+      () => new Error(failure.replace("CONVEX M(", "CONVEX Q(")),
+    ],
+    [
+      "a noncanonical request ID",
+      () => new Error(failure.replace(ID, ID.toUpperCase())),
+    ],
+    [
+      "a client-side failure",
+      () => new Error(failure.replace("Server Error", "Connection lost")),
+    ],
+    ["a typed ConvexError", () => new ConvexError(failure)],
+    [
+      "a message getter",
+      () =>
+        Object.defineProperty(new Error(), "message", { get: () => failure }),
+    ],
+  ])("ignores %s", (_, make) => {
+    expect(readChatShareRequestId(make())).toBeNull();
+  });
+
+  const valid = {
+    chat_share_rejected_version: 1,
+    caller: "manual_retry",
+    convex_request_id: ID,
+    request_convex_auth_state: "loading",
+    convex_auth_state: "authenticated",
+    request_provider_state: "token_recovery",
+    provider_state: "ready",
+    hackerai_frontend_build_commit: "a".repeat(40),
+  };
+  const project = (properties: Record<string, unknown>) =>
+    projectChatShareRejected((key) => properties[key]);
+
+  it("rebuilds only the closed fields", () => {
+    expect(
+      project({
+        ...valid,
+        chat_id: "private",
+        share_url: "private",
+        error_message: "private",
+      }),
+    ).toEqual(valid);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["a missing caller", { caller: undefined }],
+    ["a persistence check caller", { caller: "retry" }],
+    ["another version", { chat_share_rejected_version: 2 }],
+    ["a malformed request ID", { convex_request_id: "private" }],
+    ["an unknown dispatch state", { request_convex_auth_state: "private" }],
+    ["an unknown provider state", { provider_state: "private" }],
+    ["a malformed build commit", { hackerai_frontend_build_commit: "main" }],
+  ])("rejects %s", (_, override) => {
+    expect(project({ ...valid, ...override })).toBeNull();
+  });
+});
+
+describe("share fork diagnostic", () => {
+  const failure = REDACTED.replace(
+    "Q(messages:isUserMessagePersisted)",
+    "M(sharedChats:forkSharedChat)",
+  );
+
+  it("binds only a plain forkSharedChat mutation failure to the fork", () => {
+    const error = new Error(failure);
+    expect(readChatShareForkRequestId(error)).toBe(ID);
+    expect(readChatShareRequestId(error)).toBeNull();
+    expect(readChatEditSaveRequestId(error)).toBeNull();
+    expect(readChatPersistenceCheckRequestId(error)).toBeNull();
+  });
+
+  it.each<[string, () => unknown]>([
+    [
+      "creating a share",
+      () => new Error(failure.replace("forkSharedChat", "shareChat")),
+    ],
+    [
+      "a query of the same name",
+      () => new Error(failure.replace("CONVEX M(", "CONVEX Q(")),
+    ],
+    ["the prefix later in a message", () => new Error(`wrapped: ${failure}`)],
+    [
+      "a noncanonical request ID",
+      () => new Error(failure.replace(ID, ID.toUpperCase())),
+    ],
+    [
+      "a client-side failure",
+      () => new Error(failure.replace("Server Error", "Connection lost")),
+    ],
+    ["a typed ConvexError", () => new ConvexError(failure)],
+  ])("ignores %s", (_, make) => {
+    expect(readChatShareForkRequestId(make())).toBeNull();
+  });
+
+  const valid = {
+    chat_share_fork_rejected_version: 1,
+    convex_request_id: ID,
+    request_convex_auth_state: "authenticated",
+    convex_auth_state: "loading",
+    request_provider_state: "ready",
+    provider_state: "token_recovery",
+    hackerai_frontend_build_commit: "a".repeat(40),
+  };
+  const project = (properties: Record<string, unknown>) =>
+    projectChatShareForkRejected((key) => properties[key]);
+
+  it("rebuilds only the closed fields, without a caller", () => {
+    expect(
+      project({
+        ...valid,
+        caller: "manual_retry",
+        share_id: "private",
+        chat_id: "private",
+        draft: "private",
+        error_message: "private",
+      }),
+    ).toEqual(valid);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    [
+      "the share creation version",
+      {
+        chat_share_fork_rejected_version: undefined,
+        chat_share_rejected_version: 1,
+      },
+    ],
+    ["another version", { chat_share_fork_rejected_version: 2 }],
+    ["a malformed request ID", { convex_request_id: "private" }],
+    ["an unknown dispatch state", { request_convex_auth_state: "private" }],
+    ["an unknown auth state", { convex_auth_state: "private" }],
+    ["an unknown dispatch provider", { request_provider_state: "private" }],
+    ["an unknown provider state", { provider_state: "private" }],
     ["a malformed build commit", { hackerai_frontend_build_commit: "main" }],
   ])("rejects %s", (_, override) => {
     expect(project({ ...valid, ...override })).toBeNull();

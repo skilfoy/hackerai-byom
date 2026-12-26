@@ -8,6 +8,11 @@ import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { getUserID } from "@/lib/auth/get-user-id";
 import { phLogger } from "@/lib/posthog/server";
 import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
+import {
+  isProtectedUrlAllowed,
+  normalizeAllowedOrigin,
+} from "@/lib/saved-logins/shared/navigation-lock";
 import {
   PREVIEW_DEFER_OPEN_PARAM,
   PREVIEW_DEFER_WAIT_PARAM,
@@ -29,6 +34,7 @@ import {
   captureBrowserFrame,
   connectBrowserSandbox,
   getActiveBrowserSessionName,
+  getActiveBrowserUrl,
   browserPauseFailureContext,
   browserRelayRenewFailureContext,
   browserRelayStopFailureContext,
@@ -364,7 +370,7 @@ function freshStatFields(context?: BrowserCaptureFailureContext) {
 }
 
 const FRAME_BRIDGE_SDK_PHASES = new Set(["start", "wait"]);
-const FRAME_BRIDGE_TIMEOUT_ORIGINS = new Set<
+const SDK_TIMEOUT_ORIGINS = new Set<
   BrowserCaptureFailureContext["capture_frame_bridge_timeout_origin_v1"]
 >([
   "rpc_deadline",
@@ -385,9 +391,7 @@ function frameBridgeSdkFields(context?: BrowserCaptureFailureContext) {
     !FRAME_BRIDGE_SDK_PHASES.has(
       context.capture_frame_bridge_sdk_phase_v1 ?? "",
     ) ||
-    !FRAME_BRIDGE_TIMEOUT_ORIGINS.has(
-      context.capture_frame_bridge_timeout_origin_v1,
-    )
+    !SDK_TIMEOUT_ORIGINS.has(context.capture_frame_bridge_timeout_origin_v1)
   )
     return {};
   return {
@@ -514,8 +518,10 @@ const unavailableGet = (
       capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
       // Appended after that, in a slot still left.
       capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
-      // Appended after that, last of all, in a slot still left.
+      // The final slot can hold either the wait script or the start origin.
       capture_status_script_v1: statusScript,
+      capture_sdk_wait_stdout_v1: waitStdout,
+      capture_sdk_start_timeout_origin_v1: startTimeoutOrigin,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -726,6 +732,14 @@ const unavailableGet = (
     };
     phLogger.info("agent_browser_preview_get_unavailable", {
       ...overlapFields,
+      // Keep the existing write progress and overlap evidence ahead of stdin eval.
+      // This status exit and the SDK timeout below are mutually exclusive.
+      ...(activeOtherCommand === "eval_stdin" &&
+        (negotiatedDeferrals === "open" || negotiatedDeferrals === "both") &&
+        "capture_multiheld_preconnect_overlap_v1" in overlapFields &&
+        Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_active_other_command_v1: activeOtherCommand,
+        }),
       // Only beside a logged status wait marker with the rpc_deadline origin, in
       // a slot left after every other field, so it never displaces one.
       ...(stage === "capture_frame" &&
@@ -736,7 +750,26 @@ const unavailableGet = (
         overlapFields.capture_sdk_wait_timeout_origin_v1 === "rpc_deadline" &&
         typeof overlapFields.capture_sdk_wait_progress_v1 === "string" &&
         Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          // Reserve the script slot first, even when stdout is available.
+          ...((waitStdout === "empty" || waitStdout === "nonempty") &&
+            overlapFields.capture_sdk_wait_progress_v1.startsWith(
+              "none_delivered:",
+            ) &&
+            Object.keys(overlapFields).length + 2 <=
+              MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+              capture_sdk_wait_stdout_v1: waitStdout,
+            }),
           capture_status_script_v1: statusScript,
+        }),
+      // Only a status start timeout, exclusive of the wait field above, in a
+      // slot left after every other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        SDK_TIMEOUT_ORIGINS.has(startTimeoutOrigin) &&
+        overlapFields.capture_error_kind === "timeout" &&
+        overlapFields.capture_stage === "stream_status" &&
+        overlapFields.capture_sdk_command_phase === "start" &&
+        Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_sdk_start_timeout_origin_v1: startTimeoutOrigin,
         }),
     });
     after(async () => {
@@ -1563,11 +1596,75 @@ export async function POST(
     )
       return json({ error: "A current browser frame is required" }, 400);
     let loginSave: "requested" | "pending" | undefined;
-    if (saveLogin && session.loginSavePending) {
+    let protectedSignInTransition = false;
+    if (
+      saveLogin &&
+      hasSavedLoginRuntimeIsolation() &&
+      !session.isolatedBrowser
+    ) {
+      // A login can be saved only from a session that lived exclusively in the
+      // dedicated browser sandbox. Start one at the same target and ask the
+      // user to sign in once there while preserving their save fields.
+      if (!session.acceptsLoginSaves) {
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
+      }
+      const fallbackOrigin = normalizeAllowedOrigin(saveLogin.origins[0] ?? "");
+      if (!fallbackOrigin) {
+        return saveRefused("Use http or https sites", 400);
+      }
+      let targetUrl = `${fallbackOrigin}${saveLogin.checkPath ?? "/"}`;
+      try {
+        const currentSandbox = await connectBrowserSandbox(session);
+        const liveUrl = await getActiveBrowserUrl(
+          currentSandbox,
+          session,
+          body.browserSessionName,
+        );
+        if (liveUrl && isProtectedUrlAllowed(liveUrl, saveLogin.origins)) {
+          targetUrl = liveUrl;
+        }
+      } catch {
+        // Fall back to the first declared origin + optional check path.
+      }
+      let transitionResult:
+        "requested" | "pending" | "unavailable" | "not_taken";
+      try {
+        transitionResult = await convex.mutation(
+          api.browserHandoffs.requestProtectedSignInForBackend,
+          {
+            ...scope,
+            grant: typeof body.grant === "string" ? body.grant : "",
+            targetUrl,
+            origins: saveLogin.origins,
+          },
+        );
+      } catch (error) {
+        const message = savedLoginMessage(error);
+        return message
+          ? saveRefused(message, 400)
+          : saveRefused("Could not save the login. Please try again.", 503);
+      }
+      if (transitionResult === "unavailable")
+        return json({ state: "stale" }, 409);
+      if (transitionResult === "not_taken")
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
+      protectedSignInTransition = true;
+    } else if (saveLogin && session.loginSavePending) {
       // An earlier exit attempt recorded it; the worker takes it on resume.
       loginSave = "pending";
     } else if (saveLogin) {
-      let requested: "requested" | "pending" | "unavailable" | "not_taken";
+      let requested:
+        | "requested"
+        | "pending"
+        | "unavailable"
+        | "not_taken"
+        | "requires_protected_signin";
       try {
         requested = await convex.mutation(
           api.browserHandoffs.requestLoginSaveForBackend,
@@ -1585,7 +1682,10 @@ export async function POST(
       }
       if (requested === "unavailable") return json({ state: "stale" }, 409);
       // The run's worker started without saved logins and will never take it.
-      if (requested === "not_taken")
+      if (
+        requested === "not_taken" ||
+        requested === "requires_protected_signin"
+      )
         return saveRefused(
           "This Agent run cannot save logins. Save it during a new run.",
           409,
@@ -1596,6 +1696,7 @@ export async function POST(
       api.browserHandoffs.beginResumeForBackend,
       {
         ...scope,
+        ...(protectedSignInTransition && { protectedSignInRequested: true }),
         grant: typeof body.grant === "string" ? body.grant : undefined,
       },
     );
@@ -1676,6 +1777,7 @@ export async function POST(
         continuation,
         restart: false,
         ...(loginSave && { loginSave }),
+        ...(protectedSignInTransition && { protectedSignInTransition: true }),
       });
     } catch (error) {
       if (unpaused) {

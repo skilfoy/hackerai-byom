@@ -22,6 +22,13 @@ const isAsyncIterable = (value: unknown): value is AsyncIterable<unknown> =>
   value !== null &&
   Symbol.asyncIterator in (value as object);
 
+/** Masking covers text only, so no page image may leave a protected session. */
+const PROTECTED_IMAGE_REJECTED = {
+  ok: false,
+  error:
+    "Page images are not available in a protected browser session. Use snapshot or get_text.",
+};
+
 /**
  * Applies the run's saved login redaction to what tools send out: every part
  * a tool writes to the UI stream (terminal text through a per-call carry, so
@@ -128,7 +135,7 @@ export function guardSavedLoginOutput(
       seen.set(value, copy);
       // defineProperty, so a "__proto__" key stays a plain field.
       for (const [key, item] of Object.entries(value))
-        Object.defineProperty(copy, redactor.redact(key), {
+        Object.defineProperty(copy, key, {
           value: redactThrown(item, seen),
           enumerable: true,
           writable: true,
@@ -178,6 +185,13 @@ export function guardSavedLoginOutput(
               if (isAsyncIterable(result))
                 return redactIterable(result, toolCallId);
               flush(toolCallId);
+              if (
+                name === "protected_browser" &&
+                result &&
+                typeof result === "object" &&
+                "imageBase64" in result
+              )
+                return { ...PROTECTED_IMAGE_REJECTED };
               return redactor.redactValue(result);
             },
           },

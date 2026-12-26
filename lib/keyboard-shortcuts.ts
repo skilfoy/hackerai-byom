@@ -4,6 +4,10 @@ export const SHORTCUTS = {
   newTask: { label: "New task", key: "o", mod: true, shift: true },
   search: { label: "Search tasks", key: "k", mod: true },
   sidebar: { label: "Toggle sidebar", key: "s", mod: true, shift: true },
+  settings: { label: "Settings", key: ",", mod: true },
+  previousTask: { label: "Previous task", key: "[", mod: true },
+  nextTask: { label: "Next task", key: "]", mod: true },
+  find: { label: "Find in task", key: "f", mod: true },
   send: { label: "Send message", key: "Enter" },
   newline: { label: "Insert new line", key: "Enter", shift: true },
   stop: { label: "Stop response", key: "Escape" },
@@ -47,6 +51,25 @@ export function spokenShortcutKey(key: string): string {
   return names[key] ?? key;
 }
 
+const isNonAsciiCharacter = (key: string): boolean =>
+  key.length === 1 && /[^\x00-\x7f]/.test(key);
+
+/**
+ * Matches a lowercase shortcut letter. Non-Latin layouts type another script
+ * on that key, so they match by position. Remapped Latin layouts (e.g. Dvorak)
+ * match only the letter they type.
+ */
+export function isShortcutLetter(
+  event: Pick<KeyboardEvent, "key" | "code">,
+  letter: string,
+): boolean {
+  return (
+    event.key.toLowerCase() === letter ||
+    (isNonAsciiCharacter(event.key) &&
+      event.code === `Key${letter.toUpperCase()}`)
+  );
+}
+
 export function matchesShortcut(
   event: KeyboardEvent,
   id: ShortcutId,
@@ -74,15 +97,9 @@ export function matchesShortcut(
   if (event.shiftKey !== Boolean(binding.shift)) return false;
   const key = event.key;
   if (key.toLowerCase() === binding.key.toLowerCase()) return true;
-  const nonAsciiCharacter = key.length === 1 && /[^\x00-\x7f]/.test(key);
-  if (id === "shortcuts") return nonAsciiCharacter && event.code === "Slash";
-  // Keep letter bindings usable with non-Latin layouts, without confusing
-  // remapped Latin keys (e.g. Dvorak) with their physical positions.
-  return (
-    /^[a-z]$/i.test(binding.key) &&
-    nonAsciiCharacter &&
-    event.code === `Key${binding.key.toUpperCase()}`
-  );
+  if (id === "shortcuts")
+    return isNonAsciiCharacter(key) && event.code === "Slash";
+  return /^[a-z]$/.test(binding.key) && isShortcutLetter(event, binding.key);
 }
 
 export function isShortcutTargetBlocked(event: KeyboardEvent): boolean {

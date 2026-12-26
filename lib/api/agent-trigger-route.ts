@@ -87,6 +87,12 @@ import type {
 } from "@/types";
 import { isLimitRescueRequest } from "@/types";
 import { resolveAgentRunSpendCapContinuationModel } from "@/lib/chat/agent-run-spend-cap";
+import {
+  buildAgentContinuationGuardKey,
+  readAgentContinuationPause,
+  rejectPausedAgentContinue,
+} from "@/lib/api/agent-continuation-guard";
+import { findContinueUsageRefusal } from "@/lib/api/agent-continue-usage-refusal";
 import { HybridSandboxManager } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import {
   assertLocalSandboxFallbackAllowed,
@@ -495,6 +501,33 @@ const parseAgentTriggerRequestBody = async (
   };
 };
 
+/**
+ * True only when the worker's own history query, read to its end, has no
+ * message for this chat. Filtered rows can leave an empty page that is not the
+ * end. That page, or a failed or timed-out read, proves nothing, so the start
+ * continues and the worker decides.
+ */
+const isSavedHistoryEmpty = async (
+  chatId: string,
+  userId: string,
+): Promise<boolean> => {
+  try {
+    const { page, isDone } = await withAgentConvexScope(
+      "startChatRead",
+      ({ client }) =>
+        client.query(api.messages.getMessagesPageForBackend, {
+          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+          chatId,
+          userId,
+          paginationOpts: { numItems: 1, cursor: null },
+        }),
+    );
+    return isDone === true && page.length === 0;
+  } catch {
+    return false;
+  }
+};
+
 /** Share recovery across admission reads without replaying persistence or run dispatch. */
 export const createAgentTriggerPost = ({
   endpoint,
@@ -621,8 +654,9 @@ export const createAgentTriggerPost = ({
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
       // Resolved once from this authenticated session; the worker records
       // exposure at its first cost-cap check. Never rejects. Workers deployed
-      // before the capped refill reject its version-2 assignment and run the
-      // monthly allowance on the same month buckets.
+      // before the capped refill (version 2) or recurring weekly rollout
+      // (version 3) reject that assignment and run the monthly allowance on
+      // the same month buckets.
       const freeAllowanceResetPromise =
         subscription === "free"
           ? resolveFreeAllowanceResetAssignment({
@@ -769,7 +803,10 @@ export const createAgentTriggerPost = ({
       }
 
       const requestMessages = Array.isArray(messages) ? messages : [];
-      if (!regenerate && !isAutoContinue && requestMessages.length === 0) {
+      const hasNoRequestMessages = requestMessages.length === 0;
+      const rejectEmptyPrompt = (
+        reason?: "regenerate_missing_chat" | "regenerate_empty_history",
+      ) => {
         console.warn(
           JSON.stringify({
             level: "warn",
@@ -777,12 +814,11 @@ export const createAgentTriggerPost = ({
             service: "chat-handler",
             endpoint,
             timestamp: new Date().toISOString(),
-            chat_id: chatId,
-            user_id: userId,
+            ...(reason ? { reason } : { chat_id: chatId, user_id: userId }),
             subscription,
           }),
         );
-        throw new ChatSDKError(
+        return new ChatSDKError(
           "bad_request:api",
           "No message content was found for this request. Please send a new message and try again.",
           {
@@ -790,7 +826,9 @@ export const createAgentTriggerPost = ({
             new_messages_count: 0,
           },
         );
-      }
+      };
+      if (!regenerate && !isAutoContinue && hasNoRequestMessages)
+        throw rejectEmptyPrompt();
 
       // These independent authorization/config reads used to run serially
       // before Trigger was called. Overlap them so the worker starts booting as
@@ -832,6 +870,13 @@ export const createAgentTriggerPost = ({
       }
       if (existingChat?.deletion_started_at !== undefined)
         throw unavailableAgentChat();
+      // Regenerate reads its prompt from saved history and never saves one, so
+      // without a chat it would create an empty one and a run that must fail.
+      // Goal runs and continuations keep their own admission.
+      const regeneratesFromSavedHistory =
+        regenerate && hasNoRequestMessages && !isAutoContinue && !goalRequest;
+      if (regeneratesFromSavedHistory && !existingChat)
+        throw rejectEmptyPrompt("regenerate_missing_chat");
 
       stage = "reconcile_goal";
       const existingGoal = existingChat
@@ -869,10 +914,16 @@ export const createAgentTriggerPost = ({
           "bad_request:api",
           "Restore the goal’s original sandbox, model and permission mode before resuming.",
         );
+      stage = "resolve_execution_context";
+      // A chat can be saved while its first message was refused.
+      if (
+        regeneratesFromSavedHistory &&
+        (await isSavedHistoryEmpty(chatId, userId))
+      )
+        throw rejectEmptyPrompt("regenerate_empty_history");
       // Fetch existing chat to: (a) detect isNewChat for title generation,
       // (b) pass to handleInitialChatAndUserMessage so it skips saveChat on
       //     regenerate/auto-continue and does the ownership check instead.
-      stage = "resolve_execution_context";
       const [projectContext, extraUsageConfig] = await Promise.all([
         resolveProjectExecutionContext({
           chat: existingChat,
@@ -914,6 +965,45 @@ export const createAgentTriggerPost = ({
         selectedModelOverride,
         extraUsageConfig,
       });
+      // Persistence uses the top-level Continue flag to mark hidden turns.
+      // Client message IDs and optional metadata can change on every retry.
+      const continuationGuardKey =
+        existingChat &&
+        subscription !== "free" &&
+        isAutoContinue &&
+        !isAutomaticContinuation &&
+        !localAutoContinue &&
+        !goalRequest &&
+        !limitRescue &&
+        !regenerate &&
+        !requiresManualAgentResume(existingChat.finish_reason) &&
+        !requestMessages.some((message) =>
+          message.parts.some((part) => part?.type === "file"),
+        )
+          ? buildAgentContinuationGuardKey({
+              userId,
+              chatId,
+              chatUpdateTime: existingChat.update_time,
+              subscription,
+              selectedModel: selectedModelOverride,
+              extraUsageConfig,
+            })
+          : undefined;
+      if (continuationGuardKey) {
+        const pausedMs = await readAgentContinuationPause(continuationGuardKey);
+        if (pausedMs > 0)
+          return rejectPausedAgentContinue({ endpoint, remainingMs: pausedMs });
+        const usageRefusal = await findContinueUsageRefusal({
+          userId,
+          chatId,
+          endpoint,
+          subscription,
+          organizationId,
+          selectedModel: selectedModelOverride,
+          extraUsageConfig,
+        });
+        if (usageRefusal) throw usageRefusal;
+      }
       let messagesForPersistence =
         stripLocalDesktopSourcePaths(requestMessages);
       let messagesForTrigger = messagesForPersistence;
@@ -1283,6 +1373,8 @@ export const createAgentTriggerPost = ({
         }),
         regenerate,
         limitRescue,
+        // Server-derived only; the worker records early failures against it.
+        ...(continuationGuardKey && { continuationGuardKey }),
         isNewChat,
         endpoint,
         analyticsRequestContext,

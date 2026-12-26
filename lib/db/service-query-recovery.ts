@@ -41,6 +41,30 @@ const scopeRuntime = globalThis as typeof globalThis & {
 export const hasServiceQueryRecoveryScope = (): boolean =>
   scopeRuntime[scopeKey]?.getStore() !== undefined;
 
+/** Which agent-long check issued a suspension read. Fixed code labels only. */
+const suspensionReadCallers = [
+  "startup",
+  "stream_setup",
+  "approval",
+  "user_wait",
+  "auto_review",
+] as const;
+export type SuspensionReadCaller = (typeof suspensionReadCallers)[number];
+
+// Separate from the recovery scope: a label never affects a retry decision.
+export const suspensionReadCallerKey = Symbol.for(
+  "hackerai.suspensionReadCaller.v1",
+);
+const callerRuntime = globalThis as typeof globalThis & {
+  [suspensionReadCallerKey]?: { getStore(): unknown };
+};
+
+/** The labeled check this read runs in, or undefined for every other caller. */
+export const getSuspensionReadCaller = (): SuspensionReadCaller | undefined => {
+  const caller = callerRuntime[suspensionReadCallerKey]?.getStore();
+  return suspensionReadCallers.find((label) => label === caller);
+};
+
 const recoverableQueries = new Set([
   "agentGoals:getForBackend",
   "chats:getChatById",
@@ -115,6 +139,7 @@ export function reserveServiceQueryRecovery(
     );
 }
 
+export const CONVEX_INTERNAL_ERROR_REPLY = `{"code":"InternalServerError","message":"Your request couldn't be completed. Try again later."}`;
 const PRODUCTION_ORIGIN = "https://convex.haiusercontent.com";
 const EDGE_DNS_TITLE =
   "DNS resolution error | convex.haiusercontent.com | Cloudflare";
@@ -301,13 +326,14 @@ export type EdgeResponseRecoveryReason =
   | "cloudflare_1001_http_409"
   | "cloudflare_http_520"
   | "cloudflare_http_524"
-  | "convex_internal_http_503";
+  | "convex_internal_http_503"
+  | "convex_internal_http_500";
 
 /**
  * Signed Production reads in an agent-long run only. Browser handoff reads
  * admit Cloudflare DNS error 1001, HTTP 520 and the specific Convex 503 below.
- * Only state reads admit 524. The opted-in first suspension check admits
- * only the Cloudflare 520 page.
+ * Only state reads admit 524 and that same Convex body on HTTP 500. The
+ * opted-in first suspension check admits only the Cloudflare 520 page.
  */
 export function reserveEdgeResponseRecovery(
   url: URL,
@@ -337,11 +363,10 @@ export function reserveEdgeResponseRecovery(
   }
   const stateRead = functionName === "browserHandoffs:getForBackend";
   if (stateRead || functionName === "browserHandoffs:getExitNotesForBackend") {
-    // Compare the entire reply so other 503s and richer error bodies pass through.
+    // Compare the entire reply so other 5xxs and richer error bodies pass through.
     if (
-      response.status === 503 &&
-      text ===
-        `{"code":"InternalServerError","message":"Your request couldn't be completed. Try again later."}`
+      (response.status === 503 || (stateRead && response.status === 500)) &&
+      text === CONVEX_INTERNAL_ERROR_REPLY
     ) {
       try {
         if (
@@ -354,7 +379,14 @@ export function reserveEdgeResponseRecovery(
         return;
       }
       const attempt = reserve("browser_handoff_edge");
-      if (attempt) return { attempt, reason: "convex_internal_http_503" };
+      if (attempt)
+        return {
+          attempt,
+          reason:
+            response.status === 500
+              ? "convex_internal_http_500"
+              : "convex_internal_http_503",
+        };
       return;
     }
     if (isEdgeDnsErrorPage(response.status, response.headers, text)) {

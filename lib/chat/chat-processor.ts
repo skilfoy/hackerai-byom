@@ -1,3 +1,4 @@
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { getModerationResult } from "@/lib/moderation";
 import {
   normalizeMaxModelForSubscription,
@@ -32,6 +33,7 @@ import {
   BACKEND_UI_ONLY_PART_TYPES,
   stripBulkyUiToolOutputFieldsFromPart,
 } from "@/lib/chat/backend-message-part-sanitizer";
+import { terminalModelResult } from "@/lib/ai/tools/utils/pty-wait-utils";
 /**
  * Get maximum steps allowed for a request.
  * Agent mode: 500 steps. Ask mode: 15 steps (free users only).
@@ -49,7 +51,8 @@ export const getMaxStepsForUser = (mode: ChatMode): number => {
  *   Every paid Auto route (Pro, Pro Plus, Ultra, Team) and Agent Pro use
  *   DeepSeek V4.1 Flash. Paid Fast uses the same snapshot with low
  *   reasoning; explicit Pro uses max reasoning, including images.
- *   Entitled Max requests use Grok 4.6 for text, PDFs and native images.
+ *   Max uses DeepSeek for native images and parsed PDFs. The durable
+ *   worker resolves its text baseline separately.
  *   Free Agent uses the same DeepSeek V4.1 Flash snapshot with max reasoning
  *   for every attachment type, falling back to GLM 5.3 Flash.
  *   Pro/Pro+ Auto image turns also use GLM 5.3 Flash; other eligible
@@ -61,7 +64,7 @@ export function selectModel(
   subscription: SubscriptionTier,
   selectedModel?: SelectedModel,
   hasImageAttachment?: boolean,
-  _hasPdfAttachment?: boolean,
+  hasPdfAttachment?: boolean,
   options: {
     extraUsageAvailable?: boolean;
     auxiliaryVisionEnabled?: boolean;
@@ -90,6 +93,12 @@ export function selectModel(
   // PDFs remain on DeepSeek via OpenRouter's file parser in both routes.
   const hasProviderImage =
     !!hasImageAttachment && !options.auxiliaryVisionEnabled;
+  if (
+    allowedSelectedModel === "hackerai-max" &&
+    (hasProviderImage || hasPdfAttachment)
+  ) {
+    return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
+  }
   // Paid Auto text and PDF turns use DeepSeek V4.1 Flash on every plan.
   const paidAutoTextModel: ModelName = "model-deepseek-v4-flash-vision-pro";
   // Paid Agent Pro accepts original images without a separate vision route.
@@ -468,6 +477,11 @@ function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
   });
 }
 
+const TERMINAL_PART_TYPES = new Set([
+  "tool-run_terminal_cmd",
+  "tool-interact_terminal_session",
+]);
+
 /**
  * Strips bulky UI-only fields from historical tool outputs before they're
  * fed back into the model context.
@@ -480,7 +494,9 @@ function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
  * - `tool-update_note`: drops original / modified diff data
  * - `tool-run_terminal_cmd` / `tool-interact_terminal_session`: drops
  *   rawSnapshot and sessionSnapshot (sidebar xterm buffers) and callTiming
- *   (the model already has bounded `output`).
+ *   (the model already has bounded `output`), and applies `agentCuts`. The
+ *   stripper shared with Convex must not cut, because the approval reviewer
+ *   reads those messages and needs the full `output`.
  */
 function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
   return messages.map((message) => {
@@ -492,7 +508,20 @@ function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
     const cleanedParts = message.parts.map((part: any) => {
       const stripped = stripBulkyUiToolOutputFieldsFromPart(part);
       if (stripped.changed) hasChanges = true;
-      return stripped.part;
+      const result = stripped.part?.output?.result;
+      if (
+        !TERMINAL_PART_TYPES.has(part?.type) ||
+        !Array.isArray(result?.agentCuts)
+      )
+        return stripped.part;
+      hasChanges = true;
+      return {
+        ...stripped.part,
+        output: {
+          ...stripped.part.output,
+          result: terminalModelResult(result),
+        },
+      };
     });
 
     return hasChanges ? { ...message, parts: cleanedParts } : message;

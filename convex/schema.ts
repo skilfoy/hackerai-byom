@@ -553,6 +553,17 @@ export default defineSchema({
     exit_note_ids: v.optional(v.array(v.string())),
     // Set when the registering worker installed a save handler at run start.
     accepts_login_saves: v.optional(v.boolean()),
+    // Set only for sessions hosted in a dedicated ephemeral browser sandbox.
+    isolated_browser: v.optional(v.boolean()),
+    // Pending seamless transition from an ordinary session into a protected sign-in.
+    protected_signin_request: v.optional(
+      v.object({
+        target_url: v.string(),
+        origins: v.array(v.string()),
+        requested_at: v.number(),
+      }),
+    ),
+    protected_signin_claimed_at: v.optional(v.number()),
     // A "Save this login" request from the takeover exit, taken by the worker.
     login_save_request: v.optional(browserLoginSaveRequestValidator),
     login_save_claimed_at: v.optional(v.number()),
@@ -821,6 +832,9 @@ export default defineSchema({
     closure_reason: v.optional(findingClosureReasonValidator),
     closure_context: v.optional(v.string()),
     closed_at: v.optional(v.number()),
+    first_seen_at: v.optional(v.number()),
+    last_seen_at: v.optional(v.number()),
+    seen_count: v.optional(v.number()),
     created_at: v.number(),
     updated_at: v.number(),
   })
@@ -903,6 +917,7 @@ export default defineSchema({
       "created_at",
     ])
     .index("by_user_chat_dedupe", ["user_id", "chat_id", "dedupe_key"])
+    .index("by_user_project_dedupe", ["user_id", "project_id", "dedupe_key"])
     .index("by_user_project_created", ["user_id", "project_id", "created_at"])
     .index("by_user_project_status_created", [
       "user_id",
@@ -988,12 +1003,52 @@ export default defineSchema({
     .index("by_user_and_latest", ["user_id", "latest_finding_at"])
     .index("by_user_chat", ["user_id", "chat_id"]),
 
+  // Lightweight scan occurrences for project-deduplicated canonical findings.
+  // Keeps history unbounded by the 1 MiB document cap on `findings` without
+  // duplicating full PoC/evidence payloads.
+  finding_occurrences: defineTable({
+    finding_id: v.string(),
+    user_id: v.string(),
+    project_id: v.optional(v.id("projects")),
+    chat_id: v.string(),
+    chat_title: v.string(),
+    message_id: v.string(),
+    tool_call_id: v.string(),
+    seen_at: v.number(),
+    severity: v.optional(findingSeverityValidator),
+    evidence_status: v.optional(
+      v.union(
+        v.literal("source_review_only"),
+        v.literal("runtime_reproduced"),
+        v.literal("inconclusive"),
+      ),
+    ),
+  })
+    .index("by_finding_seen", ["finding_id", "seen_at"])
+    .index("by_finding_chat", ["finding_id", "chat_id"])
+    .index("by_user_chat", ["user_id", "chat_id"]),
+
+  // Retained prior dedupe keys for edited project findings so rescans still
+  // resolve the canonical finding after title/endpoint/CWE corrections.
+  finding_dedupe_aliases: defineTable({
+    user_id: v.string(),
+    project_id: v.id("projects"),
+    dedupe_key: v.string(),
+    finding_id: v.string(),
+    created_at: v.number(),
+  })
+    .index("by_user_project_dedupe", ["user_id", "project_id", "dedupe_key"])
+    .index("by_finding_id", ["finding_id"]),
+
   // One Agent retest attempt for a finding. Provenance (message, run, stream)
   // is server-supplied; the result is the Agent's own assessment and is
   // immutable once finished. A record never changes the finding itself.
   finding_agent_retest_runs: defineTable({
     user_id: v.string(),
     chat_id: v.string(),
+    // Original chat that produced assistant_message_id when finding ownership
+    // later transfers to another scan's chat.
+    source_chat_id: v.optional(v.string()),
     finding_id: v.string(),
     assistant_message_id: v.string(),
     // The active run that started this retest: a Trigger run, or the chat's
@@ -1031,6 +1086,9 @@ export default defineSchema({
   finding_variant_hunts: defineTable({
     user_id: v.string(),
     chat_id: v.string(),
+    // Original chat that produced assistant_message_id when finding ownership
+    // later transfers to another scan's chat.
+    source_chat_id: v.optional(v.string()),
     finding_id: v.string(),
     assistant_message_id: v.string(),
     // The active run that started this hunt: a Trigger run, or the chat's
@@ -1987,6 +2045,34 @@ export default defineSchema({
     .index("by_unsubscribe_token", ["unsubscribe_token"])
     .index("by_user_and_promotions_consent", ["user_id", "promotions_consent"]),
 
+  // One email per failed monthly Ultra renewal, offering Pro+ instead.
+  renewal_switch_emails: defineTable({
+    user_id: v.string(),
+    stripe_customer_id: v.string(),
+    stripe_subscription_id: v.string(),
+    stripe_invoice_id: v.string(),
+    app_url: v.string(),
+    unsubscribe_token: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sending"),
+      v.literal("sent"),
+      v.literal("failed"),
+      v.literal("uncertain"),
+      v.literal("canceled"),
+    ),
+    attempts: v.number(),
+    error: v.optional(v.string()),
+    // Planned delivery. The email is stale a day later.
+    send_at: v.number(),
+    created_at: v.number(),
+    updated_at: v.number(),
+    sent_at: v.optional(v.number()),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_user_and_created", ["user_id", "created_at"])
+    .index("by_unsubscribe_token", ["unsubscribe_token"]),
+
   // Users who unsubscribed from lifecycle email such as checkout reminders.
   email_opt_outs: defineTable({
     user_id: v.string(),
@@ -2039,6 +2125,22 @@ export default defineSchema({
     .index("by_user", ["user_id"])
     .index("by_decided_at", ["decided_at"])
     .index("by_state_qualified_at", ["state", "qualified_at"]),
+
+  // Evidence-window lifecycle counts per UTC day and target, written in the
+  // same transaction as each expiry or settlement page so they outlive
+  // scheduled-function history. Counts only; never an account, payment or
+  // content reference. A day with no attempts has no row.
+  new_payer_evidence_health: defineTable({
+    // YYYY-MM-DD in UTC.
+    utc_day: v.string(),
+    target: newPayerEnforcementTargetValidator,
+    windows_expired: v.number(),
+    expiry_noops: v.number(),
+    settlement_pages: v.number(),
+    settlement_noop_pages: v.number(),
+    copies_deleted: v.number(),
+    copies_promoted: v.number(),
+  }).index("by_day_and_target", ["utc_day", "target"]),
 
   // One private receipt per scheduled new-payer review, for the daily
   // report. Closed labels, grounded closed facts and counts only; never
@@ -2523,6 +2625,7 @@ export default defineSchema({
     total_cost_dollars: v.number(),
     gross_profit_dollars: v.number(),
     included_usage_cost_dollars: v.number(),
+    included_usage_value_dollars: v.optional(v.number()),
     extra_usage_cost_dollars: v.number(),
     usage_request_count: v.number(),
     revenue_event_count: v.number(),
@@ -2751,6 +2854,7 @@ export default defineSchema({
     failure_reason: v.optional(v.string()),
     cancel_reason: v.optional(v.string()),
     cost_limit_dollars: v.number(),
+    budget_cost_dollars: v.optional(v.number()),
     cost_dollars: v.optional(v.number()),
     step_count: v.optional(v.number()),
     provider_retry_count: v.optional(v.number()),
@@ -2889,7 +2993,11 @@ export default defineSchema({
       v.literal("blocked"),
       v.literal("completed"),
     ),
+    // Free-form dependency notes reported by the child.
     dependencies: v.array(v.string()),
+    // Sibling subagent IDs declared by the parent at delegation. Absent on
+    // legacy rows; unresolved references are kept so they surface as missing.
+    dependency_ids: v.optional(v.array(v.string())),
     refs: v.array(v.string()),
     claims: v.array(v.object({ claim: v.string(), provenance: v.string() })),
     assessed_scope: v.array(v.string()),

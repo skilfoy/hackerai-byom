@@ -29,6 +29,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "findings",
     "finding_report_schedules",
     "finding_sources",
+    "finding_occurrences",
+    "finding_dedupe_aliases",
     "finding_agent_retest_runs",
     "finding_variant_hunts",
     "finding_bounty_reports",
@@ -64,6 +66,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "saved_logins",
     "browser_handoffs",
     "checkout_recovery_emails",
+    "renewal_switch_emails",
     "email_opt_outs",
     // Account deletion is refused while a hold is active, so these rows
     // describe holds that have already ended.
@@ -548,6 +551,16 @@ async function cleanupUserDataForUser(
     "by_user_and_latest",
     (q) => q.eq("user_id", userId),
   );
+  const findingOccurrencesBatch = await collectByIndexBatch<
+    Doc<"finding_occurrences">
+  >(ctx, budget, "finding_occurrences", "by_user_chat", (q) =>
+    q.eq("user_id", userId),
+  );
+  const findingDedupeAliasesBatch = await collectByIndexBatch<
+    Doc<"finding_dedupe_aliases">
+  >(ctx, budget, "finding_dedupe_aliases", "by_user_project_dedupe", (q) =>
+    q.eq("user_id", userId),
+  );
   const findingAgentRetestsBatch = await collectByIndexBatch<
     Doc<"finding_agent_retest_runs">
   >(ctx, budget, "finding_agent_retest_runs", "by_user_and_started", (q) =>
@@ -623,6 +636,11 @@ async function cleanupUserDataForUser(
   const checkoutRecoveryEmailsBatch = await collectByIndexBatch<
     Doc<"checkout_recovery_emails">
   >(ctx, budget, "checkout_recovery_emails", "by_user_and_created", (q) =>
+    q.eq("user_id", userId),
+  );
+  const renewalSwitchEmailsBatch = await collectByIndexBatch<
+    Doc<"renewal_switch_emails">
+  >(ctx, budget, "renewal_switch_emails", "by_user_and_created", (q) =>
     q.eq("user_id", userId),
   );
   const emailOptOutsBatch = await collectByIndexBatch<Doc<"email_opt_outs">>(
@@ -750,6 +768,8 @@ async function cleanupUserDataForUser(
     findingsBatch,
     findingReportSchedulesBatch,
     findingSourcesBatch,
+    findingOccurrencesBatch,
+    findingDedupeAliasesBatch,
     findingAgentRetestsBatch,
     findingVariantHuntsBatch,
     findingBountyReportsBatch,
@@ -925,6 +945,20 @@ async function cleanupUserDataForUser(
   await deleteDocs(
     ctx,
     stats,
+    "finding_occurrences",
+    findingOccurrencesBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "finding_dedupe_aliases",
+    findingDedupeAliasesBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
     "finding_agent_retest_runs",
     findingAgentRetestsBatch.docs,
     mode,
@@ -1067,6 +1101,13 @@ async function cleanupUserDataForUser(
     stats,
     "checkout_recovery_emails",
     checkoutRecoveryEmailsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "renewal_switch_emails",
+    renewalSwitchEmailsBatch.docs,
     mode,
   );
   await deleteDocs(ctx, stats, "email_opt_outs", emailOptOutsBatch.docs, mode);

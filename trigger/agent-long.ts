@@ -6,6 +6,7 @@ import {
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
+import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
@@ -14,6 +15,7 @@ import {
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
+import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import {
   scheduledRunModel,
@@ -122,7 +124,10 @@ import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert
 import { systemPrompt } from "@/lib/system-prompt";
 import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
-import { createWaitForUserTool } from "@/lib/ai/tools/wait-for-user";
+import {
+  createWaitForUserTool,
+  type WaitRevalidationCheck,
+} from "@/lib/ai/tools/wait-for-user";
 
 import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
@@ -138,7 +143,7 @@ import {
   createFlashAgentStart,
   type FlashAgentStart,
 } from "@/lib/ai/flash-agent-start";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getSameCallDeepSeekImageDownloadPriorParts,
   getSameCallGrokBedrockPromptContextLimit,
@@ -201,7 +206,10 @@ import {
   UsageRefundTracker,
 } from "@/lib/rate-limit";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
-import { runWithStartupSuspensionReadRecovery } from "@/lib/db/service-query-recovery.node";
+import {
+  runWithStartupSuspensionReadRecovery,
+  runWithSuspensionReadCaller,
+} from "@/lib/db/service-query-recovery.node";
 import {
   parseCloudAcquisitionStage,
   type CloudAcquisitionStage,
@@ -298,6 +306,11 @@ import {
   createPaidDailyFreeAllowanceUsageLogContext,
   releasePaidDailyFreeAllowanceLease,
 } from "@/lib/api/paid-daily-free-allowance-rescue";
+import {
+  clearAgentContinuationStrikes,
+  isPreModelMonthlyExhaustion,
+  recordAgentContinuationEarlyFailure,
+} from "@/lib/api/agent-continuation-guard";
 import {
   extractErrorDetails,
   getProviderErrorCategory,
@@ -1061,6 +1074,34 @@ const GROUPED_PROVIDER_ALERT_CATEGORIES = new Set([
   "provider_stream_terminated",
 ]);
 
+type StreamErrorIdentity = "same" | "different" | "absent";
+
+/**
+ * Compare a streaming local lookup failure with the UI stream's captured error.
+ * Object identity only: it does not establish delivery or cancellation.
+ */
+const getLookupStreamErrorIdentity = (
+  error: unknown,
+  streamError: unknown,
+  phase: "setup" | "streaming",
+): StreamErrorIdentity | undefined => {
+  try {
+    if (
+      phase !== "streaming" ||
+      !(error instanceof ChatSDKError) ||
+      error.type !== "bad_request" ||
+      error.surface !== "sandbox" ||
+      error.metadata?.localConnectionLookupFailed !== true
+    )
+      return undefined;
+    if (streamError == null) return "absent";
+    return streamError === error ? "same" : "different";
+  } catch {
+    // Unreadable metadata must not suppress the existing failure record.
+    return undefined;
+  }
+};
+
 const recordAgentLongFailureForDashboard = async (
   error: unknown,
   context: {
@@ -1068,6 +1109,7 @@ const recordAgentLongFailureForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   const summary = classifyAgentLongError(error);
@@ -1264,6 +1306,9 @@ const recordAgentLongFailureForDashboard = async (
     provider_request_bytes_before: requestBytesBefore,
     provider_request_bytes_after: requestBytesAfter,
     provider_request_limit_bytes: requestLimitBytes,
+    ...(context.streamErrorIdentity && {
+      stream_error_identity: context.streamErrorIdentity,
+    }),
     ...summaryLogFields,
     ...emptyAfterProcessingMetadata,
   };
@@ -1351,6 +1396,7 @@ const recordAgentLongCaughtErrorForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   if (isHandledUserRateLimitError(error)) {
@@ -1584,8 +1630,9 @@ export type AgentLongPayload = {
   organizationId?: string;
   freeQuotaSubject?: string;
   /**
-   * Free capped-refill experiment arm (version 2), or a legacy weekly arm
-   * (version 1) from a run queued before it. Absent (old payloads): monthly.
+   * Free recurring weekly rollout (version 3), capped-refill experiment arm
+   * (version 2), or a legacy weekly arm (version 1) from a run queued before
+   * it. Absent (old payloads): monthly.
    */
   freeAllowanceReset?: FreeAllowanceResetAssignment;
   regionalSubscriptionCountry?: string;
@@ -1625,6 +1672,8 @@ export type AgentLongPayload = {
   regenerate?: boolean;
   isNewChat?: boolean;
   limitRescue?: LimitRescueRequest;
+  /** Set by the start route for a guarded paid Continue only. */
+  continuationGuardKey?: string;
   endpoint?: AgentApiEndpoint;
   analyticsRequestContext?: AnalyticsRequestContext;
   genericDelegationEnabled?: boolean;
@@ -1833,6 +1882,7 @@ export const agentLongTask = task({
       regenerate,
       isNewChat,
       limitRescue,
+      continuationGuardKey,
       endpoint: payloadEndpoint,
       analyticsRequestContext,
       genericDelegationEnabled = false,
@@ -1862,10 +1912,15 @@ export const agentLongTask = task({
     const taskStartTime = Date.now();
     // Frozen for this run attempt: every gate, settlement and delegated child
     // uses the capped-refill stage (or a legacy payload's week) in which it
-    // started.
+    // started. A recurring weekly window is taken at the run's creation, so
+    // every retry of the run keeps the same week.
     const freeAllowance = freeAllowancePolicyForAssignment(
       freeAllowanceReset,
       taskStartTime,
+      ctx.run.createdAt instanceof Date &&
+        Number.isFinite(ctx.run.createdAt.getTime())
+        ? ctx.run.createdAt.getTime()
+        : taskStartTime,
     );
     const agentLongMaxDurationMs = getAgentLongMaxDurationMs(subscription);
     const runTimingTracker = new AgentRunTimingTracker();
@@ -2031,6 +2086,8 @@ export const agentLongTask = task({
     // synthetic error stream so the frontend receives a proper error chunk
     // instead of a silent abort.
     let streamPiped = false;
+    // First error the UI stream's onError captured; provider fallback clears it.
+    let streamError: unknown;
     const cancellationUsage = createAgentCancellationUsage({
       runId: ctx.run.id,
       requestRecovery: (target) =>
@@ -2464,6 +2521,7 @@ export const agentLongTask = task({
             posthog,
             userId,
             assignment: freeAllowanceReset,
+            allowance: freeAllowance,
             surface: "agent",
             mode,
             dedupeId: ctx.run.id,
@@ -2502,6 +2560,16 @@ export const agentLongTask = task({
       });
 
       if (!processedMessages.length) {
+        if (
+          continuationGuardKey &&
+          !messagesForProcessing.length &&
+          !userStopSignal.signal.aborted &&
+          !triggerSignal.aborted
+        )
+          await recordAgentContinuationEarlyFailure(
+            continuationGuardKey,
+            ctx.run.id,
+          );
         throw new ChatSDKError(
           "bad_request:api",
           getEmptyProcessedMessagesCause(messagesForProcessing),
@@ -2513,7 +2581,7 @@ export const agentLongTask = task({
         );
       }
 
-      // Max text runs on Ergo; media and recovery stay on Grok 4.6.
+      // Include media from before file processing and prior tool results.
       selectedModel = resolveMaxAgentTextModel({
         subscription,
         mode,
@@ -2616,11 +2684,19 @@ export const agentLongTask = task({
       });
       if (flashRoutingAssignment)
         selectedModel = flashRoutingAssignment.modelKey;
-      const findingRetestAssignment = isFindingRetestsEnabled(userId);
-      const findingHuntAssignment = isFindingHuntsEnabled(userId);
+      const findingWorkflowToolsRelevant =
+        shouldExposeFindingWorkflowTools(processedMessages);
+      const findingRetestAssignment = findingWorkflowToolsRelevant
+        ? isFindingRetestsEnabled(userId)
+        : Promise.resolve(false);
+      const findingHuntAssignment = findingWorkflowToolsRelevant
+        ? isFindingHuntsEnabled(userId)
+        : Promise.resolve(false);
       const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
       const findingBountyReportAssignment =
         isFindingBountyReportEnabled(userId);
+      const projectFindingsAssignment =
+        isFindingProjectOccurrencesEnabled(userId);
       const scheduleToolsEnabled = canUseSchedules(subscription);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
@@ -2829,7 +2905,8 @@ export const agentLongTask = task({
       // transport would only see a FAILED status with no error message.
       let rateLimitInfo: RateLimitInfo;
 
-      let streamError: unknown;
+      // The pre-model limit error itself, to tell a declined rescue apart.
+      let rateLimitCheckError: unknown;
       let preparationCanceled = false;
       const visionSummaryRecovery = createVisionSummaryRecoveryController({
         available: directGlmVisionEnabled,
@@ -2896,7 +2973,10 @@ export const agentLongTask = task({
                 }
               : undefined;
             writeAgentLongFastStart(writer, "setup");
-            await assertUserCanMakeCostIncurringRequest(userId);
+            await runWithSuspensionReadCaller(
+              "stream_setup",
+              async () => await assertUserCanMakeCostIncurringRequest(userId),
+            );
             if (subscription === "free") {
               const lock = await acquireFreeRunConcurrencyLock(
                 freeUsageSubject,
@@ -2926,6 +3006,7 @@ export const agentLongTask = task({
                 freeQuotaSubject,
               );
             } catch (error) {
+              rateLimitCheckError = error;
               const rescue = await attemptPaidDailyFreeAllowanceRescue({
                 error,
                 userId,
@@ -3087,7 +3168,10 @@ export const agentLongTask = task({
                 );
               }
 
-              await assertUserCanMakeCostIncurringRequest(userId);
+              await runWithSuspensionReadCaller(
+                "approval",
+                async () => await assertUserCanMakeCostIncurringRequest(userId),
+              );
 
               const currentChat = await getChatStatusForBackend({ id: chatId });
               const pendingRequest = currentChat?.active_agent_approval_request;
@@ -3162,8 +3246,16 @@ export const agentLongTask = task({
                 );
               }
             };
-            const revalidateAfterUserWait = async (toolCallId: string) => {
-              await assertUserCanMakeCostIncurringRequest(userId);
+            const revalidateAfterUserWait = async (
+              toolCallId: string,
+              markCheck: (check: WaitRevalidationCheck) => void,
+            ) => {
+              markCheck("suspension");
+              await runWithSuspensionReadCaller(
+                "user_wait",
+                async () => await assertUserCanMakeCostIncurringRequest(userId),
+              );
+              markCheck("entitlement_read");
               const currentEntitlement =
                 await getCurrentAgentEntitlementContext({
                   userId,
@@ -3173,11 +3265,13 @@ export const agentLongTask = task({
                 currentEntitlement.subscription !== subscription ||
                 currentEntitlement.organizationId !== organizationId
               ) {
+                markCheck("entitlement_mismatch");
                 throw new AgentApprovalAuthorizationError(
                   "authorization_mismatch",
                   "The current entitlement context differs from the run start.",
                 );
               }
+              markCheck("chat_read");
               const currentChat = await getChatStatusForBackend({ id: chatId });
               if (
                 !currentChat ||
@@ -3186,11 +3280,13 @@ export const agentLongTask = task({
                 currentChat.active_agent_user_wait?.toolCallId !== toolCallId ||
                 currentChat.active_agent_user_wait?.status !== "submitting"
               ) {
+                markCheck("chat_mismatch");
                 throw new AgentApprovalAuthorizationError(
                   "authorization_mismatch",
                   "The chat is no longer waiting for this reply.",
                 );
               }
+              markCheck("extra_usage");
               const currentUserCustomization = await getUserCustomization({
                 userId,
               });
@@ -3201,6 +3297,7 @@ export const agentLongTask = task({
                 organizationId: currentEntitlement.organizationId,
                 failClosedOnLookupError: true,
               });
+              markCheck("model_authorization");
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
@@ -3218,6 +3315,7 @@ export const agentLongTask = task({
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
                 );
+              markCheck("capacity");
               await assertResumedAgentRunCapacity({
                 userId,
                 admittedAllowanceReservation: paidDailyFreeAllowanceReservation,
@@ -3234,11 +3332,13 @@ export const agentLongTask = task({
                 onAllowanceLost: logAllowanceLostAfterWait("user_wait"),
               });
               if (currentEntitlement.subscription === "free") {
+                markCheck("free_monthly_limit");
                 await checkFreeMonthlyCostLimit(
                   freeUsageSubject,
                   undefined,
                   freeAllowance,
                 );
+                markCheck("free_run_lock");
                 const lock = await acquireFreeRunConcurrencyLock(
                   freeUsageSubject,
                   FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
@@ -3253,7 +3353,10 @@ export const agentLongTask = task({
               approvalId: string;
               toolCallId: string;
             }) => {
-              await assertUserCanMakeCostIncurringRequest(userId);
+              await runWithSuspensionReadCaller(
+                "auto_review",
+                async () => await assertUserCanMakeCostIncurringRequest(userId),
+              );
 
               let currentEntitlement;
               try {
@@ -3514,6 +3617,7 @@ export const agentLongTask = task({
                   }),
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
+                projectFindingsEnabled: await projectFindingsAssignment,
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
@@ -4042,7 +4146,7 @@ export const agentLongTask = task({
               selectedModelOverride !== "hackerai-max" &&
               isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
             // A recovery model the user did not pick bills at no more than
-            // DeepSeek 1017's rates.
+            // The canonical DeepSeek Flash rate card.
             usageTracker.setModelBillingRateCap(
               getPaidRecoveryBillingRateCap({
                 routeModel: selectedModel,
@@ -4574,11 +4678,11 @@ export const agentLongTask = task({
               onProviderRequestStart: (configuredModel, hasImageInputs) => {
                 recordFlashRoutingExposure(configuredModel);
                 requestHasImages ||= Boolean(hasImageInputs);
-                // Once images move an Ergo run to Grok, Grok's own recovery
-                // applies; retrying the same Grok route would be redundant.
+                // A Max tool image switches the text baseline to Flash.
+                // Use its recovery policy for the rest of the run.
                 if (hasImageInputs && maxBaselineModel === MAX_ERGO_MODEL_KEY)
                   fallbackModel = getRetryFallbackModel(
-                    GROK_4_6_BEDROCK_MODEL_KEY,
+                    DEEPSEEK_FLASH_LATEST_MODEL_KEY,
                     mode,
                     selectedModelOverride,
                   );
@@ -6002,7 +6106,7 @@ export const agentLongTask = task({
                           ? state.responseModel
                           : undefined;
                         const retryModel = grokContextContinuation
-                          ? DEEPSEEK_1017_MODEL_KEY
+                          ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
                           : shouldRecoverAbliterationStreamError
                             ? fallbackModel
                             : paidProviderSkip
@@ -7186,6 +7290,19 @@ export const agentLongTask = task({
           ));
       if (terminalStreamError) {
         if (isHandledUserRateLimitError(terminalStreamError)) {
+          if (
+            continuationGuardKey &&
+            !triggerSignal.aborted &&
+            !userStopSignal.signal.aborted &&
+            isPreModelMonthlyExhaustion(
+              terminalStreamError,
+              rateLimitCheckError,
+            )
+          )
+            await recordAgentContinuationEarlyFailure(
+              continuationGuardKey,
+              ctx.run.id,
+            );
           goalUsageExhausted = true;
           await recordAgentLongHandledRateLimitForDashboard(
             terminalStreamError,
@@ -7215,6 +7332,13 @@ export const agentLongTask = task({
         });
       }
 
+      // The run reached the model and settled: the Continue made progress.
+      if (
+        continuationGuardKey &&
+        !preparationCanceled &&
+        !userStopSignal.signal.aborted
+      )
+        await clearAgentContinuationStrikes(continuationGuardKey);
       metadata.set(
         "status",
         preparationCanceled || userStopSignal.signal.aborted
@@ -7259,13 +7383,19 @@ export const agentLongTask = task({
       const caughtErrorUserCorrectable =
         caughtHandledUserRateLimit ||
         isUserCorrectableAgentLongErrorCategory(caughtErrorSummary.category);
+      const phase = streamPiped ? "streaming" : "setup";
       const recordedFailure = await recordAgentLongCaughtErrorForDashboard(
         error,
         {
           chatId,
           userId,
           runId: ctx.run.id,
-          phase: streamPiped ? "streaming" : "setup",
+          phase,
+          streamErrorIdentity: getLookupStreamErrorIdentity(
+            error,
+            streamError,
+            phase,
+          ),
         },
       ).catch((metadataError): RecordedAgentLongFailure => {
         metadata

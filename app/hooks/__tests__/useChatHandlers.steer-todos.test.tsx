@@ -141,7 +141,21 @@ jest.mock("@/convex/_generated/api", () => ({
   },
 }));
 
+const mockPostHogCapture = jest.fn();
+jest.mock("posthog-js", () => ({
+  __esModule: true,
+  default: {
+    __loaded: true,
+    capture: (...args: unknown[]) => mockPostHogCapture(...args),
+  },
+}));
+
+let mockIsAuthenticated = true;
 jest.mock("convex/react", () => ({
+  useConvexAuth: () => ({
+    isLoading: false,
+    isAuthenticated: mockIsAuthenticated,
+  }),
   useMutation: (mutation: string) => {
     switch (mutation) {
       case "cancelStreamFromClient":
@@ -1519,6 +1533,486 @@ describe("useChatHandlers steer todo handoff", () => {
       toastError.mockRestore();
     });
 
+    describe("missing-identity diagnostics", () => {
+      const actualClient = jest.requireActual<
+        typeof import("@/lib/analytics/client")
+      >("@/lib/analytics/client");
+      const GUARD = "Unauthorized: User not authenticated";
+      const refused = () =>
+        new ConvexError({ code: "UNAUTHORIZED", message: GUARD });
+      const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+      const originalBuild = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+      let warn: ReturnType<typeof jest.spyOn>;
+      const spyToastError = () => jest.spyOn(toast, "error").mockReturnValue(0);
+      let toastError: ReturnType<typeof spyToastError>;
+
+      beforeEach(async () => {
+        process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+        process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "A".repeat(40);
+        await actualClient.loadPostHogClient();
+        actualClient.setAuthenticatedAnalyticsUserId("user-a");
+        actualClient.confirmAuthenticatedAnalyticsUserId("user-a");
+        mockGetPermittedAnalyticsScope =
+          actualClient.getPermittedAnalyticsScope;
+        // Deliver through the real capture, up to the SDK call.
+        mockCaptureCancellationEvent.mockImplementation((input) =>
+          actualClient.captureQueuedAuthenticatedEvent(
+            input as Parameters<
+              typeof actualClient.captureQueuedAuthenticatedEvent
+            >[0],
+          ),
+        );
+        warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        toastError = spyToastError();
+      });
+      afterEach(() => {
+        warn.mockRestore();
+        toastError.mockRestore();
+        mockCaptureCancellationEvent.mockReset();
+        mockGetPermittedAnalyticsScope = () => mockStableAnalyticsScope;
+        actualClient.setAuthenticatedAnalyticsUserId(null);
+        for (const [name, value] of [
+          ["NEXT_PUBLIC_POSTHOG_KEY", originalKey],
+          ["NEXT_PUBLIC_HACKERAI_BUILD_COMMIT", originalBuild],
+        ] as const) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      });
+
+      const ORIGINS = [
+        ["composer", "agent_steer_create_auth_diagnostic"],
+        ["queue", "queued_message_steer_auth_diagnostic"],
+      ] as const;
+      type Origin = (typeof ORIGINS)[number][0];
+
+      /** Steers once from `origin`, then rejects that write with `error`. */
+      const steerRejected = async (
+        origin: Origin,
+        error: unknown,
+        between: () => void = () => {},
+      ) => {
+        if (origin === "queue")
+          mockMessageQueue = [
+            { id: "queued-1", text: "Change direction", timestamp: 1 },
+          ];
+        let reject!: (error: unknown) => void;
+        mockCreateAgentSteer.mockImplementationOnce(
+          () => new Promise((_resolve, fail) => (reject = fail)),
+        );
+        const { result } = renderSummarySteer(false);
+        let steering!: Promise<unknown>;
+        act(() => {
+          steering =
+            origin === "queue"
+              ? result.current.handleSendNow("queued-1")
+              : result.current.handleSubmit({
+                  preventDefault: jest.fn(),
+                } as any);
+        });
+        await waitFor(() =>
+          expect(mockCreateAgentSteer).toHaveBeenCalledTimes(1),
+        );
+        between();
+        await act(async () => {
+          reject(error);
+          await steering;
+        });
+      };
+      /** The write is never repeated and each origin keeps its fallback. */
+      const expectFallback = (origin: Origin, error: unknown) => {
+        expect(mockCreateAgentSteer).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(
+          "Could not steer the Agent run; queueing instead",
+          error,
+        );
+        if (origin === "queue") {
+          expect(toastError).toHaveBeenCalledWith(
+            "Could not steer the Agent run",
+            { description: "Your message is still queued." },
+          );
+          expect(mockQueueMessage).not.toHaveBeenCalled();
+        } else {
+          expect(mockQueueMessage.mock.calls).toEqual([
+            ["Use the staging host", []],
+          ]);
+          expect(toastError).not.toHaveBeenCalled();
+        }
+        expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+        expect(mockStop).not.toHaveBeenCalled();
+        expect(mockSendMessage).not.toHaveBeenCalled();
+      };
+
+      it.each(ORIGINS)(
+        "reports a refused %s steer once as %s and keeps its fallback",
+        async (origin, event) => {
+          const error = refused();
+          await steerRejected(origin, error);
+          expectFallback(origin, error);
+          // Exact fields: no text, IDs, settings or error reaches the SDK.
+          expect(
+            mockPostHogCapture.mock.calls.map(([name, properties]) => [
+              name,
+              properties,
+            ]),
+          ).toEqual([
+            [
+              event,
+              {
+                [`${event}_version`]: 1,
+                request_convex_auth_state: "authenticated",
+                convex_auth_state: "authenticated",
+                request_provider_state: "unavailable",
+                provider_state: "unavailable",
+                request_token_mode: "unavailable",
+                request_token_outcome: "unavailable",
+                request_token_result: "unavailable",
+                request_token_age: "unavailable",
+                request_token_context: "unavailable",
+                token_attempt: "unavailable",
+                hackerai_frontend_build_commit: "a".repeat(40),
+              },
+            ],
+          ]);
+        },
+      );
+
+      it.each(
+        ORIGINS.flatMap(([origin]) =>
+          (
+            [
+              [
+                "another chat's ACCESS_DENIED",
+                new ConvexError({
+                  code: "ACCESS_DENIED",
+                  message: "Unauthorized: Chat not found",
+                }),
+              ],
+              [
+                "a steer limit",
+                new ConvexError({ code: "STEER_LIMIT", message: "Wait" }),
+              ],
+              ["a plain error with the guard text", new Error(GUARD)],
+            ] as [string, Error][]
+          ).map(([name, error]) => [origin, name, error] as const),
+        ),
+      )(
+        "reports nothing when a %s steer fails with %s",
+        async (origin, _name, error) => {
+          await steerRejected(origin, error);
+          expectFallback(origin, error);
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each(ORIGINS)(
+        "reports nothing for a %s steer refused after its owner changed",
+        async (origin) => {
+          const error = refused();
+          await steerRejected(origin, error, () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          });
+          expectFallback(origin, error);
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        },
+      );
+
+      describe("stream cancel", () => {
+        const WITH = "stream_cancel_with_snapshot_auth_diagnostic";
+        const WITHOUT = "stream_cancel_without_snapshot_auth_diagnostic";
+        // Send now requires the cancel to succeed; Stop and Regenerate do not.
+        // Regenerate skips the save although a partial reply exists.
+        const CANCELS = [
+          ["Stop", "a partial reply", WITH, messages],
+          ["Send now", "a partial reply", WITH, messages],
+          ["Stop", "no reply yet", WITHOUT, messages.slice(0, 1)],
+          ["Send now", "no reply yet", WITHOUT, messages.slice(0, 1)],
+          ["Regenerate", "a partial reply", WITHOUT, messages],
+        ] as const;
+        type Action = (typeof CANCELS)[number][0];
+
+        /** Rejects the action's one cancel, then checks its usual outcome. */
+        const cancelRejected = async (
+          action: Action,
+          currentMessages: readonly ChatMessage[],
+          event: string,
+          error: unknown,
+          between: () => void = () => {},
+        ) => {
+          mockAgentSteeringEnabled = false;
+          mockMessageQueue = [
+            { id: "queued-1", text: "Change direction", timestamp: 1 },
+          ];
+          let reject!: (error: unknown) => void;
+          mockCancelStream.mockImplementationOnce(
+            () => new Promise((_resolve, fail) => (reject = fail)),
+          );
+          const regenerate = jest.fn();
+          const errorSpy = jest
+            .spyOn(console, "error")
+            .mockImplementation(() => {});
+          try {
+            const { result } = renderHook(() =>
+              useChatHandlers({
+                chatId: "chat-1",
+                messages: [...currentMessages],
+                sendMessage: mockSendMessage,
+                stop: mockStop,
+                regenerate,
+                setMessages: mockSetMessages,
+                isExistingChat: true,
+                status: "streaming",
+                isSendingNowRef: { current: false },
+                hasManuallyStoppedRef: { current: false },
+              }),
+            );
+            let acting!: Promise<unknown>;
+            act(() => {
+              acting =
+                action === "Stop"
+                  ? result.current.handleStop()
+                  : action === "Send now"
+                    ? result.current.handleSendNow("queued-1")
+                    : result.current.handleRegenerate();
+            });
+            await waitFor(() =>
+              expect(mockCancelStream).toHaveBeenCalledTimes(1),
+            );
+            // The save, when there is one, is dispatched before the cancel.
+            expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(
+              event === WITH ? 1 : 0,
+            );
+            if (event === WITH)
+              expect(
+                mockSaveAssistantMessage.mock.invocationCallOrder[0],
+              ).toBeLessThan(mockCancelStream.mock.invocationCallOrder[0]);
+            between();
+            await act(async () => {
+              reject(error);
+              const outcome = await acting;
+              if (action === "Stop") expect(outcome).toBe(true);
+            });
+            // The original rejection still reaches each caller's handling.
+            expect(errorSpy).toHaveBeenCalledWith(
+              action === "Send now"
+                ? "Failed to send queued message:"
+                : "Failed to cancel stream:",
+              error,
+            );
+          } finally {
+            errorSpy.mockRestore();
+          }
+          expect(mockCancelStream).toHaveBeenCalledTimes(1);
+          expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(
+            event === WITH ? 1 : 0,
+          );
+          expect(mockSendMessage).not.toHaveBeenCalled();
+          expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+          expect(regenerate).toHaveBeenCalledTimes(
+            action === "Regenerate" ? 1 : 0,
+          );
+        };
+
+        it.each(CANCELS)(
+          "reports a refused %s cancel with %s once as %s",
+          async (action, _state, event, currentMessages) => {
+            await cancelRejected(action, currentMessages, event, refused());
+            // Exact fields: no IDs, todos, message or error reaches the SDK.
+            expect(
+              mockPostHogCapture.mock.calls.map(([name, properties]) => [
+                name,
+                properties,
+              ]),
+            ).toEqual([
+              [
+                event,
+                {
+                  [`${event}_version`]: 1,
+                  request_convex_auth_state: "authenticated",
+                  convex_auth_state: "authenticated",
+                  request_provider_state: "unavailable",
+                  provider_state: "unavailable",
+                  request_token_mode: "unavailable",
+                  request_token_outcome: "unavailable",
+                  request_token_result: "unavailable",
+                  request_token_age: "unavailable",
+                  request_token_context: "unavailable",
+                  token_attempt: "unavailable",
+                  hackerai_frontend_build_commit: "a".repeat(40),
+                },
+              ],
+            ]);
+          },
+        );
+
+        it.each([
+          [
+            "another owner's ACCESS_DENIED",
+            new ConvexError({
+              code: "ACCESS_DENIED",
+              message: "Unauthorized: Chat does not belong to user",
+            }),
+          ],
+          ["a plain error with the guard text", new Error(GUARD)],
+        ] as [string, Error][])(
+          "reports nothing when the cancel fails with %s",
+          async (_name, error) => {
+            await cancelRejected("Stop", messages, WITH, error);
+            expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+          },
+        );
+
+        it("reports nothing for a cancel refused after its owner changed", async () => {
+          await cancelRejected("Stop", messages, WITH, refused(), () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          });
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        });
+      });
+
+      describe("stop marker", () => {
+        const EVENT = "stream_stop_marker_auth_diagnostic";
+        const auth = jest.requireActual<
+          typeof import("@/lib/auth/convex-auth-diagnostics")
+        >("@/lib/auth/convex-auth-diagnostics");
+
+        /**
+         * Acknowledges a Stop, then rejects its one marker write after sign-in
+         * state and the latest token attempt changed. Stop still succeeds.
+         */
+        const markerRejected = async (
+          error: unknown,
+          between: () => void = () => {},
+        ) => {
+          mockChatMode = "ask";
+          const tokens = auth.createConvexAuthTokenDecisionOwner();
+          const beginToken = auth.beginConvexAuthTokenDecision;
+          beginToken(tokens, "ordinary", true)("token", true);
+          let unpublish = auth.publishConvexAuthProviderState("ready", tokens);
+          let reject!: (error: unknown) => void;
+          mockCancelStream.mockResolvedValueOnce(true);
+          mockMarkUserStopped.mockImplementationOnce(
+            () => new Promise((_resolve, fail) => (reject = fail)),
+          );
+          const errorSpy = jest
+            .spyOn(console, "error")
+            .mockImplementation(() => {});
+          try {
+            const { result, rerender } = renderHook(() =>
+              useChatHandlers({
+                chatId: "chat-1",
+                messages,
+                sendMessage: mockSendMessage,
+                stop: mockStop,
+                regenerate: jest.fn(),
+                setMessages: mockSetMessages,
+                isExistingChat: true,
+                status: "streaming",
+                isSendingNowRef: { current: false },
+                hasManuallyStoppedRef: { current: false },
+              }),
+            );
+            let stopping!: Promise<boolean>;
+            act(() => {
+              stopping = result.current.handleStop();
+            });
+            await waitFor(() =>
+              expect(mockMarkUserStopped).toHaveBeenCalledTimes(1),
+            );
+            beginToken(tokens, "forced_refresh", true)("null", false);
+            unpublish = auth.publishConvexAuthProviderState(
+              "token_recovery",
+              tokens,
+            );
+            mockIsAuthenticated = false;
+            rerender();
+            between();
+            await act(async () => {
+              reject(error);
+              expect(await stopping).toBe(true);
+            });
+            // Signing back in does not replay the refused write.
+            mockIsAuthenticated = true;
+            await act(async () => rerender());
+            expect(errorSpy.mock.calls).toEqual([
+              ["Failed to record the stopped turn:", error],
+            ]);
+          } finally {
+            errorSpy.mockRestore();
+            unpublish();
+            mockIsAuthenticated = true;
+          }
+          expect(mockCancelStream).toHaveBeenCalledTimes(1);
+          expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(1);
+          expect(mockMarkUserStopped.mock.calls).toEqual([
+            [{ chatId: "chat-1", messageId: "assistant-1", role: "assistant" }],
+          ]);
+          // No local "stopped" marker for a write that was refused.
+          expect(
+            mockSetMessages.mock.calls.filter(
+              ([update]) => typeof update === "function",
+            ),
+          ).toEqual([]);
+        };
+
+        it("reports a marker refused after an acknowledged Stop once, across an auth change", async () => {
+          await markerRejected(refused());
+          // Exact fields: no chat, message, role or error reaches the SDK.
+          expect(
+            mockPostHogCapture.mock.calls.map(([name, properties]) => [
+              name,
+              properties,
+            ]),
+          ).toEqual([
+            [
+              EVENT,
+              {
+                [`${EVENT}_version`]: 1,
+                request_convex_auth_state: "authenticated",
+                convex_auth_state: "unauthenticated",
+                request_provider_state: "ready",
+                provider_state: "token_recovery",
+                request_token_mode: "ordinary",
+                request_token_outcome: "token",
+                request_token_result: "token",
+                request_token_age: "lt_1s",
+                request_token_context: "same",
+                token_attempt: "changed",
+                hackerai_frontend_build_commit: "a".repeat(40),
+              },
+            ],
+          ]);
+        });
+
+        it.each([
+          [
+            "another owner's ACCESS_DENIED",
+            new ConvexError({
+              code: "ACCESS_DENIED",
+              message: "Unauthorized: Chat does not belong to user",
+            }),
+          ],
+          ["a plain error with the guard text", new Error(GUARD)],
+        ] as [string, Error][])(
+          "reports nothing when the marker fails with %s",
+          async (_name, error) => {
+            await markerRejected(error);
+            expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+          },
+        );
+
+        it("reports nothing for a marker refused after its owner changed", async () => {
+          await markerRejected(refused(), () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          });
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        });
+      });
+    });
+
     it("never steers when the rollout is off, even with Cmd/Ctrl+Enter", async () => {
       mockAgentSteeringEnabled = false;
       mockQueueBehavior = "queue";
@@ -2728,6 +3222,79 @@ describe("useChatHandlers steer todo handoff", () => {
       expect.any(Object),
     );
   });
+
+  it.each(["before stop", "during stop", "during goal lookup"] as const)(
+    "keeps an edit unsent when session loading starts %s",
+    async (when) => {
+      const goal = when === "during goal lookup";
+      if (goal) {
+        jest.mocked(globalThis.fetch).mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ enabled: true, goal: { generation: 4 } }),
+        } as Response);
+      }
+      let finishStop!: (value: null) => void;
+      if (when === "during stop") {
+        mockCancelStream.mockImplementationOnce(
+          () =>
+            new Promise<null>((resolve) => {
+              finishStop = resolve;
+            }),
+        );
+      }
+      const regenerate = jest.fn();
+      const { result, rerender } = renderHook(
+        (isLoading: boolean) =>
+          useChatHandlers({
+            chatId: "chat-1",
+            messages: goal
+              ? messages.map((m) =>
+                  m.id === "user-1"
+                    ? { ...m, metadata: { goal: { sent: true } } }
+                    : m,
+                )
+              : messages,
+            goalGeneration: goal ? 4 : undefined,
+            goalState: goal ? "paused" : undefined,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate,
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: goal ? "ready" : "streaming",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            activeTriggerRunRef: { current: goal ? undefined : "run-1" },
+            convexClientAuth: { isLoading, isAuthenticated: !isLoading },
+          }),
+        { initialProps: false },
+      );
+      const edit = result.current.handleEditMessage;
+      if (when === "before stop") rerender(true);
+      let pending!: Promise<void>;
+      act(() => {
+        pending = edit("user-1", "revised");
+      });
+      if (when !== "before stop") rerender(true);
+      await act(async () => {
+        if (when === "during stop") finishStop(null);
+        await expect(pending).rejects.toMatchObject({
+          name: "EditSessionLoadingError",
+          message:
+            "Your session is still loading. Please try again in a moment.",
+        });
+      });
+      if (when === "before stop") {
+        expect(mockCancelStream).not.toHaveBeenCalled();
+        expect(mockStop).not.toHaveBeenCalled();
+      }
+      rerender(false);
+      expect(mockRegenerateWithNewContent).not.toHaveBeenCalled();
+      expect(mockSetMessages).not.toHaveBeenCalled();
+      expect(mockSetTodos).not.toHaveBeenCalled();
+      expect(regenerate).not.toHaveBeenCalled();
+    },
+  );
 
   it("persists and applies cleaned todos when editing a stopped response", async () => {
     const regenerate = jest.fn();

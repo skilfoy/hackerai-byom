@@ -61,6 +61,20 @@ case "$http_status" in
   [0-9][0-9][0-9]) printf '__HACKERAI_PUT__:other\\n' ;;
 esac 2>/dev/null || :`;
 
+/**
+ * Unix Desktop uses the login shell, which may be fish. Give the entire
+ * generated upload (including any exit marker) to sh as one literal argument.
+ * Escape quotes and backslashes outside single quotes: fish interprets some
+ * backslashes even inside single quotes, unlike POSIX shells.
+ */
+export function wrapDesktopPosixUpload(program: string): string {
+  const literal = program.replace(
+    /['\\]/g,
+    (character) => "'\\" + character + "'",
+  );
+  return `/bin/sh -c '${literal}'`;
+}
+
 /** POSIX curl PUT with a private, transient response file. Never print its body.
  * If diagnostic tools/storage are unavailable, preserve the ordinary upload.
  */
@@ -310,4 +324,42 @@ function connectHint(reason: string) {
     default:
       return "unclassified";
   }
+}
+
+// Treat a single curl exit-6 line as a hint only. It says which name curl
+// reported, not why resolution failed or how another name came to be used.
+// Never retain either host or any other output.
+export function desktopUploadResolveEvidence(
+  uploadUrl: string,
+  stderr: string,
+): {
+  desktop_upload_resolve_hint_v1: "upload_host" | "other_host" | "unclassified";
+} {
+  const unknown = { desktop_upload_resolve_hint_v1: "unclassified" } as const;
+  if (typeof stderr !== "string" || stderr.length > 2048) return unknown;
+  const host = /^curl: \(6\) Could not resolve host: (\S{1,253})\r?\n?$/.exec(
+    stderr,
+  )?.[1];
+  if (!host || !isDnsHostname(host)) return unknown;
+  try {
+    const url = new URL(uploadUrl);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return unknown;
+    return {
+      desktop_upload_resolve_hint_v1:
+        host.toLowerCase() === url.hostname ? "upload_host" : "other_host",
+    };
+  } catch {
+    return unknown;
+  }
+}
+
+// ASCII letter-digit-hyphen labels. A numeric last label is an IP address or
+// malformed, not a name to resolve.
+function isDnsHostname(host: string) {
+  const labels = host.split(".");
+  return (
+    labels.every((label) =>
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label),
+    ) && !/^\d+$/.test(labels[labels.length - 1])
+  );
 }

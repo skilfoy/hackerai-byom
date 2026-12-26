@@ -55,10 +55,14 @@ import { sanitizeServerActionClientContextEvent } from "@/lib/analytics/server-a
 import { sanitizeFileActionAuthDiagnosticEvent } from "@/lib/analytics/file-auth-diagnostics";
 import { sanitizeProjectCreateAuthDiagnosticEvent } from "@/lib/analytics/project-create-auth-diagnostics";
 import { sanitizeFeedbackCreateAuthDiagnosticEvent } from "@/lib/analytics/feedback-create-auth-diagnostics";
+import { sanitizeAgentFollowUpAuthDiagnosticEvent } from "@/lib/analytics/agent-follow-up-auth-diagnostics";
+import { sanitizeStreamCancelAuthDiagnosticEvent } from "@/lib/analytics/stream-cancel-auth-diagnostics";
 import { sanitizeRemoteControlGetTokenAuthDiagnosticEvent } from "@/lib/analytics/remote-control-get-token-auth-diagnostics";
 import {
   sanitizeChatEditSaveRejectedEvent,
   sanitizeChatPersistenceCheckRejectedEvent,
+  sanitizeChatShareForkRejectedEvent,
+  sanitizeChatShareRejectedEvent,
 } from "@/lib/analytics/chat-persistence-check";
 import { sanitizeAgentHttp413DiagnosticEvent } from "@/lib/analytics/agent-start-privacy";
 import { sanitizeDesktopOperationReadinessEvent } from "@/lib/analytics/desktop-operation-readiness";
@@ -348,8 +352,20 @@ export function PostHogProvider({
               ),
               committedDiagnosticExpectation,
             );
-            const sanitizedEvent = sanitizeChatEditSaveRejectedEvent(
-              checkedEvent,
+            const sanitizedEvent = sanitizeStreamCancelAuthDiagnosticEvent(
+              sanitizeAgentFollowUpAuthDiagnosticEvent(
+                sanitizeChatShareForkRejectedEvent(
+                  sanitizeChatShareRejectedEvent(
+                    sanitizeChatEditSaveRejectedEvent(
+                      checkedEvent,
+                      committedDiagnosticExpectation,
+                    ),
+                    committedDiagnosticExpectation,
+                  ),
+                  committedDiagnosticExpectation,
+                ),
+                committedDiagnosticExpectation,
+              ),
               committedDiagnosticExpectation,
             );
             if (

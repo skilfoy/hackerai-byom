@@ -681,7 +681,7 @@ export type AgentToolApprovalPendingRequest = {
    * Absent on approvals saved before this field existed.
    */
   runPermissionMode?: AgentPermissionMode;
-  /** True only for a host-guard approval raised by a Full access run. */
+  /** A mandatory host check requires a fresh decision in every mode. */
   isHostSafetyCheck?: boolean;
 };
 
@@ -752,6 +752,12 @@ export type UnsignedAgentToolApprovalInputRecord = Omit<
 export interface ToolContext {
   browserSessions?: import("@/lib/ai/tools/utils/browser-sessions").BrowserSessions;
   sandboxManager: SandboxManager;
+  /**
+   * Resolves once no wait for the user is pending, during which the cloud
+   * sandbox is left to pause. Rejects once the run has ended. Background work
+   * awaits it before contacting the sandbox, which would wake it.
+   */
+  whenNoHumanWait?: () => Promise<void>;
   writer: UIMessageStreamWriter;
   userLocation: Geo;
   todoManager: TodoManager;
@@ -760,6 +766,9 @@ export interface ToolContext {
   /** Isolates child-agent PTYs without changing chat ownership/billing scope. */
   ptyScopeId?: string;
   assistantMessageId?: string;
+  /** finding_project_occurrences_v1 decision for this run: findings are
+   * compared and read across the chat's project instead of the chat alone. */
+  projectFindingsEnabled?: boolean;
   /** Trigger.dev run ID when tools execute inside a durable Agent task. */
   triggerRunId?: string;
   /** Trigger.dev placement region, reused for generated-file storage. */
@@ -798,6 +807,8 @@ export interface ToolContext {
   autoReviewEvidenceEnabled?: boolean;
   /** Aggregates active wall time for cost attribution in Trigger-hosted Agent runs. */
   measureAgentActiveTime?: AgentActiveTimeMeasurer;
+  /** Terminal and file-read limits for this run; absent keeps the defaults. */
+  outputLimits?: import("@/lib/experiments/agent-output-limits").RunToolOutputLimits;
   /** Observes resource metrics already fetched by E2B health checks. */
   onSandboxResourceMetrics?: SandboxResourceMetricsObserver;
   /** Optional Hermes-style image descriptor for text-only active models. */

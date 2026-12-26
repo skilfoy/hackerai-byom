@@ -128,6 +128,7 @@ describe("agent resume route", () => {
         replay_limit_diagnostic_version: 1,
         replay_accepted_chunk_count: 4096,
         replay_accepted_tool_chunks_v1: 1200,
+        replay_accepted_tool_input_deltas_v1: 700,
         replay_accepted_step_boundaries_v1: 900,
         replay_accepted_content_deltas_v1: 800,
         replay_record_count: 100_000,
@@ -363,6 +364,55 @@ describe("agent resume route", () => {
       clearApprovalPending: true,
     });
     expect(mockRunsRetrieve).not.toHaveBeenCalled();
+    expect(mockCreatePublicToken).not.toHaveBeenCalled();
+  });
+
+  it("detaches a run Trigger reports missing but keeps a live run attached through transient lookup failures", async () => {
+    const { createAgentResumeGet } = await import("../agent-resume-route");
+    const { ApiError } = await import("@trigger.dev/sdk");
+    const apiError = (status: number) =>
+      Object.assign(new (ApiError as any)("fixture"), { status });
+    mockGetChatById.mockResolvedValue({
+      id: "chat-1",
+      user_id: "user-1",
+      active_trigger_run_id: "run-1",
+      active_agent_approval_session_id: "approval-session-1",
+    } as never);
+
+    // A deleted or expired run self-heals the stored mapping.
+    mockRunsRetrieve.mockRejectedValueOnce(apiError(404) as never);
+    const gone = await createAgentResumeGet({ endpoint: "/api/agent" })(
+      requestFor("chat-1"),
+    );
+    expect(gone.status).toBe(204);
+    expect(mockCloseAgentApprovalSession).toHaveBeenCalledWith(
+      "approval-session-1",
+      "agent-run-terminal",
+    );
+    expect(mockSetActiveTriggerRun).toHaveBeenCalledWith(
+      expect.objectContaining({ triggerRunId: null, expectedRunId: "run-1" }),
+    );
+
+    // A Trigger outage says nothing about the run. Clearing it would show a
+    // live run as finished and let the next send start a second run.
+    for (const transient of [apiError(503), new TypeError("fetch failed")]) {
+      mockSetActiveTriggerRun.mockClear();
+      mockCloseAgentApprovalSession.mockClear();
+      mockHandleAgentRouteError.mockClear();
+      mockRunsRetrieve.mockRejectedValueOnce(transient as never);
+      const sentinel = { status: 503 };
+      mockHandleAgentRouteError.mockReturnValueOnce(sentinel as never);
+      const response = await createAgentResumeGet({ endpoint: "/api/agent" })(
+        requestFor("chat-1"),
+      );
+      expect(response).toBe(sentinel);
+      expect(mockHandleAgentRouteError).toHaveBeenCalledWith(
+        expect.objectContaining({ error: transient }),
+      );
+      expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+      expect(mockCloseAgentApprovalSession).not.toHaveBeenCalled();
+    }
+    expect(mockRecover).not.toHaveBeenCalled();
     expect(mockCreatePublicToken).not.toHaveBeenCalled();
   });
 

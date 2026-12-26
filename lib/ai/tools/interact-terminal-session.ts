@@ -15,14 +15,19 @@ import {
 } from "./utils/pty-output-formatter";
 import {
   waitForOutput,
-  capOutput,
   stripAnsi,
+  terminalModelResult,
+  terminalOutputFields,
   peekExited,
   terminalExitFields,
   TERMINAL_OUTCOME_UNKNOWN_ERROR,
+  TERMINAL_OUTPUT_GAP_WARNING,
   TERMINAL_OUTPUT_INCOMPLETE_ERROR,
 } from "./utils/pty-wait-utils";
-import { TerminalInputRefusedError } from "./utils/pty-exited-promise";
+import {
+  TerminalInputCanceledError,
+  TerminalInputRefusedError,
+} from "./utils/pty-exited-promise";
 import { translateInput } from "./utils/pty-keys";
 import {
   INTERACT_TERMINAL_DEFAULT_WAIT_TIMEOUT_SECONDS,
@@ -43,6 +48,7 @@ import {
   describeHostCommandRisks,
 } from "./utils/host-command-guard";
 import { terminalExecutionProvenance } from "./utils/terminal-execution-provenance";
+import { formatTerminalInteraction } from "@/lib/chat/agent-approval-grants";
 
 // ─── Interactive PTY constants ──────────────────────────────────────────
 const MAX_INPUT_BYTES_PER_SEND = 8 * 1024;
@@ -303,28 +309,32 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             },
           };
         }
-        const approval = await requestApproval?.({
-          toolCallId,
-          toolName: "interact_terminal_session",
-          operation: "terminal_interact",
-          target,
-          brief,
-          autoReviewContext: {
-            type: "terminal_interaction",
-            interaction: target,
-            action,
-            sessionId: session.sessionId,
-            ...(inputToSend === undefined ? {} : { input: inputToSend }),
-            ...(translatedInput === undefined ? {} : { translatedInput }),
-            originalCommand: session.originalCommand,
-            ...(session.workingDirectory
-              ? { workingDirectory: session.workingDirectory }
-              : {}),
-            recentOutput: reviewState.recentOutput,
-            outputComplete: reviewState.outputComplete,
-          },
-          ...(hostCommandGuard ? { hostCommandGuard } : {}),
-        });
+        const approval =
+          requestApproval &&
+          (await ptySessionManager.holdOpenWhile(session, () =>
+            requestApproval({
+              toolCallId,
+              toolName: "interact_terminal_session",
+              operation: "terminal_interact",
+              target,
+              brief,
+              autoReviewContext: {
+                type: "terminal_interaction",
+                interaction: target,
+                action,
+                sessionId: session.sessionId,
+                ...(inputToSend === undefined ? {} : { input: inputToSend }),
+                ...(translatedInput === undefined ? {} : { translatedInput }),
+                originalCommand: session.originalCommand,
+                ...(session.workingDirectory
+                  ? { workingDirectory: session.workingDirectory }
+                  : {}),
+                recentOutput: reviewState.recentOutput,
+                outputComplete: reviewState.outputComplete,
+              },
+              ...(hostCommandGuard ? { hostCommandGuard } : {}),
+            }),
+          ));
         if (!approval || approval.approved) {
           return {
             autoReviewed:
@@ -446,7 +456,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         }
         const reviewState = captureTerminalReviewState(session);
         const approvalResult = await requestTerminalInteractionApproval({
-          target: `send to ${sessionId}: ${input}`,
+          target: formatTerminalInteraction({
+            action: "send",
+            sessionId,
+            input,
+          }),
           session,
           action: "send",
           inputToSend: input,
@@ -483,7 +497,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         // Tmux key names (C-c, Up, Enter, ...) were translated before review;
         // raw text has a trailing newline normalized to CR for submission.
         try {
-          await session.handle.sendInput(bytes);
+          await session.handle.sendInput(bytes, abortSignal);
           if (hostInput)
             pendingHostLines.set(session, {
               line: hostInput.pendingLine,
@@ -496,6 +510,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                   !hostInput.pendingDiscarded),
             });
         } catch (err) {
+          if (err instanceof TerminalInputCanceledError)
+            return errorResult(err.message);
           // The bytes may have reached the shell even though the send
           // failed, so the pending line is unknown from here on.
           if (hostInput)
@@ -569,13 +585,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           buildPtyParserLogContext(session.sessionId),
           context.redactSavedLoginText,
         );
-        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         return {
           result: {
-            output: capOutput(
-              context.redactSavedLoginText
-                ? context.redactSavedLoginText(decodedDelta)
-                : decodedDelta,
+            ...terminalOutputFields(
+              new TextDecoder().decode(delta),
+              context.redactSavedLoginText,
             ),
             sessionSnapshot: snapshots.cleaned,
             ...(snapshots.raw !== undefined
@@ -616,12 +630,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           context.redactSavedLoginText,
         );
         const exited = alreadyExited ?? (await peekExited(session));
-        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         const out: Record<string, unknown> = {
-          output: capOutput(
-            context.redactSavedLoginText
-              ? context.redactSavedLoginText(decodedDelta)
-              : decodedDelta,
+          ...terminalOutputFields(
+            new TextDecoder().decode(delta),
+            context.redactSavedLoginText,
           ),
           sessionSnapshot: snapshots.cleaned,
           ...(snapshots.raw !== undefined
@@ -644,15 +656,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         const redactedRaw = context.redactSavedLoginText
           ? context.redactSavedLoginText(rawText)
           : rawText;
-        const strippedRaw = stripAnsi(redactedRaw);
         const persistedRaw = formatPersistedRawSnapshot(redactedRaw);
         return {
           result: {
-            output: capOutput(
-              context.redactSavedLoginText
-                ? context.redactSavedLoginText(strippedRaw)
-                : strippedRaw,
-            ),
+            ...terminalOutputFields(redactedRaw, context.redactSavedLoginText),
             sessionSnapshot: await cleanPtyForUI(
               rawText,
               buildPtyParserLogContext(session.sessionId),
@@ -680,7 +687,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
 
         const reviewState = captureTerminalReviewState(session);
         const approvalResult = await requestTerminalInteractionApproval({
-          target: `kill ${sessionId}`,
+          target: formatTerminalInteraction({ action: "kill", sessionId }),
           session,
           action: "kill",
           reviewState,
@@ -788,7 +795,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                 exitReason: record.exitReason,
                 sandboxInstance: record.sandboxInstance,
                 updatedAt: record.updatedAt,
-                output: capOutput(stripAnsi(record.output)),
+                ...terminalOutputFields(
+                  record.output,
+                  context.redactSavedLoginText,
+                ),
                 outputTruncated: record.outputTruncated,
                 ...(record.outputIncomplete && {
                   outputIncomplete: true as const,
@@ -826,6 +836,14 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             result.result.error === undefined
           )
             Object.assign(result.result, terminalExitFields(exitedNow));
+          // Said once, on the first result that is not itself an error.
+          if (
+            session.outputGapUnreported &&
+            result.result.error === undefined
+          ) {
+            session.outputGapUnreported = false;
+            result.result.warning = TERMINAL_OUTPUT_GAP_WARNING;
+          }
           Object.assign(
             result.result,
             terminalExecutionProvenance(
@@ -855,12 +873,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
       if (typeof result !== "object" || result === null) {
         return { type: "text", value: JSON.stringify(output) };
       }
-      const {
-        rawSnapshot: _rawSnapshot,
-        sessionSnapshot: _sessionSnapshot,
-        callTiming: _callTiming,
-        ...rest
-      } = result as Record<string, unknown>;
+      const rest = terminalModelResult(result as Record<string, unknown>);
       return { type: "text", value: JSON.stringify({ result: rest }) };
     },
   });

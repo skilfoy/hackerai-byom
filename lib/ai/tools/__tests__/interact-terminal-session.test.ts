@@ -31,9 +31,11 @@ import { createInteractTerminalSession } from "../interact-terminal-session";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { createCommandSessionHandle } from "../utils/command-session-handle";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
+import { capOutput, stripAnsi } from "../utils/pty-wait-utils";
 import {
   DEFAULT_PTY_COLS,
   PtySessionManager,
+  SESSION_IDLE_TIMEOUT_MS,
 } from "../utils/pty-session-manager";
 import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
 import {
@@ -70,7 +72,19 @@ jest.mock("../utils/pty-wait-utils", () => {
   };
 });
 
-import { waitForOutput } from "../utils/pty-wait-utils";
+jest.mock("../utils/terminal-execution-record", () => {
+  const actual = jest.requireActual("../utils/terminal-execution-record");
+  return {
+    ...actual,
+    createTerminalRecordStore: jest.fn(actual.createTerminalRecordStore),
+  };
+});
+
+import { createTerminalRecordStore } from "../utils/terminal-execution-record";
+import {
+  TERMINAL_OUTPUT_GAP_WARNING,
+  waitForOutput,
+} from "../utils/pty-wait-utils";
 import { getAgentApprovalSandboxIdentity } from "../utils/sandbox-fallback";
 
 const realWaitForOutput = jest.requireActual("../utils/pty-wait-utils")
@@ -392,6 +406,139 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(waited.result.exited).toEqual({ exitCode: 0 });
 
     ptySessionManager.forget("chat-1", session.sessionId);
+  });
+
+  test("Stop while Cloud input awaits reconnect prevents the pending send", async () => {
+    const controller = new AbortController();
+    const disconnected = Promise.withResolvers<never>();
+    const reconnecting = Promise.withResolvers<void>();
+    const connected = Promise.withResolvers<void>();
+    const pty = {
+      create: async () => ({ pid: 42, wait: () => disconnected.promise }),
+      connect: jest.fn(async () => {
+        reconnecting.resolve();
+        await connected.promise;
+        return { pid: 42, wait: () => new Promise(() => {}) };
+      }),
+      sendInput: jest.fn(async () => {}),
+      kill: async () => true,
+    };
+    const sandbox = { ...makeFakeE2BSandbox(), pty };
+    const { context, ptySessionManager } = makeContext({
+      sandbox,
+      requestToolApproval: async () => {
+        disconnected.reject(new Error("worker paused"));
+        return { approved: true };
+      },
+    });
+    const { createE2BPtyHandle: create } = jest.requireActual<
+      typeof import("../utils/e2b-pty-adapter")
+    >("../utils/e2b-pty-adapter");
+    const session = await ptySessionManager.create("chat-1", {
+      cols: 120,
+      rows: 30,
+      sandboxIdentity: "e2b",
+      originalCommand: "fixture",
+      createHandle: () =>
+        create(sandbox as unknown as Parameters<typeof create>[0], {
+          cols: 120,
+          rows: 30,
+          beforeReconnect: (needed) => needed,
+        }),
+    });
+    try {
+      const pending = runTool(
+        createInteractTerminalSession(context),
+        {
+          action: "send",
+          session: session.sessionId,
+          input: "fixture\n",
+        },
+        controller.signal,
+      );
+      await reconnecting.promise;
+      expect(pty.sendInput).not.toHaveBeenCalled();
+      controller.abort();
+      // Stop must return even if transport recovery is still blocked.
+      const result = await pending;
+      expect(pty.sendInput).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        result: { error: expect.stringContaining("canceled") },
+      });
+      connected.resolve();
+      const next = new TextEncoder().encode("next\n");
+      await session.handle.sendInput(next);
+      expect(pty.sendInput.mock.calls).toEqual([[42, next]]);
+    } finally {
+      connected.resolve();
+      await ptySessionManager.closeAll("chat-1");
+    }
+  });
+
+  test("a late approval still reaches a terminal that is neither idle nor silent about missed output", async () => {
+    jest.useFakeTimers();
+    try {
+      let approve!: () => void;
+      const { context, ptySessionManager } = makeContext({
+        sandbox: makeFakeE2BSandbox(),
+        requestToolApproval: () =>
+          new Promise((resolve) => {
+            approve = () => resolve({ approved: true });
+          }),
+      });
+      let missOutput!: () => void;
+      const handle = Object.assign(makeFakeHandle(), {
+        onOutputMissed: (cb: () => void) => {
+          missOutput = cb;
+          return () => {};
+        },
+      });
+      const session = await ptySessionManager.create("chat-1", {
+        cols: 120,
+        rows: 30,
+        sandboxIdentity: "e2b",
+        originalCommand: "bash",
+        createHandle: async () => handle,
+      });
+      const tool = createInteractTerminalSession(context);
+
+      const sent = runTool(tool, {
+        action: "send",
+        session: session.sessionId,
+        input: "whoami\n",
+      }) as Promise<{ result: Record<string, unknown> }>;
+      await jest.advanceTimersByTimeAsync(SESSION_IDLE_TIMEOUT_MS - 1_000);
+      // Output restarts the idle period, but not while the user decides.
+      handle.emit(new TextEncoder().encode("still running\n"));
+      missOutput();
+      await jest.advanceTimersByTimeAsync(SESSION_IDLE_TIMEOUT_MS * 2);
+      expect(handle.killed).toBe(false);
+
+      approve();
+      await jest.advanceTimersByTimeAsync(0);
+      const { result } = await sent;
+      expect(handle.sendInputCalls).toHaveLength(1);
+      expect(result.error).toBeUndefined();
+      expect(result).toMatchObject({
+        bufferTruncated: true,
+        warning: TERMINAL_OUTPUT_GAP_WARNING,
+      });
+
+      const view = runTool(tool, {
+        action: "view",
+        session: session.sessionId,
+      }) as Promise<{ result: Record<string, unknown> }>;
+      await jest.advanceTimersByTimeAsync(100);
+      const viewed = (await view).result;
+      expect(viewed).toMatchObject({ bufferTruncated: true });
+      expect(viewed.warning).toBeUndefined();
+
+      // Once decided, an unused terminal is closed as before.
+      await jest.advanceTimersByTimeAsync(SESSION_IDLE_TIMEOUT_MS);
+      expect(handle.killed).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("non-interactive command sessions support view and confirmed kill", async () => {
@@ -929,6 +1076,85 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       }),
     );
   });
+
+  // Hiding device strings from the reviewer would also hide a large image that
+  // must send the decision to the user, or a prompt the string never closed.
+  test.each([
+    [
+      "a large image",
+      `\x1bPq${"~".repeat(9_000)}\x1b\\Proceed? [y/N] `,
+      "\n...[truncated 888 bytes]...\nProceed? [y/N] ",
+      false,
+    ],
+    ["an unclosed string", "\x1bPq~~user@host:/w$ ", "", true],
+  ])(
+    "keeps %s in the approval check but out of the agent's output",
+    async (_label, output, agentOutput, outputComplete) => {
+      const handle = makeFakeHandle();
+      const requestToolApproval = jest.fn(async () => ({
+        approved: true as const,
+        approvalId: "approval-1",
+        sandboxIdentity: "e2b" as const,
+      }));
+      const { context } = makeContext({
+        sandbox: makeFakeE2BSandbox(),
+        requestToolApproval,
+      });
+      const sessionId = await createSession(context, handle);
+      requestToolApproval.mockClear();
+      handle.emit(new TextEncoder().encode(output));
+      const tool = createInteractTerminalSession(context);
+      const viewed = (await runTool(tool, {
+        action: "view",
+        session: sessionId,
+      })) as { result: { output: string } };
+      // Saved output is evidence for the approval reviewer in later turns.
+      expect(viewed.result.output).toBe(capOutput(stripAnsi(output)));
+      const model = await (tool.toModelOutput as any)({ output: viewed });
+      const read = JSON.parse(model.value).result;
+      expect(read.output).toBe(agentOutput);
+      expect(read).not.toHaveProperty("agentCuts");
+
+      await runTool(tool, { action: "send", session: sessionId, input: "y\n" });
+      expect(requestToolApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          autoReviewContext: expect.objectContaining({
+            recentOutput: output
+              .replace("\x1bP", "")
+              .replace("\x1b\\", "")
+              .slice(-6_000),
+            outputComplete,
+          }),
+        }),
+      );
+    },
+  );
+
+  test.each([
+    ["wait", { timeout: 0.05 }],
+    ["send", { input: "y\n" }],
+  ])(
+    "%s saves the full output but gives the agent text without device strings",
+    async (action, args) => {
+      const handle = makeFakeHandle();
+      const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+      const sessionId = await createSession(context, handle);
+      const tool = createInteractTerminalSession(context);
+      mockWaitForOutput.mockImplementationOnce(realWaitForOutput);
+      setTimeout(
+        () => handle.emit(new TextEncoder().encode("ok\x1bPq~~\x1b\\done\n")),
+        10,
+      );
+      const result = (await runTool(tool, {
+        action,
+        session: sessionId,
+        ...args,
+      })) as { result: { output: string } };
+      expect(result.result.output).toBe("okq~~done\n");
+      const model = await (tool.toModelOutput as any)({ output: result });
+      expect(JSON.parse(model.value).result.output).toBe("okdone\n");
+    },
+  );
 
   test("does not send automatically reviewed input if terminal state changes during review", async () => {
     const e2b = makeFakeE2BSandbox();
@@ -1731,5 +1957,29 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(streamed).toContain(SAVED_LOGIN_REDACTION);
     expect(streamed).not.toContain("synthetic-long-session-");
     expect(streamed).not.toContain("-end88");
+  });
+
+  test("does not join a saved login that a recovered record splits", async () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["hunter2secret"]);
+    const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+    context.redactSavedLoginText = (text) => redactor.redact(text);
+    const tool = createInteractTerminalSession(context);
+    const read = async (output: string) => {
+      (createTerminalRecordStore as jest.Mock).mockReturnValueOnce({
+        read: async () => ({ output, status: "completed", exitCode: 0 }),
+        pathFor: () => "/tmp/record.json",
+      });
+      const result = await runTool(tool, { action: "view", session: "gone" });
+      const model = await (tool.toModelOutput as any)({ output: result });
+      return JSON.parse(model.value).result;
+    };
+
+    expect(await read("ok\x1bPq~\x1b\\done")).toMatchObject({
+      recovered: true,
+      output: "okdone",
+    });
+    const split = await read("hunter\x1bPq~\x1b\\2secret");
+    expect(split.output).toBe("hunterq~2secret");
   });
 });

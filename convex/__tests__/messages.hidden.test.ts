@@ -46,9 +46,6 @@ jest.mock("convex/values", () => {
 });
 jest.mock("../_generated/api", () => ({
   internal: {
-    messages: {
-      verifyChatOwnership: "internal.messages.verifyChatOwnership",
-    },
     s3Cleanup: {
       deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
     },
@@ -854,6 +851,132 @@ describe("saveMessage — is_hidden handling", () => {
     },
   );
 
+  describe("missing file scope diagnostic", () => {
+    // File IDs resolve by prefix so each case reads as its lookup outcomes.
+    async function rejectSave(
+      fileIds: string[],
+      overrides: Record<string, unknown> = {},
+    ) {
+      mockCtx.db.get.mockImplementation(async (id: string) => {
+        if (id.startsWith("failed")) throw new Error("lookup unavailable");
+        if (id.startsWith("missing")) return null;
+        return {
+          _id: id,
+          user_id: id.startsWith("unowned") ? "other-user" : USER_ID,
+          is_attached: false,
+        };
+      });
+      const { saveMessage } = await import("../messages");
+      const error = await saveMessage
+        .handler(mockCtx, {
+          serviceKey: SERVICE_KEY,
+          id: "file-scope-message",
+          chatId: CHAT_ID,
+          userId: USER_ID,
+          role: "user",
+          parts: [{ type: "text", text: "PRIVATE_CONTENT" }],
+          fileIds: fileIds as Id<"files">[],
+          ...overrides,
+        })
+        .then(
+          () => {
+            throw new Error("save was admitted");
+          },
+          (error: unknown) => error as { data: Record<string, unknown> },
+        );
+      const records = jest
+        .mocked(console.error)
+        .mock.calls.map(([value]) => String(value))
+        .filter((value) => value.startsWith("{"))
+        .map((value) => JSON.parse(value));
+      expect(records).toHaveLength(1);
+      expect(records[0].event).toBe("convex_message_save_failed");
+      expect(mockCtx.db.insert).not.toHaveBeenCalled();
+      expect(mockCtx.db.patch).not.toHaveBeenCalled();
+      return { data: error.data, record: records[0] };
+    }
+
+    it.each([
+      ["partial", ["owned-1", "missing-1", "owned-2"]],
+      ["partial", ["missing-1", "missing-2", "owned-1"]],
+      ["partial", ["missing-1", "missing-1", "owned-1"]],
+      ["all", ["missing-1", "missing-2", "missing-3"]],
+    ])("logs %s for %j without changing the error", async (scope, fileIds) => {
+      setupExistingMessage(null);
+      const { data, record } = await rejectSave(fileIds);
+
+      expect(record).toMatchObject({
+        failure_stage: "validate_new_message_file_ownership",
+        file_validation_reason: "file_missing",
+        missing_file_scope_v1: scope,
+      });
+      expect(JSON.stringify(record)).not.toMatch(
+        /missing-\d|owned-\d|PRIVATE_CONTENT/,
+      );
+      expect(mockCtx.db.get).toHaveBeenCalledTimes(fileIds.length);
+
+      // A single missing file never has a scope, so its error is the baseline.
+      jest.mocked(console.error).mockClear();
+      const baseline = await rejectSave(["missing-1"]);
+      expect(baseline.record).not.toHaveProperty("missing_file_scope_v1");
+      expect(data).toEqual({ ...baseline.data, fileCount: fileIds.length });
+      expect(data).toMatchObject({
+        code: "MESSAGE_SAVE_FAILED",
+        fileValidationReason: "file_missing",
+        causeMessage: "File not found",
+      });
+    });
+
+    it.each([
+      ["duplicates of one file", ["missing-1", "missing-1"], "file_missing"],
+      ["a later failed read", ["missing-1", "failed-1"], "file_missing"],
+      [
+        "an earlier failed read",
+        ["failed-1", "missing-1"],
+        "file_lookup_failed",
+      ],
+      ["a later unowned file", ["missing-1", "unowned-1"], "file_missing"],
+      ["an earlier unowned file", ["unowned-1", "missing-1"], "file_not_owned"],
+      [
+        "owned and unowned survivors",
+        ["owned-1", "missing-1", "unowned-1"],
+        "file_missing",
+      ],
+    ])("omits the scope for %s", async (_scenario, fileIds, reason) => {
+      setupExistingMessage(null);
+      const { data, record } = await rejectSave(fileIds);
+      expect(record).not.toHaveProperty("missing_file_scope_v1");
+      expect(record.file_validation_reason).toBe(reason);
+      expect(data.fileValidationReason).toBe(reason);
+    });
+
+    it("omits the scope outside new user message attachments", async () => {
+      const fileIds = ["missing-1", "missing-2"];
+
+      setupExistingMessage(null);
+      const assistant = await rejectSave(fileIds, { role: "assistant" });
+      expect(assistant.record.failure_stage).toBe(
+        "validate_new_message_file_ownership",
+      );
+      expect(assistant.record).not.toHaveProperty("missing_file_scope_v1");
+
+      jest.mocked(console.error).mockClear();
+      const partOnly = await rejectSave([], {
+        parts: fileIds.map((fileId) => ({ type: "file", fileId })),
+      });
+      expect(partOnly.record.failure_stage).toBe("verify_file_part_ownership");
+      expect(partOnly.record).not.toHaveProperty("missing_file_scope_v1");
+
+      jest.mocked(console.error).mockClear();
+      setupExistingMessage(makeMessage({ file_ids: [] }));
+      const existing = await rejectSave(fileIds);
+      expect(existing.record.failure_stage).toBe(
+        "validate_existing_message_file_ownership",
+      );
+      expect(existing.record).not.toHaveProperty("missing_file_scope_v1");
+    });
+  });
+
   const previewParts = (ids: string[]) => [
     {
       type: "tool-file",
@@ -1157,6 +1280,49 @@ describe("saveMessage — is_hidden handling", () => {
   });
 });
 
+// Evaluate the query predicate before the page fills, like Convex. A filter
+// applied to the returned array is too late to recover an all-hidden page.
+function paginatedHistory(rows: Record<string, any>[]) {
+  let matches: (row: Record<string, any>) => boolean = () => true;
+  const paginate = jest
+    .fn<any>()
+    .mockImplementation(async ({ numItems, maximumRowsRead }) => {
+      const eligible = rows.slice(0, maximumRowsRead).filter(matches);
+      const page = eligible.slice(0, numItems);
+      return {
+        page,
+        isDone:
+          (maximumRowsRead === undefined || maximumRowsRead >= rows.length) &&
+          page.length === eligible.length,
+        continueCursor: "",
+      };
+    });
+  return {
+    filter(predicate: (q: any) => boolean) {
+      matches = (row) =>
+        predicate({
+          field: (name: string) => row[name],
+          eq: (a: unknown, b: unknown) => a === b,
+          neq: (a: unknown, b: unknown) => a !== b,
+          or: (a: boolean, b: boolean) => a || b,
+        });
+      return this;
+    },
+    paginate,
+  };
+}
+
+function buriedHistory() {
+  return [
+    ...Array.from({ length: 1300 }, (_, i) =>
+      makeMessage({ id: "continue-" + i, is_hidden: true }),
+    ),
+    makeMessage({ id: "takeover", is_hidden: true, is_browser_handoff: true }),
+    makeMessage({ id: "answer", role: "assistant" }),
+    makeMessage({ id: "question" }),
+  ];
+}
+
 describe("getMessagesByChatId — is_hidden filtering", () => {
   let mockCtx: any;
 
@@ -1181,11 +1347,7 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
     messages: Record<string, any>[],
     continuation?: Record<string, unknown>,
   ) {
-    const paginateMock = jest.fn<any>().mockResolvedValue({
-      page: messages,
-      isDone: true,
-      continueCursor: "",
-    });
+    const history = paginatedHistory(messages);
     mockCtx.db.query.mockImplementation((table: string) =>
       table === "agent_local_auto_continues"
         ? {
@@ -1205,14 +1367,22 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
             }
           : {
               withIndex: jest.fn().mockReturnValue({
-                order: jest.fn().mockReturnValue({
-                  paginate: paginateMock,
-                }),
+                order: jest.fn().mockReturnValue(history),
               }),
             },
     );
-    return paginateMock;
+    return history.paginate;
   }
+
+  it("shows the saved chat on reload even behind many failed continuations", async () => {
+    setupPaginatedMessages(buriedHistory());
+    const { getMessagesByChatId } = await import("../messages");
+    const { page } = await getMessagesByChatId.handler(mockCtx, {
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 14, cursor: null },
+    });
+    expect(page.map((row: any) => row.id)).toEqual(["answer", "question"]);
+  });
 
   it.each([
     [{}, "run_next"],
@@ -1290,6 +1460,7 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
         numItems: 10,
         cursor: null,
         maximumBytesRead: 4 * 1024 * 1024,
+        maximumRowsRead: 2048,
       });
     },
   );
@@ -1430,11 +1601,7 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
     messages: Record<string, any>[],
     chat: Record<string, any> | null = { id: CHAT_ID, user_id: USER_ID },
   ) {
-    const paginateMock = jest.fn<any>().mockResolvedValue({
-      page: messages,
-      isDone: true,
-      continueCursor: "",
-    });
+    const history = paginatedHistory(messages);
     mockCtx.db.query.mockImplementation((table: string) =>
       table === "chats"
         ? {
@@ -1444,14 +1611,44 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
           }
         : {
             withIndex: jest.fn().mockReturnValue({
-              order: jest.fn().mockReturnValue({
-                paginate: paginateMock,
-              }),
+              order: jest.fn().mockReturnValue(history),
             }),
           },
     );
-    return paginateMock;
+    return history.paginate;
   }
+
+  it("finds saved Agent context behind many failed continuations including the private takeover note", async () => {
+    setupPaginatedMessages(buriedHistory());
+    const { getMessagesPageForBackend } = await import("../messages");
+    const { page } = await getMessagesPageForBackend.handler(mockCtx, {
+      serviceKey: SERVICE_KEY,
+      userId: USER_ID,
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 24, cursor: null },
+    });
+    expect(page.map((row: any) => row.id)).toEqual([
+      "takeover",
+      "answer",
+      "question",
+    ]);
+  });
+
+  it("retains a tighter scan limit and allows a following page when all rows read are hidden", async () => {
+    setupPaginatedMessages([
+      makeMessage({ id: "restart", is_hidden: true }),
+      makeMessage({ id: "saved" }),
+    ]);
+    const { getMessagesPageForBackend } = await import("../messages");
+    const result = await getMessagesPageForBackend.handler(mockCtx, {
+      serviceKey: SERVICE_KEY,
+      userId: USER_ID,
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 24, cursor: null, maximumRowsRead: 1 },
+    });
+    expect(result.page).toEqual([]);
+    expect(result.isDone).toBe(false);
+  });
 
   it("rehydrates takeover context for a new Agent run while excluding auto-continue signals", async () => {
     setupPaginatedMessages([
@@ -1587,6 +1784,7 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
       numItems: 10,
       cursor: null,
       maximumBytesRead: 4 * 1024 * 1024,
+      maximumRowsRead: 2048,
     });
   });
 

@@ -4,6 +4,10 @@
  */
 export const BROWSER_SESSION_ROOT_REMOVED = "hackerai-browser-root-removed-v1";
 
+/** A page result nobody may read, because its secrets could not be listed. */
+export const BROWSER_STATE_UNCHECKED =
+  "The result was withheld because the cookies and storage of the site could not be checked. The action may have run. Take a new snapshot, or close the session.";
+
 // Runs inside the cloud sandbox. No authentication data or encryption keys are
 // embedded in this program, its arguments, or its output.
 export const BROWSER_SESSION_PROGRAM = String.raw`
@@ -109,12 +113,39 @@ def cli(name, *args, timeout=30, capture=False):
     for key in ('AGENT_BROWSER_SESSION', 'AGENT_BROWSER_SESSION_NAME', 'AGENT_BROWSER_PROFILE',
                 'AGENT_BROWSER_STATE', 'AGENT_BROWSER_RESTORE', 'AGENT_BROWSER_NAMESPACE',
                 'AGENT_BROWSER_CDP', 'AGENT_BROWSER_AUTO_CONNECT', 'AGENT_BROWSER_PROVIDER',
-                'HACKERAI_SAVED_LOGIN_STATE'):
+                'HACKERAI_SAVED_LOGIN_STATE', 'HACKERAI_BROWSER_BROKER_ACTION',
+                'HACKERAI_BROWSER_ALLOWED_ORIGINS'):
         env.pop(key, None)
-    return subprocess.run([real_cli(), '--session', name, *args], env=env,
-                          stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                          timeout=timeout, check=True)
+    # Form values beginning with '-' are literal data. Batch reads a single
+    # typed command from stdin, outside the CLI's global flag parser.
+    literal = action == 'broker-action' and args[0] in ('fill','type','select') and args[2].startswith('-')
+    command = ['batch','--bail'] if literal else args
+    data = json.dumps([args]).encode() if literal else None
+    try:
+        return subprocess.run([real_cli(), '--session', name, *command], env=env,
+                              stdin=None if literal else subprocess.DEVNULL, input=data,
+                              stderr=subprocess.PIPE if action == 'broker-action' else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                              timeout=timeout, check=True)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        if action != 'broker-action':
+            raise
+        # Never return the command, selector, page text or raw stderr.
+        reason = (error.stderr or b'')[:4096].lower()
+        if isinstance(error, subprocess.TimeoutExpired) or b'timeout' in reason or b'timed out' in reason:
+            message = 'Browser action timed out.'
+        elif b'not found' in reason or b'no element' in reason:
+            message = 'Element not found. Take a new snapshot.'
+        elif b'strict mode' in reason or b'multiple elements' in reason:
+            message = 'Multiple elements matched. Use a more specific target.'
+        elif b'not visible' in reason or b'not interactable' in reason or b'disabled' in reason:
+            message = 'The target is not currently interactive.'
+        elif b'net::err_' in reason:
+            message = 'Page request failed. Check connectivity and the site address.'
+        else:
+            message = 'Browser command failed (exit %d).' % error.returncode
+        print(json.dumps({'ok':False,'error':message}))
+        sys.exit(0)
 
 def protect(name):
     """Mark a session as holding a saved login; the gate wrapper reads this."""
@@ -127,6 +158,228 @@ def protect(name):
     with os.fdopen(fd, 'w') as output:
         output.write('\n'.join(sorted(names)) + '\n')
     os.replace(str(temporary), str(path))
+
+def set_active_session(name):
+    temporary = root / ('.active-session-' + os.urandom(12).hex())
+    fd = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as output:
+            output.write(name)
+        os.replace(str(temporary), str(root / 'active-session'))
+    except BaseException:
+        try: os.unlink(str(temporary))
+        except OSError: pass
+        raise
+
+def origin_of(raw_url):
+    if not isinstance(raw_url, str) or not raw_url or any(ord(c) < 33 or ord(c) == 127 or c.isspace() for c in raw_url):
+        return None
+    parts = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(raw_url)
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname.lower()
+    if ':' in host and not host.startswith('['):
+        host = '[' + host + ']'
+    default_port = 80 if scheme == 'http' else 443
+    return f'{scheme}://{host}' if port is None or port == default_port else f'{scheme}://{host}:{port}'
+def page_location(url):
+    origin = origin_of(url)
+    if not origin:
+        return 'about:blank'
+    path = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(url).path
+    return origin + (path or '/')
+
+def hold_gate():
+    # One action per process. Keep the descriptor open through the last URL
+    # check, so a pause cannot transfer control while the broker is running.
+    fd = os.open(str(root / 'gate.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    if (root / 'paused').exists():
+        if action != 'broker-action':
+            sys.exit(75)
+        print(json.dumps({'ok': False, 'error': 'Browser control is paused.'}))
+        sys.exit(0)
+    # A protected load or login check must not replace the human's page
+    # while the broker is waiting for its first snapshot.
+    if action != 'broker-action' and (root / 'verify-required').exists():
+        sys.exit(75)
+    return fd
+
+def current_url(name):
+    return cli(name, 'get', 'url', capture=True, timeout=15).stdout.decode('utf-8', 'replace').strip()
+
+def browser_state(name, origins):
+    """Every cookie of the browser, HttpOnly included, and the localStorage and
+    sessionStorage of the allowed origins on its pages, in the shape of a saved
+    state. The daemon's own export opens a tab to read each embedded site, which
+    hides the page and closes its menus, so ask Chromium directly instead.
+    Returns the whole state each time: a list of what was already sent would
+    lose a value for good whenever the worker misses one reply."""
+    url = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(
+        cli(name, 'get', 'cdp-url', capture=True, timeout=10).stdout.decode().strip())
+    if url.scheme != 'ws' or url.hostname not in ('127.0.0.1', 'localhost'):
+        raise RuntimeError('Unexpected browser endpoint')
+    budget, deadline, last = [4194304], time.monotonic() + 10, [0]
+    with socket.create_connection(('127.0.0.1', url.port), timeout=5) as connection, connection.makefile('rb') as reader:
+        def read(size):
+            budget[0] -= size
+            if budget[0] < 0 or time.monotonic() > deadline:
+                raise RuntimeError('Browser state is too large')
+            data = reader.read(size)
+            if len(data) != size:
+                raise RuntimeError('Browser connection closed')
+            return data
+        def call(method, params={}, session=None):
+            last[0] += 1
+            message = {'id': last[0], 'method': method, 'params': params}
+            if session: message['sessionId'] = session
+            body = json.dumps(message).encode()
+            # Clients must mask their frames; an all-zero mask changes no byte.
+            connection.sendall(b'\x81\xfe' + len(body).to_bytes(2, 'big') + bytes(4) + body)
+            while True:
+                data, final = b'', False
+                while not final:
+                    head = read(2)
+                    size = head[1] & 127
+                    if size > 125: size = int.from_bytes(read(2 if size == 126 else 8), 'big')
+                    final = bool(head[0] & 128)
+                    data += read(size)
+                    if head[0] & 15 > 2: data, final = b'{}', True
+                reply = json.loads(data)
+                if reply.get('id') == last[0]:
+                    if 'error' in reply: raise LookupError(reply['error'].get('message'))
+                    return reply['result']
+        connection.sendall(('GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+            'Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n' % (url.path, url.port,
+            __import__('base64').b64encode(os.urandom(16)).decode())).encode())
+        if b' 101 ' not in reader.readline(1024):
+            raise RuntimeError('Browser connection refused')
+        while reader.readline(4096).strip(): pass
+        storage = []
+        for target in call('Target.getTargets')['targetInfos']:
+            if target['type'] not in ('page', 'iframe'): continue
+            try:
+                session = call('Target.attachToTarget', {'targetId': target['targetId'], 'flatten': True})['sessionId']
+                pending, found = [call('Page.getFrameTree', session=session)['frameTree']], set()
+            except LookupError:
+                # An advert that is gone or unreadable must not hide the page.
+                if origin_of(target['url']) in origins: raise
+                continue
+            while pending:
+                tree = pending.pop()
+                pending += tree.get('childFrames', [])
+                if tree['frame']['securityOrigin'] not in origins: continue
+                try:
+                    call('Storage.getStorageKeyForFrame', {'frameId': tree['frame']['id']}, session)
+                except LookupError as error:
+                    # A sandboxed frame shows its site's origin but has no storage.
+                    if 'opaque origin' in str(error): continue
+                found.add(tree['frame']['securityOrigin'])
+            for origin in sorted(found):
+                entry = {'origin': origin}
+                for key, local in (('localStorage', True), ('sessionStorage', False)):
+                    entry[key] = [{'name': k, 'value': v} for k, v in call('DOMStorage.getDOMStorageItems',
+                        {'storageId': {'securityOrigin': origin, 'isLocalStorage': local}}, session)['entries']]
+                storage.append(entry)
+        return {'cookies': call('Storage.getCookies')['cookies'], 'origins': storage}
+
+def daemon_generation(name):
+    sock = (root / 'sockets' / (name + '.sock')).lstat()
+    return f'{sock.st_dev}:{sock.st_ino}:{sock.st_ctime_ns}'
+
+def navigation_policy(name, origins, resumed_daemon=None):
+    # The CLI's domain filter cannot distinguish schemes or ports. Install
+    # Chromium document rules before the first navigation. They also cover
+    # redirect hops, page-initiated navigations and the time between calls.
+    import hashlib, re
+    if not isinstance(origins, list) or not origins or any(not o or origin_of(o) != o for o in origins):
+        raise RuntimeError('Invalid protected origins')
+    allowed = sorted(set(origins))
+    digest = hashlib.sha256(json.dumps(allowed).encode()).hexdigest()
+    ext = root / ('navigation-' + digest)
+    if not ext.exists():
+        manifest = {
+            'manifest_version': 3, 'name': 'Navigation policy', 'version': '1',
+            'permissions': ['declarativeNetRequest'], 'host_permissions': ['<all_urls>'],
+            'declarative_net_request': {'rule_resources': [
+                {'id': 'navigation', 'enabled': True, 'path': 'rules.json'}]},
+            'web_accessible_resources': [
+                {'resources': ['refused.html'], 'matches': ['<all_urls>']}],
+        }
+        documents = {'resourceTypes': ['main_frame']}
+        rules = [{
+            'id': 1, 'priority': 1, 'condition': documents,
+            'action': {'type': 'redirect', 'redirect': {'extensionPath': '/refused.html'}},
+        }]
+        for i, origin in enumerate(allowed):
+            rules.append({'id': i + 2, 'priority': 2, 'action': {'type': 'allow'},
+                          'condition': dict(documents, regexFilter='^' + re.escape(origin) + '/')})
+        # gate.lock serializes writers. Publish the entire policy in one rename.
+        stage = pathlib.Path(__import__('tempfile').mkdtemp(prefix='.navigation-',dir=root))
+        try:
+            (stage / 'rules.json').write_text(json.dumps(rules))
+            (stage / 'refused.html').write_text('<title>Navigation blocked</title>')
+            (stage / 'ready.html').write_text('<script src="ready.js"></script>')
+            (stage / 'ready.js').write_text(
+                "chrome.declarativeNetRequest.getEnabledRulesets().then(ids => {"
+                "if (ids.includes('navigation')) document.title = 'Policy ready'; });")
+            (stage / 'manifest.json').write_text(json.dumps(manifest))
+            stage.rename(ext)
+        finally:
+            shutil.rmtree(stage,ignore_errors=True)
+    os.environ['AGENT_BROWSER_EXTENSIONS'] = str(ext)
+    # The pinned CLI otherwise forces headed mode for extensions.
+    os.environ['AGENT_BROWSER_ARGS'] = os.environ.get('AGENT_BROWSER_ARGS', '') + ',--headless=new'
+    os.environ['AGENT_BROWSER_NO_XVFB'] = '1'
+    # A failed startup may leave a nonblank error page. Only reuse a verified
+    # policy in the same live daemon, even when reusing the same session name.
+    def generation():
+        return f'{digest}:{daemon_generation(name)}'
+    ready = root / ('navigation-active-' + hashlib.sha256(name.encode()).hexdigest())
+    if resumed_daemon is not None:
+        # Never bootstrap a new browser or navigate away from the resumed page.
+        if ready.read_text() != f'{digest}:{resumed_daemon}':
+            raise RuntimeError('Browser session changed during handoff')
+        return allowed
+    def policy_ready():
+        if not ready.exists():
+            return False
+        try:
+            if ready.read_text() != generation():
+                return False
+        except OSError:
+            return False
+        return current_url(name) != 'about:blank'
+    if not policy_ready():
+        ready.unlink(missing_ok=True)
+        # Chromium derives the ID of an unpacked extension from its path.
+        digits = hashlib.sha256(str(ext).encode()).hexdigest()[:32]
+        extension_id = ''.join(chr(97 + int(d, 16)) for d in digits)
+        document = 'chrome-extension://' + extension_id + '/ready.html'
+        # On cold start Chromium can open the URL before registering the
+        # extension or finishing async ruleset activation. Retry only its local
+        # document, never a site request, and fail closed if it never settles.
+        last_error = 'Navigation policy unavailable'
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.2)
+            cli(name, 'open', document, timeout=45)
+            if current_url(name) != document:
+                last_error = 'Unexpected policy document'
+                continue
+            if cli(name, 'get', 'title', capture=True, timeout=15).stdout.strip() == b'Policy ready':
+                break
+            last_error = 'Navigation policy unavailable'
+        else:
+            raise RuntimeError(last_error)
+        cli(name, 'open', 'about:blank', timeout=15)
+        ready.write_text(generation())
+    return allowed
 
 def transfer_directory():
     """A fresh private directory for one state file; the caller removes it in finally.
@@ -144,7 +397,7 @@ if action == 'prepare':
     (root / 'state').mkdir(mode=0o700)
     (root / 'config.json').write_text('{}')
     write_cli_at_prepare_receipt([1, 2])  # Version1, not checked; never a daemon version.
-    if len(sys.argv) > 5 and sys.argv[5] == 'gate':
+    if sys.argv[-1] == 'gate':
         real = shutil.which('agent-browser')
         if not real:
             raise RuntimeError('agent-browser unavailable')
@@ -192,7 +445,7 @@ if protected.exists() and name in protected.read_text().split('\\n'):
     # passed through. Anything not listed (a future command, flag or variable
     # included) is refused or dropped.
     def refuse():
-        print('This browser session holds a saved login, so this command was not executed. Only page commands run in it: open, snapshot, click, fill, type, press, get text, screenshot and similar, with their basic flags. Commands and options that read cookies, storage or saved state, run scripts, record network data, or change or attach the browser are refused.', file=sys.stderr)
+        print('This browser session holds a saved login, so this command was not executed. Only page commands run in it: open, snapshot, click, fill, type, press, get text and similar, with their basic flags. Page images are refused because a saved value cannot be masked in them: use snapshot or get text. Commands and options that read cookies, storage or saved state, run scripts, record network data, or change or attach the browser are refused.', file=sys.stderr)
         sys.exit(75)
     def before_path(value):
         for stop in '/?#':
@@ -246,8 +499,6 @@ if protected.exists() and name in protected.read_text().split('\\n'):
         'scrollintoview': no_flags, 'scrollinto': no_flags,
         'wait': {'--timeout': True, '-u': True, '--url': True, '-l': True, '--load': True,
                  '-t': True, '--text': True},
-        'screenshot': {'-f': False, '--full': False, '--if-changed': False, '--threshold': True},
-        'pdf': no_flags,
         'snapshot': {'-i': False, '--interactive': False, '-c': False, '--compact': False,
                      '-C': False, '-u': False, '-d': True, '--depth': True, '-s': True,
                      '--selector': True, '--delta': False, '--full': False},
@@ -579,13 +830,17 @@ def record_wrapper(phase, status=None, executed=False, close_code=None):
         # Latest-command receipt only, appended last and omitted at the same cap.
         if result is not None and len(json.dumps(dict(latest, lr=result))) <= 512:
             latest = dict(latest, lr=result)
-        # e1: STARTED only, for the exact normalized plain eval with one script argument
-        # that is not option-shaped; any other prefix, option or argv shape is omitted.
-        # A declaration, never the argument, execution or a cause. Appended last and
-        # omitted rather than displacing any field at the same cap.
-        if (phase == 'started' and len(sys.argv) == 5 and sys.argv[1:4] == ['--session', name, 'eval'] and
-                sys.argv[4] and not sys.argv[4].startswith('-') and len(json.dumps(dict(latest, e1=1))) <= 512):
-            latest = dict(latest, e1=1)
+        # e1: exact normalized STARTED eval declaration only. Never read stdin or
+        # record the argument. Append last without displacing earlier receipt fields.
+        if phase == 'started' and len(sys.argv) == 5 and sys.argv[1:4] == ['--session', name, 'eval']:
+            if sys.argv[4] == '--stdin':
+                declaration = 2
+            elif sys.argv[4] and not sys.argv[4].startswith('-'):
+                declaration = 1
+            else:
+                declaration = None
+            if declaration is not None and len(json.dumps(dict(latest, e1=declaration))) <= 512:
+                latest = dict(latest, e1=declaration)
         # Keep wrapped open/close observations even after version/other commands.
         # These are observations, not proof that a browser is still running.
         write_receipt('wrapper-receipt.json', latest)
@@ -725,7 +980,8 @@ trap '_hackerai_browser_guard "$BASH_COMMAND"' DEBUG
                        stderr=subprocess.DEVNULL, timeout=10, check=True)
     try:
         # Survives worker termination; stops promptly after ordinary cleanup.
-        subprocess.Popen([sys.executable, '-c', sys.argv[4], 'expire', directory, sys.argv[3]],
+        # The prepare launcher keeps the source in argv[0] for the expiry worker.
+        subprocess.Popen([sys.executable, '-c', sys.argv[0], 'expire', directory, sys.argv[3]],
                          start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          close_fds=True)
@@ -733,7 +989,7 @@ trap '_hackerai_browser_guard "$BASH_COMMAND"' DEBUG
         shutil.rmtree(root)
         shutil.rmtree(shim_root, ignore_errors=True)
         raise
-    if len(sys.argv) > 5 and sys.argv[5] == 'gate':
+    if sys.argv[-1] == 'gate':
         print(os.environ.get('PATH', ''))
 elif action == 'expire':
     deadline = float(sys.argv[3])
@@ -786,7 +1042,7 @@ elif action in ('pause', 'resume'):
             (root / 'paused').touch(mode=0o600)
         else:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            (root / 'verify-required').touch(mode=0o600)
+            (root / 'verify-required').write_text('')
             (root / 'paused').unlink(missing_ok=True)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -872,6 +1128,10 @@ elif action == 'load-login':
     # environment and exists on disk only for the load call.
     validate()
     name = session_name(sys.argv[3])
+    policy = os.environ.get('HACKERAI_BROWSER_ALLOWED_ORIGINS')
+    if policy is not None:
+        gate = hold_gate()
+        navigation_policy(name, json.loads(policy))
     sealed = __import__('base64').b64decode(os.environ['HACKERAI_SAVED_LOGIN_STATE'], validate=True)
     protect(name)
     directory = transfer_directory()
@@ -881,6 +1141,8 @@ elif action == 'load-login':
         with os.fdopen(fd, 'wb') as output:
             output.write(sealed)
         cli(name, 'state', 'load', str(path))
+        if policy is not None:
+            set_active_session(name)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 elif action == 'check-login':
@@ -891,18 +1153,38 @@ elif action == 'check-login':
     url, marker = sys.argv[4], (sys.argv[5] if len(sys.argv) > 5 else '')
     parse = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit
     landed, found = None, None
+    policy = os.environ.get('HACKERAI_BROWSER_ALLOWED_ORIGINS')
+    def require_allowed(value):
+        if policy is not None and origin_of(value) not in allowed:
+            print(json.dumps({'blocked': True, 'url': None, 'marker': False}))
+            sys.exit(0)
     try:
-        cli(name, 'open', url)
+        if policy is not None:
+            gate = hold_gate()
+            allowed = navigation_policy(name, json.loads(policy))
+            require_allowed(url)
+        try:
+            cli(name, 'open', url)
+        except subprocess.CalledProcessError:
+            if policy is not None:
+                # Offline Chrome error pages indicate a transport failure.
+                # A refusal document still indicates a blocked navigation.
+                failed_url = current_url(name)
+                if origin_of(failed_url) or failed_url.startswith('chrome-extension://'):
+                    require_allowed(failed_url)
+            raise
         deadline = time.monotonic() + 5
         while True:
-            before = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+            before = current_url(name)
+            require_allowed(before)
             parts = parse(before)
             candidate_url = parts.scheme + '://' + parts.netloc + parts.path
             if not marker:
                 landed = candidate_url
                 break
             text = cli(name, 'get', 'text', 'body', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
-            after = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+            after = current_url(name)
+            require_allowed(after)
             after_parts = parse(after)
             after_url = after_parts.scheme + '://' + after_parts.netloc + after_parts.path
             if after_url != candidate_url:
@@ -924,6 +1206,164 @@ elif action == 'check-login':
 elif action == 'close-login':
     validate()
     cli(session_name(sys.argv[3]), 'close', timeout=15)
+elif action == 'get-url':
+    validate()
+    name = session_name(sys.argv[3])
+    socket_path = root / 'sockets' / (name + '.sock')
+    try:
+        info = socket_path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+            sys.exit(3)
+    except FileNotFoundError:
+        sys.exit(3)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        try:
+            connection.connect(str(socket_path))
+            connection.sendall(b'{"id":"handoff-url","action":"url"}\n')
+            with connection.makefile('rb') as response:
+                line = response.readline(65537)
+        except OSError:
+            sys.exit(3)
+    parsed = json.loads(line) if line else {}
+    data = parsed.get('data') if isinstance(parsed, dict) else None
+    raw_url = data.get('url') if isinstance(data, dict) else (parsed.get('url') if isinstance(parsed, dict) else None)
+    origin = origin_of(raw_url) if isinstance(raw_url, str) else None
+    if not origin:
+        print(json.dumps({'url': None}))
+    else:
+        parts = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(raw_url)
+        print(json.dumps({'url': origin + (parts.path or '/')}))
+elif action == 'broker-action':
+    validate()
+    name = session_name(sys.argv[3])
+    spec = json.loads(os.environ['HACKERAI_BROWSER_BROKER_ACTION'])
+    op = spec.get('action')
+    if op == 'screenshot':
+        # Saved values are masked in text only, so no page image may leave.
+        print(json.dumps({'ok': False, 'error': 'Page images are not available in a protected browser session. Use snapshot or get_text.'}))
+        sys.exit(0)
+    gate = hold_gate()
+    # The CLI recognizes flags anywhere in argv, even in a selector or value.
+    # Only the broker may add flags. Reject ambiguous input before any CLI call.
+    # The type subcommand still interprets its own two options inside a batch.
+    form = op in ('fill', 'type', 'select')
+    args = [v for k,v in spec.items() if not (form and k == 'value')]
+    if (any(str(value).startswith('-') for value in (name, *args)) or
+            (op == 'type' and spec.get('value') in ('--clear', '--delay'))):
+        print(json.dumps({'ok': False, 'error': 'Browser arguments cannot start with a dash.'}))
+        sys.exit(0)
+    verify = root / 'verify-required'
+    active = root / 'active-session'
+    resuming = verify.exists()
+    recovery = op in ('back', 'open', 'close')
+    if resuming and (not active.is_file() or active.read_text().strip() != name or
+                     (op != 'snapshot' and not (recovery and verify.read_text() == 'blocked'))):
+        print(json.dumps({'ok': False, 'error': 'Take a fresh snapshot of the resumed browser session first.'}))
+        sys.exit(0)
+    try:
+        resumed_daemon = daemon_generation(name) if resuming else None
+        allowed_origins = navigation_policy(name, spec.get('allowedOrigins'), resumed_daemon)
+    except Exception:
+        print(json.dumps({'ok': False, 'error': 'Navigation policy unavailable.'}))
+        sys.exit(0)
+    protect(name)
+    set_active_session(name)
+    before_url = current_url(name)
+    def blocked_page(url):
+        # A blocked document has no admissible snapshot. Keep the guard and
+        # only authorize a recovery operation on this same verified daemon.
+        if resuming and op == 'snapshot' and daemon_generation(name) == resumed_daemon:
+            verify.write_text('blocked')
+        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': origin_of(url)}))
+        sys.exit(0)
+
+    safe_before = page_location(before_url) if origin_of(before_url) in allowed_origins else ''
+    if not recovery and not safe_before and before_url != 'about:blank':
+        blocked_page(before_url)
+    if op == 'open':
+        target = spec.get('url', '')
+        target_origin = origin_of(target)
+        if not target_origin or target_origin not in allowed_origins:
+            print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': target_origin, 'url': safe_before or 'about:blank'}))
+            sys.exit(0)
+        cli(name, 'open', target, timeout=45)
+        output = ''
+    elif op == 'close':
+        cli(name, 'close', timeout=15)
+        if resuming: verify.unlink()
+        print(json.dumps({'ok': True, 'closed': True}))
+        sys.exit(0)
+    elif op == 'snapshot':
+        argv = ['snapshot']
+        if spec.get('interactive', True): argv.append('-i')
+        if spec.get('compact'): argv.append('-c')
+        if spec.get('full'): argv.append('--full')
+        if isinstance(spec.get('depth'), int): argv.extend(['-d', str(spec['depth'])])
+        if isinstance(spec.get('selector'), str) and spec['selector']: argv.extend(['-s', spec['selector']])
+        output = cli(name, *argv, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
+    elif op in ('click', 'dblclick', 'hover', 'focus', 'check', 'uncheck'):
+        output = cli(name, op, str(spec['target']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
+    elif op in ('fill','type','select'):
+        argv = [op, str(spec['target']), str(spec['value'])]
+        if op == 'type' and spec.get('clear'): argv.append('--clear')
+        output = cli(name, *argv, capture=True, timeout=20).stdout.decode('utf-8', 'replace')
+    elif op == 'press':
+        output = cli(name, 'press', str(spec['key']), capture=True, timeout=15).stdout.decode('utf-8', 'replace')
+    elif op == 'scroll':
+        argv = ['scroll', str(spec.get('direction', 'down'))]
+        if isinstance(spec.get('amount'), int): argv.append(str(spec['amount']))
+        if isinstance(spec.get('selector'), str) and spec['selector']: argv.extend(['-s', spec['selector']])
+        output = cli(name, *argv, capture=True, timeout=15).stdout.decode('utf-8', 'replace')
+    elif op == 'wait':
+        argv = ['wait']
+        if isinstance(spec.get('timeoutMs'), int): argv.extend(['--timeout', str(spec['timeoutMs'])])
+        if isinstance(spec.get('text'), str) and spec['text']: argv.extend(['--text', spec['text']])
+        elif isinstance(spec.get('url'), str) and spec['url']: argv.extend(['--url', spec['url']])
+        elif isinstance(spec.get('load'), str) and spec['load']: argv.extend(['--load', spec['load']])
+        elif isinstance(spec.get('selector'), str) and spec['selector']: argv.append(spec['selector'])
+        output = cli(name, *argv, capture=True, timeout=35).stdout.decode('utf-8', 'replace')
+    elif op in ('back', 'forward', 'reload'):
+        # Navigation stdout may echo the full destination, including its query.
+        cli(name, op, timeout=30)
+        output = ''
+    elif op == 'get_text':
+        target = str(spec.get('target') or 'body')
+        output = cli(name, 'get', 'text', target, capture=True, timeout=15).stdout.decode('utf-8', 'replace')
+    elif op == 'get_url':
+        output = page_location(before_url)
+    elif op == 'get_title':
+        output = cli(name, 'get', 'title', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+    elif op == 'get_value':
+        output = cli(name, 'get', 'value', str(spec['target']), capture=True, timeout=10).stdout.decode('utf-8', 'replace')
+    else:
+        raise RuntimeError('Unsupported protected browser action')
+    after_url = current_url(name)
+    after_origin = origin_of(after_url)
+    if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
+        blocked_page(after_url)
+    # Read last, so whatever the action changed is already in the state. The
+    # worker masks these values in this same result before anyone sees it.
+    for attempt in range(3):
+        try:
+            state = browser_state(name, allowed_origins)
+            break
+        except Exception:
+            # A frame can navigate between two reads.
+            time.sleep(0.2)
+    else:
+        print(json.dumps({'ok': False, 'error': '${BROWSER_STATE_UNCHECKED}'}))
+        sys.exit(0)
+    if resuming:
+        if daemon_generation(name) != resumed_daemon:
+            print(json.dumps({'ok': False, 'error': 'Browser session changed during handoff.'}))
+            sys.exit(0)
+        if op == 'snapshot':
+            verify.unlink()
+        else:
+            # A recovery navigation succeeded. Inspect its new page before acting.
+            verify.write_text('')
+    print(json.dumps({'ok': True, 'url': page_location(after_url), 'output': output, 'state': state}))
 else:
     raise RuntimeError('Unknown browser session action')
 `;
@@ -939,7 +1379,11 @@ export function browserSessionCommand(
 ): string {
   const args = [BROWSER_SESSION_PROGRAM, action, directory];
   if (action === "prepare") {
-    args.push(String(expiresAt / 1000), BROWSER_SESSION_PROGRAM);
+    // Pass the source once and retain it for the watchdog on pre-3.10 Python.
+    args.unshift(
+      "import sys; sys.argv[0] = sys.argv.pop(1); exec(sys.argv[0])",
+    );
+    args.push(String(expiresAt / 1000));
     args.push(gate ? "gate" : "");
   }
   return `python3 -c ${args.map(quote).join(" ")}`;
@@ -951,7 +1395,8 @@ export function browserSessionCommand(
  * HACKERAI_SAVED_LOGIN_STATE environment variable.
  */
 export function savedLoginCommand(
-  action: "save-login" | "load-login" | "check-login" | "close-login",
+  action:
+    "save-login" | "load-login" | "check-login" | "close-login" | "get-url",
   directory: string,
   sessionName: string,
   check?: { url: string; marker?: string },
@@ -959,5 +1404,19 @@ export function savedLoginCommand(
   const args = [BROWSER_SESSION_PROGRAM, action, directory, sessionName];
   if (action === "check-login" && check)
     args.push(check.url, ...(check.marker ? [check.marker] : []));
+  return `python3 -c ${args.map(quote).join(" ")}`;
+}
+
+/** Worker-only broker command executed exclusively inside the isolated browser VM. */
+export function brokerBrowserCommand(
+  directory: string,
+  sessionName: string,
+): string {
+  const args = [
+    BROWSER_SESSION_PROGRAM,
+    "broker-action",
+    directory,
+    sessionName,
+  ];
   return `python3 -c ${args.map(quote).join(" ")}`;
 }

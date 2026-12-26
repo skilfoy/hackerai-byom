@@ -809,6 +809,48 @@ describe("PostHogProvider", () => {
       { feedback_create_auth_diagnostic_version: 1, ...mutationAuthFields },
     ],
     [
+      "agent_steer_create_auth_diagnostic",
+      { agent_steer_create_auth_diagnostic_version: 1, ...mutationAuthFields },
+    ],
+    [
+      "queued_message_steer_auth_diagnostic",
+      {
+        queued_message_steer_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+      },
+    ],
+    [
+      "queued_message_enqueue_auth_diagnostic",
+      {
+        queued_message_enqueue_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+      },
+    ],
+    [
+      "stream_cancel_with_snapshot_auth_diagnostic",
+      {
+        stream_cancel_with_snapshot_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
+    [
+      "stream_cancel_without_snapshot_auth_diagnostic",
+      {
+        stream_cancel_without_snapshot_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
+    [
+      "stream_stop_marker_auth_diagnostic",
+      {
+        stream_stop_marker_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
+    [
       "remote_control_get_token_auth_diagnostic",
       {
         remote_control_get_token_auth_diagnostic_version: 1,
@@ -828,6 +870,23 @@ describe("PostHogProvider", () => {
         chat_persistence_check_rejected_version: 1,
         caller: "retry",
         convex_request_id: "0123456789abcdef",
+      },
+    ],
+    [
+      "chat_share_rejected",
+      {
+        chat_share_rejected_version: 1,
+        caller: "manual_retry",
+        convex_request_id: "0123456789abcdef",
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
+    [
+      "chat_share_fork_rejected",
+      {
+        chat_share_fork_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+        hackerai_frontend_build_commit: "a".repeat(40),
       },
     ],
   ])("exports only the committed owner's strict %s", async (event, fields) => {
@@ -879,6 +938,10 @@ describe("PostHogProvider", () => {
     expect(JSON.stringify(sanitized)).not.toContain("private");
     expect(
       beforeSend(enriched({ ...retained, distinct_id: "user-other" })),
+    ).toBeNull();
+    // A malformed diagnostic is dropped whole, never passed through.
+    expect(
+      beforeSend(enriched({ ...retained, [`${event}_version`]: 2 })),
     ).toBeNull();
     view.unmount();
   });

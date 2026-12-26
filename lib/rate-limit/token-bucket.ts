@@ -5,7 +5,8 @@ import {
   INFERENCE_CYBER_PRICING,
 } from "@/lib/ai/inference";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
   DEEPSEEK_1214_SLUG,
@@ -166,7 +167,8 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   default: DEFAULT_PRICING,
   // Canonical billing rate card for multi-provider DeepSeek V4.1 Flash routes;
   // observed COGS measurement still records actual provider invoices separately.
-  [DEEPSEEK_1017_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_PRICING,
+  [DEEPSEEK_FLASH_LATEST_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_PRICING,
+  [DEEPSEEK_FLASH_LEGACY_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1214_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
@@ -546,6 +548,23 @@ const deleteRedisKeys = async (
 // =============================================================================
 
 /**
+ * Cache hits are unknown at admission. Reserve the highest input rate for
+ * the whole estimate, then release any savings when provider usage settles.
+ */
+export const calculatePreflightInputCost = (
+  tokens: number,
+  modelName?: string,
+): number => {
+  if (tokens <= 0) return 0;
+  const pricing = getModelPricing(modelName, tokens);
+  const rate = Math.max(pricing.input, pricing.cacheWrite, pricing.cacheRead);
+  const cost = (tokens * rate) / 1_000_000;
+  // The settlement converter maps non-finite costs to zero. Admission must fail closed.
+  if (!Number.isFinite(cost)) throw new Error("Invalid paid usage estimate");
+  return billableCostDollarsToPoints(cost);
+};
+
+/**
  * Calculate point cost for tokens.
  * @param tokens - Number of tokens
  * @param type - "input" or "output"
@@ -718,6 +737,8 @@ local targetRemaining = math.max(0, targetAllocation - consumed)
 local targetOffset = math.max(0, consumed - (targetAllocation - targetRemaining))
 local pointsRemoved = math.max(0, currentTokens - targetRemaining)
 
+-- A refund during a payment hold must not exceed the lowered allocation.
+redis.call("HDEL", key, "preHoldAllocation")
 if targetRefilledAt >= 0 then
   redis.call(
     "HSET",
@@ -786,12 +807,18 @@ end
 allocation = math.max(0, math.min(tierMax, allocation))
 local remaining = math.max(0, math.min(allocation, currentTokens))
 local cycleStartedAt = tonumber(redis.call("HGET", bucketKey, "cycleStartedAt")) or nowMs
+-- Refunds of usage from the already-paid cycle can still return its points up
+-- to this allocation. Another failed invoice must not lower it to the held balance.
+local preHoldAllocation = existingTransitionType == "payment_failed"
+  and tonumber(redis.call("HGET", bucketKey, "preHoldAllocation"))
+  or allocation
 
 redis.call(
   "HSET",
   bucketKey,
   "tokens", remaining,
   "cycleAllocation", remaining,
+  "preHoldAllocation", preHoldAllocation,
   "cycleTierMax", tierMax,
   "cycleStartedAt", cycleStartedAt,
   "refilledAt", nowMs,
@@ -1052,6 +1079,74 @@ const createRateLimiter = (
   };
 };
 
+const getContinueWithCreditsHint = (subscription: SubscriptionTier): string => {
+  if (subscription === "team")
+    return "Ask your team admin to add team extra usage credits to keep going now.";
+  const upgradeHint =
+    subscription === "pro"
+      ? " or upgrade to Pro+ or Ultra for higher limits"
+      : subscription === "pro-plus"
+        ? " or upgrade to Ultra for higher limits"
+        : "";
+  return `To keep going now, add extra usage credits in Settings${upgradeHint}.`;
+};
+
+const getPaidLimitMetadata = (
+  subscription: SubscriptionTier,
+  extraUsageConfig: ExtraUsageConfig | undefined,
+  reset: number,
+  capReason: LimitCapReason,
+  extra: Record<string, unknown> = {},
+) => ({
+  resetTimestamp: reset,
+  subscription,
+  capReason,
+  extraUsageEnabled: extraUsageConfig?.enabled ?? false,
+  extraUsageHasBalance: extraUsageConfig?.hasBalance ?? false,
+  extraUsageAutoReloadEnabled: extraUsageConfig?.autoReloadEnabled ?? false,
+  ...(extraUsageConfig?.balanceDollars !== undefined && {
+    extraUsageBalanceDollars: extraUsageConfig.balanceDollars,
+  }),
+  ...(extraUsageConfig?.monthlyCapDollars !== undefined && {
+    extraUsageMonthlyCapDollars: extraUsageConfig.monthlyCapDollars,
+  }),
+  ...(extraUsageConfig?.monthlySpentDollars !== undefined && {
+    extraUsageMonthlySpentDollars: extraUsageConfig.monthlySpentDollars,
+  }),
+  ...(extraUsageConfig?.monthlyRemainingDollars !== undefined && {
+    extraUsageMonthlyRemainingDollars: extraUsageConfig.monthlyRemainingDollars,
+  }),
+  ...getLimitPressureContext({ subscription, capReason }),
+  ...extra,
+});
+
+const createMonthlyLimitError = (
+  subscription: SubscriptionTier,
+  extraUsageConfig: ExtraUsageConfig | undefined,
+  reset: number,
+  extra?: Record<string, unknown>,
+) =>
+  new ChatSDKError(
+    "rate_limit:chat",
+    `You've hit your monthly usage limit.\n\nYour limit resets ${formatTimeRemaining(new Date(reset))}. ${getContinueWithCreditsHint(subscription)}`,
+    getPaidLimitMetadata(
+      subscription,
+      extraUsageConfig,
+      reset,
+      "monthly_exhausted",
+      extra,
+    ),
+  );
+
+/** Whether admission tries to charge Extra Usage for what the plan can't cover. */
+const wouldChargeExtraUsage = (
+  extraUsageConfig: ExtraUsageConfig | undefined,
+): boolean =>
+  Boolean(
+    extraUsageConfig?.enabled &&
+    (extraUsageConfig.hasBalance || extraUsageConfig.autoReloadEnabled),
+  );
+
 /**
  * Check rate limit using token bucket and deduct estimated input cost upfront.
  * Used for all paid users (Pro, Pro+, Ultra, Team) in both agent and ask modes.
@@ -1108,22 +1203,12 @@ export const checkTokenBucketLimit = async (
       );
     }
 
-    const estimatedCost = calculateTokenCost(
+    const estimatedCost = calculatePreflightInputCost(
       estimatedInputTokens,
-      "input",
       modelName,
     );
 
-    const upgradeHint =
-      subscription === "pro"
-        ? " or upgrade to Pro+ or Ultra for higher limits"
-        : subscription === "pro-plus"
-          ? " or upgrade to Ultra for higher limits"
-          : "";
-    const continueWithCreditsHint =
-      subscription === "team"
-        ? "Ask your team admin to add team extra usage credits to keep going now."
-        : `To keep going now, add extra usage credits in Settings${upgradeHint}.`;
+    const continueWithCreditsHint = getContinueWithCreditsHint(subscription);
     const emptyCreditsHint =
       subscription === "team"
         ? "your team's extra usage balance is empty"
@@ -1131,43 +1216,24 @@ export const checkTokenBucketLimit = async (
     const limitMetadata = (
       reset: number,
       capReason: LimitCapReason,
-      extra: Record<string, unknown> = {},
-    ) => ({
-      resetTimestamp: reset,
-      subscription,
-      capReason,
-      extraUsageEnabled: extraUsageConfig?.enabled ?? false,
-      extraUsageHasBalance: extraUsageConfig?.hasBalance ?? false,
-      extraUsageAutoReloadEnabled: extraUsageConfig?.autoReloadEnabled ?? false,
-      ...(extraUsageConfig?.balanceDollars !== undefined && {
-        extraUsageBalanceDollars: extraUsageConfig.balanceDollars,
-      }),
-      ...(extraUsageConfig?.monthlyCapDollars !== undefined && {
-        extraUsageMonthlyCapDollars: extraUsageConfig.monthlyCapDollars,
-      }),
-      ...(extraUsageConfig?.monthlySpentDollars !== undefined && {
-        extraUsageMonthlySpentDollars: extraUsageConfig.monthlySpentDollars,
-      }),
-      ...(extraUsageConfig?.monthlyRemainingDollars !== undefined && {
-        extraUsageMonthlyRemainingDollars:
-          extraUsageConfig.monthlyRemainingDollars,
-      }),
-      ...getLimitPressureContext({ subscription, capReason }),
-      ...extra,
-    });
-
-    const monthlyLimitError = (reset: number) => {
-      const resetTime = formatTimeRemaining(new Date(reset));
-      return new ChatSDKError(
-        "rate_limit:chat",
-        `You've hit your monthly usage limit.\n\nYour limit resets ${resetTime}. ${continueWithCreditsHint}`,
-        limitMetadata(reset, "monthly_exhausted", {
-          ...(admissionOperationId && {
-            extraUsageAdmissionOperationId: admissionOperationId,
-          }),
-        }),
+      extra?: Record<string, unknown>,
+    ) =>
+      getPaidLimitMetadata(
+        subscription,
+        extraUsageConfig,
+        reset,
+        capReason,
+        extra,
       );
-    };
+    const monthlyLimitError = (reset: number) =>
+      createMonthlyLimitError(
+        subscription,
+        extraUsageConfig,
+        reset,
+        admissionOperationId
+          ? { extraUsageAdmissionOperationId: admissionOperationId }
+          : undefined,
+      );
 
     let effectiveMonthlyLimit = monthlyLimit;
 
@@ -1242,10 +1308,7 @@ export const checkTokenBucketLimit = async (
 
     // If we're over limit, try extra usage (prepaid balance)
     if (extraUsageShortfall > 0) {
-      if (
-        extraUsageConfig?.enabled &&
-        (extraUsageConfig.hasBalance || extraUsageConfig.autoReloadEnabled)
-      ) {
+      if (wouldChargeExtraUsage(extraUsageConfig)) {
         // Team users draw from the org's shared pool with per-member caps;
         // everyone else hits their personal balance.
         const isTeamPool = subscription === "team" && !!organizationId;
@@ -1405,13 +1468,7 @@ export const checkTokenBucketLimit = async (
       }
 
       // No extra usage enabled - throw standard rate limit error
-      const resetTime = formatTimeRemaining(new Date(monthlyCheck.reset));
-      const msg = `You've hit your monthly usage limit.\n\nYour limit resets ${resetTime}. ${continueWithCreditsHint}`;
-      throw new ChatSDKError(
-        "rate_limit:chat",
-        msg,
-        limitMetadata(monthlyCheck.reset, "monthly_exhausted"),
-      );
+      throw monthlyLimitError(monthlyCheck.reset);
     }
 
     // Step 3: Have capacity, deduct from monthly bucket
@@ -1442,6 +1499,36 @@ export const checkTokenBucketLimit = async (
         : undefined,
     );
   }
+};
+
+/**
+ * The refusal `checkTokenBucketLimit` is certain to give any request on an
+ * empty plan, found without debiting anything. Undefined whenever the answer
+ * depends on more than the plan: any allowance is left, or Extra Usage would be
+ * tried first and can succeed or fail for its own reasons.
+ */
+export const findExhaustedPlanError = async (
+  userId: string,
+  subscription: SubscriptionTier,
+  extraUsageConfig?: ExtraUsageConfig,
+  organizationId?: string,
+): Promise<ChatSDKError | undefined> => {
+  if (wouldChargeExtraUsage(extraUsageConfig)) return undefined;
+  const plan = await checkTokenBucketLimit(
+    userId,
+    subscription,
+    0,
+    extraUsageConfig,
+    undefined,
+    organizationId,
+  );
+  return plan.remaining > 0
+    ? undefined
+    : createMonthlyLimitError(
+        subscription,
+        extraUsageConfig,
+        plan.resetTime.getTime(),
+      );
 };
 
 /**
@@ -1568,9 +1655,8 @@ export const deductUsage = async (
     if (monthlyLimit === 0) return emptyUsageDeductionResult();
 
     // Calculate estimated input cost (already deducted upfront)
-    const estimatedInputCost = calculateTokenCost(
+    const estimatedInputCost = calculatePreflightInputCost(
       estimatedInputTokens,
-      "input",
       modelName,
     );
     const initialIncludedPoints = nonNegativePoints(
@@ -1786,15 +1872,26 @@ local currentTokens = tonumber(redis.call("HGET", bucketKey, "tokens") or "0")
 if not ARGV[4] or redis.call("HGET", bucketKey, "debitCycleId") ~= ARGV[4] then
   return {2, currentTokens}
 end
-if redis.call("HEXISTS", bucketKey, refundField) == 1 then
-  return {0, currentTokens}
+local previouslyRestored = redis.call("HGET", bucketKey, refundField)
+if previouslyRestored then
+  return {0, currentTokens, tonumber(previouslyRestored)}
 end
 
 local cycleAllocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
 local refundCap = cycleAllocation or defaultLimit
+-- A payment hold lowers the allocation to the remaining balance. The debit
+-- still belongs to the paid cycle, so its refund may raise that held balance.
+if redis.call("HGET", bucketKey, "billingTransitionType") == "payment_failed" then
+  local preHoldAllocation = tonumber(redis.call("HGET", bucketKey, "preHoldAllocation"))
+  refundCap = math.max(refundCap, preHoldAllocation or 0)
+end
 local nextTokens = math.min(currentTokens + pointsToRefund, refundCap)
-redis.call("HSET", bucketKey, "tokens", nextTokens, refundField, pointsToRefund)
-return {1, nextTokens}
+local restored = math.max(0, nextTokens - currentTokens)
+redis.call("HSET", bucketKey, "tokens", nextTokens, refundField, restored)
+if cycleAllocation and nextTokens > cycleAllocation then
+  redis.call("HSET", bucketKey, "cycleAllocation", nextTokens)
+end
+return {1, nextTokens, restored}
 `;
 
 const refundBucketTokens = async (
@@ -1815,12 +1912,15 @@ const refundBucketTokens = async (
   const monthlyKey = getMonthlyBucketKey(userId, subscription);
 
   try {
-    const [outcome] = await redis.eval<(string | number)[], [number, number]>(
+    const [outcome, , restored] = await redis.eval<
+      (string | number)[],
+      [number, number, number?]
+    >(
       REFUND_BUCKET_TOKENS_SCRIPT,
       [monthlyKey],
       [`usage-refund:${refundId}`, refundable, monthlyLimit, debit.cycleId],
     );
-    return outcome === 2 ? 0 : refundable;
+    return outcome === 2 ? 0 : (restored ?? 0);
   } catch (error) {
     console.error("Failed to refund bucket tokens:", error);
     return null;

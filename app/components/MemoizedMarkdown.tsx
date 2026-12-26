@@ -16,6 +16,7 @@ import {
   remarkBareUrlSuffixes,
 } from "@/lib/chat/markdown-autolinks";
 import { rehypeMarkdownDirection } from "@/lib/chat/markdown-direction";
+import { rehypeIpv6LinkHosts } from "@/lib/chat/markdown-ipv6-links";
 import { isInAppHref } from "@/lib/chat/in-app-links";
 import {
   SANDBOX_ATTACHMENT_HREF_PREFIX,
@@ -49,6 +50,9 @@ function decodeLocalPath(href: string): string {
   }
 }
 
+// A raw `#L12` or `#L3-L9` points at lines; an escaped `%23` is part of a name.
+const LINE_ANCHOR = /#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
+
 interface MemoizedMarkdownProps {
   content: string;
   isAnimating?: boolean;
@@ -78,7 +82,7 @@ const MarkdownLink: NonNullable<Components["a"]> = ({ children, href }) => {
   }
   // Local file paths: clickable in Tauri, plain text on web
   if (isLocalFilePath(href)) {
-    const decodedPath = decodeLocalPath(href!);
+    const decodedPath = decodeLocalPath(href!.replace(LINE_ANCHOR, ""));
     if (isTauriEnvironment()) {
       return (
         <Tooltip>
@@ -135,9 +139,11 @@ const MARKDOWN_REMARK_PLUGINS: NonNullable<StreamdownProps["remarkPlugins"]> = [
 ];
 
 // Passing rehypePlugins also replaces the defaults (raw HTML, sanitize,
-// harden), so keep them first. The direction pass runs last and only adds a
-// literal `dir` to top-level blocks, after every URL and attribute check.
+// harden), so keep them. The IPv6 pass runs first, so they still check every
+// URL it changes. The direction pass runs last and only adds a literal `dir`
+// to top-level blocks, after every URL and attribute check.
 const MARKDOWN_REHYPE_PLUGINS: NonNullable<StreamdownProps["rehypePlugins"]> = [
+  rehypeIpv6LinkHosts,
   ...Object.values(defaultRehypePlugins),
   rehypeMarkdownDirection,
 ];

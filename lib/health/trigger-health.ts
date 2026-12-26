@@ -121,6 +121,25 @@ function hasFreshHealthyReport(previous: Snapshot | undefined): boolean {
   return age >= -30_000 && age < REPORT_REFRESH_MIN_AGE_MS;
 }
 
+/**
+ * Names which dimensions a degraded or failing report blames, as closed
+ * statuses only. A missing or malformed dimension is omitted, not guessed.
+ *
+ * The row's existing flags identify the evidence: these statuses are never
+ * reused (only healthy reports are), and a newly fetched one has no error, so
+ * `report_error` means prior evidence retained after a transient failure.
+ */
+function unhealthyReportDimensions({ status, dimensions }: HealthResult) {
+  if (status !== "degraded" && status !== "failing") return undefined;
+  return {
+    report_flow_status_v1: statusSchema.safeParse(dimensions?.flow).data,
+    report_execution_status_v1: statusSchema.safeParse(dimensions?.execution)
+      .data,
+    report_liveness_status_v1: statusSchema.safeParse(dimensions?.liveness)
+      .data,
+  };
+}
+
 export async function refreshTriggerHealth(): Promise<{
   ok: boolean;
   skipped?: boolean;
@@ -146,9 +165,16 @@ export async function refreshTriggerHealth(): Promise<{
       ? previousSnapshot!.reportAttemptAt
       : new Date().toISOString();
     let requestFailure: ProbeRequestFailure | undefined;
-    const probePromise = runProbe(config, (failure) => {
-      requestFailure = failure;
-    });
+    let firstStatusNotFound: true | undefined;
+    const probePromise = runProbe(
+      config,
+      (failure) => {
+        requestFailure = failure;
+      },
+      () => {
+        firstStatusNotFound = true;
+      },
+    );
     const [probe, report] = reuseCachedReport
       ? [await probePromise, previousSnapshot!.report]
       : await Promise.all([probePromise, getReport(config)]);
@@ -181,7 +207,9 @@ export async function refreshTriggerHealth(): Promise<{
         probe_status: probe.status,
         probe_error: probe.error,
         ...requestFailure,
+        probe_first_status_404_v1: firstStatusNotFound,
         report_status: snapshot.report.status,
+        ...unhealthyReportDimensions(snapshot.report),
         report_error: reuseCachedReport ? undefined : report.error,
         report_reused: reuseCachedReport,
         published: published === 1,

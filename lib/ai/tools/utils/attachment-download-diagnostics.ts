@@ -70,6 +70,39 @@ function readTerminal(input: unknown): AttachmentCommandTerminal | undefined {
     : { type };
 }
 
+/** The server's whole await for one command (dispatch, execution and delivery)
+ * relative to that command's configured timeout. A runner's own timer cannot
+ * have elapsed when this is clearly early; a near-deadline wait does not prove
+ * it fired. */
+export type AttachmentCommandWait =
+  "under_half" | "half_to_near" | "near_deadline" | "beyond_deadline";
+const COMMAND_WAITS = new Set<unknown>([
+  "under_half",
+  "half_to_near",
+  "near_deadline",
+  "beyond_deadline",
+] satisfies AttachmentCommandWait[]);
+
+/** Reduce a monotonic wait to a coarse bucket; the raw time is never kept.
+ * The near band is 95% to 110%, to allow for clock drift and relay latency. */
+export function classifyAttachmentCommandWait(
+  elapsedMs: number,
+  timeoutMs: number,
+): AttachmentCommandWait | undefined {
+  if (
+    !Number.isFinite(elapsedMs) ||
+    !Number.isFinite(timeoutMs) ||
+    elapsedMs < 0 ||
+    timeoutMs <= 0
+  )
+    return undefined;
+  if (elapsedMs * 2 < timeoutMs) return "under_half";
+  if (elapsedMs * 100 < timeoutMs * 95) return "half_to_near";
+  return elapsedMs * 100 <= timeoutMs * 110
+    ? "near_deadline"
+    : "beyond_deadline";
+}
+
 type DownloadInput = {
   platform: "windows" | "posix" | "unknown";
   shell: "bash" | "cmd";
@@ -95,8 +128,12 @@ type DownloadInput = {
   /** Set only by the generic E2B caller for its confirmed command exit, so
    * a local transport with an unrecognized OS never reads cloud-only wording. */
   cloudCurlExitObserved?: true;
-  /** The selected result's own relay terminal. Read only for exit -1. */
+  /** The selected result's own relay terminal. Read only for exit -1, or for
+   * exit 124 beside `remoteCommandWait`. */
   terminal?: AttachmentCommandTerminal;
+  /** Set only by a remote (non-Desktop) connection, for the selected result's
+   * own await. Read only for a POSIX Bash curl exit 124. */
+  remoteCommandWait?: AttachmentCommandWait;
   /** This result's native timeout terminal had its Desktop ACK published. */
   desktopNativeCommandTimedOut?: true;
 };
@@ -270,11 +307,24 @@ const CURL35_LINES: ReadonlyArray<readonly [RegExp, Curl35Hint]> = [
     "openssl_wrong_version",
   ],
 ];
+// Observed in Cloud uploads, whose curl omits the library version. Other
+// transfers keep this wording unclassified.
+const CLOUD_UPLOAD_CURL35_LINES: typeof CURL35_LINES = [
+  ...CURL35_LINES,
+  [
+    /^curl: \(35\) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading$/,
+    "openssl_unexpected_eof",
+  ],
+];
 
 /** Complete public curl exit35 error-buffer lines only. The hint is observed
  * text, not the proven TLS backend, network cause or final inner retry. SSPI
  * codes, hosts and system text are never kept; conflicting families stay explicit. */
-function curl35Context(stderr: string, truncated: boolean) {
+function curl35Context(
+  stderr: string,
+  truncated: boolean,
+  publicLines = CURL35_LINES,
+) {
   const lines = stderr.split(/\r?\n/);
   // A truncated final segment may continue past the scan budget.
   const complete = truncated ? lines.slice(0, -1) : lines;
@@ -283,7 +333,7 @@ function curl35Context(stderr: string, truncated: boolean) {
     const status = SCHANNEL_CONTEXT_FAILED.exec(line)?.[1];
     const hint =
       status === undefined
-        ? CURL35_LINES.find(([pattern]) => pattern.test(line))?.[1]
+        ? publicLines.find(([pattern]) => pattern.test(line))?.[1]
         : SCHANNEL_STATUS.get(status);
     if (hint) hints.add(hint);
   }
@@ -298,6 +348,24 @@ function curl35Context(stderr: string, truncated: boolean) {
     ),
     attachment_download_curl35_hint: hint,
   };
+}
+
+/** Use the same scan budget and whole-line rules for a failed upload.
+ * Only the closed hint belongs on the upload event. */
+export function curl35Hint(stderr: unknown) {
+  if (typeof stderr !== "string") return "unclassified";
+  return curl35Context(stderr.slice(0, 8192), stderr.length > 8192)
+    .attachment_download_curl35_hint;
+}
+
+/** curl35Hint for the Cloud upload command, with its unversioned wording. */
+export function cloudUploadCurl35Hint(stderr: unknown) {
+  if (typeof stderr !== "string") return "unclassified";
+  return curl35Context(
+    stderr.slice(0, 8192),
+    stderr.length > 8192,
+    CLOUD_UPLOAD_CURL35_LINES,
+  ).attachment_download_curl35_hint;
 }
 
 type Curl60Hint =
@@ -426,6 +494,13 @@ function commandHint(
     : (hints.values().next().value ?? "unclassified");
 }
 
+/** Use the same scan budget and whole-line rules for a failed curl upload.
+ * Only the closed hint belongs on the upload event. */
+export function curlCommandHint(stderr: unknown) {
+  if (typeof stderr !== "string") return "unclassified";
+  return commandHint(stderr.slice(0, 8192), stderr.length > 8192, "curl");
+}
+
 /** One complete own flag line. cmd.exe keeps the space echoed before `||`;
  * conflicting or missing lines stay unknown and one flag never implies another. */
 function directoryFlag(lines: string[], pattern: RegExp) {
@@ -488,6 +563,33 @@ function downloadTerminalContext(input: DownloadInput) {
       ownDataValue(input, "desktopNativeCommandTimedOut") === true && {
         attachment_download_desktop_native_timeout_acknowledged: true as const,
       }),
+  };
+}
+
+/** Only for a remote connection's selected POSIX Bash curl exit 124. The local
+ * runner's own timeout uses 124, but so can a wrapped command; neither field
+ * says which. A missing receipt stays explicit rather than assumed delivered. */
+function remoteExit124Context(input: DownloadInput) {
+  const wait = ownDataValue(input, "remoteCommandWait");
+  if (
+    input.platform !== "posix" ||
+    input.shell !== "bash" ||
+    input.httpClient !== "curl" ||
+    input.exitCode !== 124 ||
+    !COMMAND_WAITS.has(wait)
+  )
+    return {};
+  return {
+    attachment_download_exit124_version: 1 as const,
+    // packages/local emits this final stderr line on timeout. Command output
+    // can imitate it and delivery can be incomplete, so report wording only.
+    attachment_download_exit124_timeout_marker: input.stderr.endsWith(
+      "\n[Command timed out and was terminated]",
+    ),
+    attachment_download_exit124_wait: wait as AttachmentCommandWait,
+    attachment_download_exit124_receipt:
+      readTerminal(ownDataValue(input, "terminal"))?.type ??
+      ("unavailable" as const),
   };
 }
 
@@ -593,6 +695,7 @@ function summarize(input: DownloadInput) {
       ? directoryProbeContext(input.directoryProbe)
       : {}),
     ...downloadTerminalContext(input),
+    ...remoteExit124Context(input),
     // The wording gates only whether to keep the caller's closed value.
     ...(input.httpClient === "curl" &&
     input.exitCode === 127 &&

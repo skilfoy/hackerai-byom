@@ -45,6 +45,35 @@ const toolCall = (toolCallId: string) =>
   [{}, { toolCallId, messages: [] }] as unknown as [never, never];
 
 describe("saved login output guard", () => {
+  it.each([
+    ["before any saved value is known", []],
+    ["once saved values are masked", [TOKEN]],
+  ])("rejects an image from the protected browser %s", async (_, values) => {
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+    const { guardTools } = setup(values);
+    const page = { ok: true, session: "test", output: "Signed in" };
+    const tools = guardTools({
+      protected_browser: {
+        execute: async ({ action }: { action: string }) =>
+          action === "get_text" ? page : { ...page, imageBase64: png },
+      },
+    } as unknown as ToolSet);
+    const run = (action: string) =>
+      tools.protected_browser.execute!(
+        ...([
+          { action, session: "test" },
+          { toolCallId: "shot", messages: [] },
+        ] as unknown as [never, never]),
+      );
+    for (const action of ["screenshot", "snapshot"])
+      expect(await run(action)).toEqual({
+        ok: false,
+        error: expect.stringContaining("Use snapshot or get_text"),
+      });
+    expect(await run("get_text")).toEqual(page);
+  });
+
   it("masks values split across terminal chunks once the call returns", async () => {
     const { parts, writer, guardTools } = setup();
     const text = `eval: ${TOKEN} and ${SIX} and ${FOUR}\n`;

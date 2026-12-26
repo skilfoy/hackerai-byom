@@ -122,21 +122,32 @@ describe("sandbox acquisition serialization", () => {
     jest.useRealTimers();
   });
 
+  const toolsFor = (
+    mode: "agent" | "ask",
+    policy: Parameters<typeof createTools>[22],
+  ) => {
+    const args: Parameters<typeof createTools> = [
+      "user-1",
+      "chat-1",
+      {} as never,
+      mode,
+      {} as never,
+    ];
+    args[22] = policy;
+    return Object.keys(createTools(...args).tools);
+  };
+
+  it("exposes manage_schedules only to Agent runs whose caller allows schedules", () => {
+    expect(toolsFor("agent", { scheduleTools: {} })).toContain(
+      "manage_schedules",
+    );
+    expect(toolsFor("agent", {})).not.toContain("manage_schedules");
+    expect(toolsFor("ask", { scheduleTools: {} })).not.toContain(
+      "manage_schedules",
+    );
+  });
+
   it("exposes compose_bounty_report only to Agent runs whose flag is on", () => {
-    const toolsFor = (
-      mode: "agent" | "ask",
-      policy: { findingBountyReportToolsEnabled?: boolean },
-    ) => {
-      const args: Parameters<typeof createTools> = [
-        "user-1",
-        "chat-1",
-        {} as never,
-        mode,
-        {} as never,
-      ];
-      args[22] = policy;
-      return Object.keys(createTools(...args).tools);
-    };
     expect(toolsFor("agent", {})).not.toContain("compose_bounty_report");
     expect(
       toolsFor("agent", { findingBountyReportToolsEnabled: false }),
@@ -757,8 +768,14 @@ describe("sandbox acquisition serialization", () => {
 
     mockTrackSandboxUsage?.(e2bSandbox);
     expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+    // What background work, such as a terminal's reconnect, waits for.
+    const { whenNoHumanWait } =
+      jest.mocked(createRunTerminalCmd).mock.lastCall![0];
+    await whenNoHumanWait!();
 
     await created.suspendE2BSandboxLeaseForWait();
+    const waitsOver = jest.fn();
+    void whenNoHumanWait!().then(waitsOver);
     expect(stopFirst).toHaveBeenCalledTimes(1);
     expect(mockReleaseIdleLease).toHaveBeenCalledWith(e2bSandbox);
 
@@ -766,12 +783,20 @@ describe("sandbox acquisition serialization", () => {
     await created.suspendE2BSandboxLeaseForWait();
     created.resumeE2BSandboxLeaseAfterWait();
     expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(waitsOver).not.toHaveBeenCalled();
 
     created.resumeE2BSandboxLeaseAfterWait();
     expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(2);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(waitsOver).toHaveBeenCalledTimes(1);
 
+    // A run that ends during a wait must not wake the sandbox afterwards.
+    await created.suspendE2BSandboxLeaseForWait();
+    const lateWork = expect(whenNoHumanWait!()).rejects.toThrow("ended");
     await created.stopE2BSandboxRunLeaseHeartbeat();
     expect(stopSecond).toHaveBeenCalledTimes(1);
+    await lateWork;
   });
 
   it("releases a late-published E2B client during a wait and joins an in-flight suspension heartbeat stop at run end", async () => {

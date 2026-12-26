@@ -4,6 +4,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoizedMarkdown } from "../MemoizedMarkdown";
 import { revealFileInDir } from "@/app/hooks/useTauri";
 import { rehypeMarkdownDirection } from "@/lib/chat/markdown-direction";
+import { rehypeIpv6LinkHosts } from "@/lib/chat/markdown-ipv6-links";
 
 type MockLink = ComponentType<{ href?: string; children?: ReactNode }>;
 
@@ -97,7 +98,8 @@ describe("MemoizedMarkdown", () => {
   // Without the direction pass, Arabic blocks inherit the page's LTR direction
   // and mixed Arabic/Latin clauses render in reverse order. It must run after
   // the default sanitizers, and a stable list keeps finished blocks memoized.
-  it("adds the block direction pass after the default rehype plugins", () => {
+  // IPv6 hosts must be restored before the link check that rejects them.
+  it("runs the IPv6 pass before and the direction pass after the default rehype plugins", () => {
     const { rerender } = render(
       <MemoizedMarkdown
         content={"افتح الملف `/tmp/report.json`"}
@@ -112,6 +114,7 @@ describe("MemoizedMarkdown", () => {
     );
 
     expect(mockRehypePluginLists[0]).toEqual([
+      rehypeIpv6LinkHosts,
       "default-sanitize",
       rehypeMarkdownDirection,
     ]);
@@ -188,6 +191,13 @@ describe("MemoizedMarkdown", () => {
       ["/tmp/my%20notes.md", "/tmp/my notes.md"],
       ["/tmp/50%_off%20sale.txt", "/tmp/50%_off sale.txt"],
       ["/tmp/scan%FF.log", "/tmp/scan%FF.log"],
+      // Agents add line anchors; the file manager needs the bare path.
+      ["/tmp/app/Makefile#L12", "/tmp/app/Makefile"],
+      ["~/app/main.ts#L3-L9", "~/app/main.ts"],
+      ["/tmp/main.ts#L3C5-L9C1", "/tmp/main.ts"],
+      // An escaped or unrelated `#` belongs to the file name.
+      ["/tmp/notes%23L12", "/tmp/notes#L12"],
+      ["/tmp/draft#Launch.md", "/tmp/draft#Launch.md"],
     ]) {
       const { unmount } = render(
         <MarkdownLink href={href}>{href}</MarkdownLink>,

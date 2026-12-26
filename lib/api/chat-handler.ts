@@ -4,12 +4,14 @@ import {
 } from "@/lib/api/chat-stream-resumption";
 import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
+import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import {
   getLatestUserTaskText,
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
+import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
 import { createChatFinishObserver } from "@/lib/api/chat-finish-observer";
 import { markLoopRecoveryCheckpoint } from "@/lib/chat/message-reconciliation";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
@@ -617,8 +619,8 @@ export const createChatHandler = () => {
         projectId: projectContext.projectId,
       });
 
-      // The capped-refill stage is frozen for this request's check and
-      // settlement.
+      // The recurring weekly window or capped-refill stage is frozen for this
+      // request's check and settlement.
       const freeAllowanceResetAssignment =
         await freeAllowanceResetAssignmentPromise;
       const freeAllowance = freeAllowancePolicyForAssignment(
@@ -637,6 +639,7 @@ export const createChatHandler = () => {
                 posthog,
                 userId,
                 assignment: freeAllowanceResetAssignment,
+                allowance: freeAllowance,
                 surface: isAgentMode(mode) ? "agent" : "ask",
                 mode,
                 dedupeId: requestId,
@@ -774,16 +777,22 @@ export const createChatHandler = () => {
       });
       if (flashRoutingAssignment)
         selectedModel = flashRoutingAssignment.modelKey;
-      const findingRetestAssignment = isAgentMode(mode)
+      const findingWorkflowToolsRelevant =
+        isAgentMode(mode) &&
+        shouldExposeFindingWorkflowTools(processedMessages);
+      const findingRetestAssignment = findingWorkflowToolsRelevant
         ? isFindingRetestsEnabled(userId)
         : Promise.resolve(false);
       // Ask never receives hunt tools.
-      const findingHuntAssignment = isAgentMode(mode)
+      const findingHuntAssignment = findingWorkflowToolsRelevant
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
       // Ask never receives the bug bounty report tool.
       const findingBountyReportAssignment = isAgentMode(mode)
         ? isFindingBountyReportEnabled(userId)
+        : Promise.resolve(false);
+      const projectFindingsAssignment = isAgentMode(mode)
+        ? isFindingProjectOccurrencesEnabled(userId)
         : Promise.resolve(false);
       const scheduleToolsEnabled =
         isAgentMode(mode) && canUseSchedules(subscription);
@@ -1070,6 +1079,7 @@ export const createChatHandler = () => {
                 findingHuntToolsEnabled: await findingHuntAssignment,
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
+                projectFindingsEnabled: await projectFindingsAssignment,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),
@@ -1425,7 +1435,7 @@ export const createChatHandler = () => {
               selectedModelOverride !== "hackerai-max" &&
               isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
             // A recovery model the user did not pick bills at no more than
-            // DeepSeek 1017's rates.
+            // The canonical DeepSeek Flash rate card.
             usageTracker.setModelBillingRateCap(
               getPaidRecoveryBillingRateCap({
                 routeModel: selectedModel,

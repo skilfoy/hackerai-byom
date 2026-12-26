@@ -69,6 +69,10 @@ import { CommandExitError, InvalidArgumentError } from "@e2b/code-interpreter";
 import { convertToModelMessages, type UIMessage } from "ai";
 import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "../utils/agent-browser-runtime";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
+import {
+  CURRENT_TOOL_OUTPUT_LIMITS,
+  LARGER_TOOL_OUTPUT_LIMITS,
+} from "@/lib/experiments/agent-output-limits";
 import { getAgentApprovalSandboxIdentity } from "../utils/sandbox-fallback";
 import { MAX_COMMAND_EXECUTION_TIME } from "../utils/sandbox-command-options";
 import { createGetTerminalFiles } from "../get-terminal-files";
@@ -1108,6 +1112,30 @@ exit 7
     expect(mockCreateCentrifugoPtyHandle).not.toHaveBeenCalled();
   });
 
+  test("saves the full interactive output but gives the agent text without device strings", async () => {
+    const fakeHandle = makeFakeHandle();
+    mockCreateE2BPtyHandle.mockResolvedValue(fakeHandle);
+    const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+    setTimeout(() => {
+      fakeHandle.emit(new TextEncoder().encode("ok\x1bPq~~\x1b\\done\n"));
+      fakeHandle.resolveExit(0);
+    }, 10);
+    const tool = createRunTerminalCmd(context);
+    const result = (await runTool(tool, {
+      command: "show-image",
+      brief: "print an inline image",
+      is_background: false,
+      timeout: 0.1,
+      interactive: true,
+    })) as { result: { output: string } };
+
+    expect(result.result.output).toBe("okq~~done\n");
+    const model = (await getModelOutput(tool, result)) as { value: string };
+    const read = JSON.parse(model.value.split("\n").at(-1)!).result;
+    expect(read.output).toBe("okdone\n");
+    expect(read).not.toHaveProperty("agentCuts");
+  });
+
   test("does not duplicate the acquisition lease for a short foreground command", async () => {
     const fakeHandle = makeFakeHandle();
     const e2b = makeFakeE2BSandbox();
@@ -1764,13 +1792,21 @@ exit 7
 
     // Sandbox dies before dispatch on third command: resets, reconnects, runs on replacement.
     failFirstSandbox = true;
-    const third = await runTool(tool, {
-      command: "echo three",
-      brief: "third command after sandbox pause",
-      is_background: false,
-      timeout: 5,
-      interactive: false,
-    });
+    jest.useFakeTimers();
+    let third: Awaited<ReturnType<typeof runTool>>;
+    try {
+      const pending = runTool(tool, {
+        command: "echo three",
+        brief: "third command after sandbox pause",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      await jest.advanceTimersByTimeAsync(2_000);
+      third = await pending;
+    } finally {
+      jest.useRealTimers();
+    }
     expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
       "terminal_health_check_failed",
     );
@@ -1867,21 +1903,26 @@ exit 7
     // Dead sandbox throws SandboxNotRunningError: must fail fast after 1 attempt
     // (not 7 attempts / 31.5s backoff) and recover on replacement sandbox.
     failFirstSandbox = true;
-    const startedAt = Date.now();
-    const recovered = await runTool(tool, {
-      command: "echo after-death",
-      brief: "after death",
-      is_background: false,
-      timeout: 5,
-      interactive: false,
-    });
-    const elapsedMs = Date.now() - startedAt;
+    jest.useFakeTimers();
+    let recovered: Awaited<ReturnType<typeof runTool>>;
+    try {
+      const pending = runTool(tool, {
+        command: "echo after-death",
+        brief: "after death",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      await jest.advanceTimersByTimeAsync(2_000);
+      recovered = await pending;
+    } finally {
+      jest.useRealTimers();
+    }
 
     const failedAttempts = firstSandbox.commands.run.mock.calls.filter(
       ([cmd]) => String(cmd).includes("echo after-death"),
     );
     expect(failedAttempts).toHaveLength(1);
-    expect(elapsedMs).toBeLessThan(5_000);
     expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
       "terminal_health_check_failed",
     );
@@ -1891,6 +1932,117 @@ exit 7
         output: expect.stringContaining("recovered-fast"),
       },
     });
+  });
+
+  test("aborts the 2s readiness-recovery wait immediately when abortSignal fires", async () => {
+    const { SandboxNotRunningError } = jest.requireMock<
+      typeof import("@e2b/code-interpreter")
+    >("@e2b/code-interpreter");
+    let failFirstSandbox = false;
+    const sandbox = makeFakeE2BSandbox();
+    sandbox.sandboxId = "sandbox-abort-wait";
+    sandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (failFirstSandbox) {
+        throw new SandboxNotRunningError(
+          "502: The sandbox was killed or reached its timeout",
+        );
+      }
+      if (opts?.background) {
+        return {
+          pid: 1201,
+          wait: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const { context, sandboxManager } = makeContext({ sandbox });
+    sandboxManager.resetSandbox = jest.fn(async () => {});
+    const tool = createRunTerminalCmd(context);
+    await runTool(tool, {
+      command: "echo warm",
+      brief: "warm",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+
+    failFirstSandbox = true;
+    jest.useFakeTimers();
+    let markRecoveryStarted!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => {
+      markRecoveryStarted = resolve;
+    });
+    const recoveryEvents: string[] = [];
+    const recordRecovery = (message?: unknown) => {
+      if (
+        typeof message === "string" &&
+        message.includes('"event":"e2b_sandbox_readiness_recovery"')
+      ) {
+        recoveryEvents.push(message);
+        if (message.includes('"outcome":"started"')) {
+          markRecoveryStarted();
+        }
+      }
+    };
+    const warnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(recordRecovery);
+    const infoSpy = jest
+      .spyOn(console, "info")
+      .mockImplementation(recordRecovery);
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(recordRecovery);
+    try {
+      const ac = new AbortController();
+      let settled = false;
+      const pending = tool.execute!(
+        {
+          command: "echo canceled-during-recovery",
+          brief: "canceled during recovery",
+          is_background: false,
+          timeout: 5,
+          interactive: false,
+        },
+        { toolCallId: "tc-abort-wait", messages: [], abortSignal: ac.signal },
+      ).finally(() => {
+        settled = true;
+      });
+
+      await recoveryStarted;
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(jest.getTimerCount()).toBeGreaterThan(0);
+
+      // Abort must settle immediately without advancing the 2000ms recovery delay.
+      ac.abort(new DOMException("Canceled by user", "AbortError"));
+      const aborted = await pending;
+      expect(settled).toBe(true);
+      expect(aborted).toMatchObject({
+        result: {
+          exitCode: 1,
+          output: "",
+          error: expect.stringContaining("Canceled by user"),
+        },
+      });
+      expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
+      expect(
+        recoveryEvents.some(
+          (line) =>
+            line.includes('"outcome":"reconnected"') ||
+            line.includes('"outcome":"failed"'),
+        ),
+      ).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+      errorSpy.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   test("retries transient e2b 2.67 SandboxUnreachableError without tearing down a running sandbox", async () => {
@@ -1930,13 +2082,21 @@ exit 7
     sandboxManager.resetSandbox = jest.fn(async () => {});
     const tool = createRunTerminalCmd(context);
 
-    const res = await runTool(tool, {
-      command: "echo transient-ok",
-      brief: "transient blip",
-      is_background: false,
-      timeout: 5,
-      interactive: false,
-    });
+    jest.useFakeTimers();
+    let res: Awaited<ReturnType<typeof runTool>>;
+    try {
+      const pending = runTool(tool, {
+        command: "echo transient-ok",
+        brief: "transient blip",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      await jest.runAllTimersAsync();
+      res = await pending;
+    } finally {
+      jest.useRealTimers();
+    }
 
     expect(dispatchCount).toBe(2);
     expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
@@ -1972,6 +2132,45 @@ exit 7
       expect(mockCreateE2BPtyHandle).not.toHaveBeenCalled();
     },
   );
+
+  test("a cloud terminal reconnects after the wait for the user, or for its input, and only to its own workspace", async () => {
+    const fakeHandle = makeFakeHandle();
+    const e2b = { ...makeFakeE2BSandbox(), sandboxId: "workspace-1" };
+    mockCreateE2BPtyHandle.mockResolvedValue(fakeHandle);
+    const { context } = makeContext({ sandbox: e2b });
+    let endWait!: () => void;
+    context.whenNoHumanWait = () =>
+      new Promise((resolve) => (endWait = resolve));
+
+    await runTool(createRunTerminalCmd(context), {
+      command: "bash",
+      brief: "open a shell",
+      is_background: false,
+      timeout: 0.1,
+      interactive: true,
+    });
+    const { beforeReconnect } = mockCreateE2BPtyHandle.mock.lastCall![1];
+    const getSandbox = jest.mocked(context.sandboxManager.getSandbox);
+    getSandbox.mockClear();
+    const notNeeded = new Promise<void>(() => {});
+
+    const afterWait = beforeReconnect!(notNeeded);
+    await new Promise((resolve) => setImmediate(resolve));
+    // Contacting the paused workspace here would wake it.
+    expect(getSandbox).not.toHaveBeenCalled();
+    endWait();
+    await afterWait;
+    expect(getSandbox).toHaveBeenCalledTimes(1);
+
+    await beforeReconnect!(Promise.resolve());
+
+    getSandbox.mockResolvedValue({
+      sandbox: { ...e2b, sandboxId: "workspace-2" },
+    } as never);
+    await expect(beforeReconnect!(Promise.resolve())).rejects.toThrow(
+      "replaced",
+    );
+  });
 
   test("injects the idle timeout into cloud interactive browser shells", async () => {
     const fakeHandle = makeFakeHandle();
@@ -2049,6 +2248,51 @@ exit 7
       expect(options).not.toHaveProperty("envVars");
   });
 
+  test("Stop during Cloud shell creation releases the unused shell and its slot", async () => {
+    const stop = new AbortController();
+    const exit = Promise.withResolvers<{ exitCode: number }>();
+    const pty = {
+      create: async () => {
+        stop.abort();
+        return { pid: 42, wait: () => exit.promise };
+      },
+      kill: jest.fn(async () => {
+        exit.resolve({ exitCode: 0 });
+        return true;
+      }),
+      sendInput: jest.fn(),
+    };
+    const { context, ptySessionManager } = makeContext({
+      sandbox: { ...makeFakeE2BSandbox(), pty },
+    });
+    mockCreateE2BPtyHandle.mockImplementationOnce(
+      jest.requireActual<typeof import("../utils/e2b-pty-adapter")>(
+        "../utils/e2b-pty-adapter",
+      ).createE2BPtyHandle,
+    );
+    try {
+      const result = await runTool(
+        createRunTerminalCmd(context),
+        {
+          command: "echo fixture",
+          brief: "open shell",
+          interactive: true,
+          is_background: false,
+          timeout: 5,
+        },
+        stop.signal,
+      );
+      expect(result).toMatchObject({
+        result: { error: expect.stringContaining("canceled") },
+      });
+      expect(pty.sendInput).not.toHaveBeenCalled();
+      expect(pty.kill).toHaveBeenCalledWith(42);
+      expect(ptySessionManager.list("chat-1")).toEqual([]);
+    } finally {
+      await ptySessionManager.closeAll("chat-1");
+    }
+  });
+
   test("owns a cloud shell's browser state before a later browser command", async () => {
     const fakeHandle = makeFakeHandle();
     const e2b = makeFakeE2BSandbox();
@@ -2065,13 +2309,18 @@ exit 7
     } as unknown as NonNullable<ToolContext["browserSessions"]>;
 
     setTimeout(() => fakeHandle.resolveExit(0), 10);
-    await runTool(createRunTerminalCmd(context), {
-      command: "python3 -c 'print(123)'",
-      brief: "open a shell before using the browser",
-      is_background: false,
-      timeout: 5,
-      interactive: true,
-    });
+    const { signal } = new AbortController();
+    await runTool(
+      createRunTerminalCmd(context),
+      {
+        command: "python3 -c 'print(123)'",
+        brief: "open a shell before using the browser",
+        is_background: false,
+        timeout: 5,
+        interactive: true,
+      },
+      signal,
+    );
 
     expect(prepareBrowser).toHaveBeenCalledWith(e2b, "interactive_shell");
     expect(mockCreateE2BPtyHandle).toHaveBeenCalledWith(
@@ -2089,6 +2338,7 @@ exit 7
       new TextEncoder().encode(
         "source /tmp/hackerai-browser-111111111111111111111111/bin/../guard.sh || exit 75; export BASH_ENV=/tmp/hackerai-browser-111111111111111111111111/bin/../guard.sh PATH=/tmp/hackerai-browser-111111111111111111111111/bin:\"$PATH\"; umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; python3 -c 'print(123)'\n",
       ),
+      signal,
     );
   });
 
@@ -4418,9 +4668,12 @@ describe("run_terminal_cmd — E2B foreground output retention", () => {
     return { sandbox, handles, write, startOptions };
   };
 
-  const runForeground = async (sandbox: unknown) => {
+  const runForeground = async (
+    sandbox: unknown,
+    outputLimits?: ToolContext["outputLimits"],
+  ) => {
     const { context } = makeContext({ sandbox });
-    return (await runTool(createRunTerminalCmd(context), {
+    return (await runTool(createRunTerminalCmd({ ...context, outputLimits }), {
       command: "scan target",
       brief: "run scan",
       is_background: false,
@@ -4506,4 +4759,29 @@ describe("run_terminal_cmd — E2B foreground output retention", () => {
     expect(result.result.output.length).toBeLessThan(fullOutput.length);
     expect(result.result).toMatchObject({ status: "completed", exitCode: 0 });
   });
+
+  test.each([
+    ["current", CURRENT_TOOL_OUTPUT_LIMITS, true],
+    ["larger", LARGER_TOOL_OUTPUT_LIMITS, false],
+  ])(
+    "applies the run's %s limit to a 6,000-token output",
+    async (_label, limits, saves) => {
+      // One number and one newline per line, so about two tokens each.
+      const output = Array.from(
+        { length: 3_000 },
+        (_, i) => `${i % 900}\n`,
+      ).join("");
+      const { sandbox, write } = makeSdkSandbox([["stdout", output]]);
+      const recordLargeOutput = jest.fn();
+
+      const { result } = await runForeground(sandbox, {
+        resolve: async () => limits,
+        recordLargeOutput,
+      });
+
+      expect(write.mock.calls.some(([, data]) => data === output)).toBe(saves);
+      expect(result.output === output).toBe(!saves);
+      expect(recordLargeOutput.mock.calls).toEqual([["terminal"]]);
+    },
+  );
 });

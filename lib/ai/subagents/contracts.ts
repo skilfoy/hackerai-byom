@@ -16,12 +16,18 @@ export const MAX_SUBAGENT_SUCCESS_CRITERIA = 8;
 export const MAX_SUBAGENT_WAIT_SECONDS = 300;
 export const MAX_SUBAGENTS_PER_PARENT_RUN = 4;
 export const MAX_ACTIVE_SUBAGENTS_PER_PARENT_RUN = 2;
+/** A child can depend only on siblings created under the same parent run. */
+export const MAX_SUBAGENT_DEPENDENCY_IDS = MAX_SUBAGENTS_PER_PARENT_RUN - 1;
 export const SUBAGENT_MAX_ACTIVE_SECONDS = 15 * 60;
 export const SUBAGENT_RESULT_DEADLINE_SECONDS = 12 * 60;
 export const SUBAGENT_MAX_DURATION_SECONDS = 17 * 60;
 export const SUBAGENT_MAX_QUEUE_SECONDS = 5 * 60;
 export const SUBAGENT_WATCHDOG_GRACE_SECONDS = 60;
 export const SUBAGENT_MAX_STEPS = 50;
+/** Shared by reasoning and the answer; result size has its own byte limits. */
+export const SUBAGENT_MAX_OUTPUT_TOKENS = 16_384;
+/** Exploration steps left when the child is told to wrap up. */
+export const SUBAGENT_STEP_REMINDER_REMAINING = 3;
 export const SUBAGENT_MAX_PROVIDER_RECOVERY_RETRIES = 2;
 export const SUBAGENT_MAX_RESULT_RECOVERIES = 1;
 export const SUBAGENT_MAX_RESULT_RECOVERY_FAILURE_RETRIES = 1;
@@ -209,6 +215,14 @@ export const delegateTaskInputSchema = z
     complexity: subagentTaskComplexitySchema.default("medium"),
     expected_duration_minutes: z.number().int().min(1).max(15).default(8),
     output_kind: subagentOutputKindSchema.default("answer"),
+    dependency_ids: z
+      .array(z.string().trim().min(1).max(100))
+      .max(MAX_SUBAGENT_DEPENDENCY_IDS)
+      .nullable()
+      .default(null)
+      .describe(
+        "Optional agent_id handles of earlier sibling subagents in this parent run whose results this task depends on. If any is still active, no child is created: wait for it, then call delegate_task again. list_agents reports whether each dependency is completed, still active, missing, or cyclic.",
+      ),
   })
   .strict();
 
@@ -324,9 +338,19 @@ export const securityTaskArtifactSchema = z.object({
   description: z.string().trim().min(1).max(500).optional(),
 });
 
+export const subagentWorkItemStatusSchema = z.enum([
+  "pending",
+  "in_progress",
+  "blocked",
+  "completed",
+]);
+export type SubagentWorkItemStatus = z.infer<
+  typeof subagentWorkItemStatusSchema
+>;
+
 export const updateWorkLedgerInputSchema = z
   .object({
-    status: z.enum(["pending", "in_progress", "blocked", "completed"]),
+    status: subagentWorkItemStatusSchema,
     dependencies: z.array(z.string().trim().min(1).max(100)).max(8).default([]),
     refs: z.array(z.string().trim().min(1).max(1_000)).max(16).default([]),
     claims: z

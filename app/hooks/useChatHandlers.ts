@@ -15,6 +15,16 @@ import { getConvexSize, type Value } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { useGlobalState } from "../contexts/GlobalState";
 import { useCommittedRef, useLatestRef } from "@/app/hooks/useLatestRef";
+import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
+import {
+  AGENT_STEER_CREATE_AUTH_DIAGNOSTIC,
+  QUEUED_MESSAGE_STEER_AUTH_DIAGNOSTIC,
+} from "@/lib/analytics/agent-follow-up-auth-diagnostics";
+import {
+  STREAM_CANCEL_WITH_SNAPSHOT_AUTH_DIAGNOSTIC,
+  STREAM_CANCEL_WITHOUT_SNAPSHOT_AUTH_DIAGNOSTIC,
+  STREAM_STOP_MARKER_AUTH_DIAGNOSTIC,
+} from "@/lib/analytics/stream-cancel-auth-diagnostics";
 import { cancelDesktopRunLocally } from "@/app/services/desktop-command-cancellation";
 import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
@@ -215,8 +225,8 @@ interface UseChatHandlersProps {
   computerTabsEnabled?: boolean;
   /**
    * The caller's existing `useConvexAuth()` result. Stop save diagnostics read
-   * it as closed state; it never gates a save or cancellation. Retry also reads
-   * its committed `isLoading` before the saved-request check.
+   * it as closed state and never gate cancellation. Interactive Retry and
+   * Edit check committed loading state before touching saved history.
    */
   convexClientAuth?: { isLoading: boolean; isAuthenticated: boolean };
 }
@@ -534,8 +544,18 @@ export const useChatHandlers = ({
   const cancelStreamMutation = useMutation(
     api.chatStreams.cancelStreamFromClient,
   );
-  const markMessageUserStopped = useMutation(
-    api.chatStreams.markMessageUserStopped,
+  // One write either way; only a missing-identity report differs.
+  const cancelStreamWithSnapshot = useMutationAuthDiagnostic(
+    cancelStreamMutation,
+    STREAM_CANCEL_WITH_SNAPSHOT_AUTH_DIAGNOSTIC,
+  );
+  const cancelStreamWithoutSnapshot = useMutationAuthDiagnostic(
+    cancelStreamMutation,
+    STREAM_CANCEL_WITHOUT_SNAPSHOT_AUTH_DIAGNOSTIC,
+  );
+  const markMessageUserStopped = useMutationAuthDiagnostic(
+    useMutation(api.chatStreams.markMessageUserStopped),
+    STREAM_STOP_MARKER_AUTH_DIAGNOSTIC,
   );
   /** Prepare storage-only parts without awaiting code needed by backend Stop. */
   const getStopSnapshot = (message: ChatMessage): StopSnapshot => {
@@ -875,7 +895,10 @@ export const useChatHandlers = ({
               if (options?.requireSaveSuccess) throw error;
             })
         : Promise.resolve();
-    const cancelPromise = cancelStreamMutation({
+    const cancelStream = snapshot
+      ? cancelStreamWithSnapshot
+      : cancelStreamWithoutSnapshot;
+    const cancelPromise = cancelStream({
       chatId,
       skipSave: options?.skipSave || undefined,
       // Omit the entire malformed snapshot, preserving the stored plan. A
@@ -927,7 +950,16 @@ export const useChatHandlers = ({
     return true;
   };
 
+  // One write either way; only a missing-identity report differs by origin.
   const createAgentSteer = useMutation(api.agentSteers.create);
+  const steerFromComposer = useMutationAuthDiagnostic(
+    createAgentSteer,
+    AGENT_STEER_CREATE_AUTH_DIAGNOSTIC,
+  );
+  const steerFromQueue = useMutationAuthDiagnostic(
+    createAgentSteer,
+    QUEUED_MESSAGE_STEER_AUTH_DIAGNOSTIC,
+  );
   /**
    * Send text into the running Agent's next step. Returns the steer's ID, or
    * undefined when it could not steer (no Trigger run yet or any more, too
@@ -952,7 +984,8 @@ export const useChatHandlers = ({
     // Before the write: the run can end and recovery start while it is pending.
     rememberSteerSentHere(id);
     try {
-      const outcome = await createAgentSteer({
+      const steer = queuedId ? steerFromQueue : steerFromComposer;
+      const outcome = await steer({
         chatId,
         id,
         text: trimmed,
@@ -2285,6 +2318,17 @@ export const useChatHandlers = ({
     }
   };
 
+  // The editor closes on resolution. Reject before interrupting a run and
+  // check again after waits, independently of the optional save diagnostics.
+  const editAuthRef = useCommittedRef(convexClientAuth);
+  const checkEditSession = () => {
+    if (editAuthRef.current?.isLoading === true) {
+      const error = new Error(AUTH_LOADING_MESSAGE);
+      error.name = "EditSessionLoadingError";
+      throw error;
+    }
+  };
+
   const handleEditMessageImpl = async (
     messageId: string,
     newContent: string,
@@ -2314,6 +2358,7 @@ export const useChatHandlers = ({
       toast.error("Use Agent mode on a paid plan to rerun a goal message.");
       return;
     }
+    checkEditSession();
     let stoppedGoalRun = false;
     // Fence scheduled continuations as well as an already attached worker.
     if (
@@ -2325,6 +2370,7 @@ export const useChatHandlers = ({
     ) {
       stoppedGoalRun = (await controlSavedGoal("pause")).stoppedRun;
       if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+      checkEditSession();
     }
     setIsAutoResuming(false);
     resetAutoContinueCount?.();
@@ -2398,6 +2444,7 @@ export const useChatHandlers = ({
       discardedMessageIds,
     );
 
+    checkEditSession();
     const editSaveAuth = beginSaveAuth();
     try {
       const edited = await regenerateWithNewContent({
